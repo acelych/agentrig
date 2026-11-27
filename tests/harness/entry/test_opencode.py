@@ -1,0 +1,636 @@
+"""Unit tests for the OpenCode product protocol using a scripted execution."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agentrig.harness.entry import OpenCodeHarnessFactory, OpenCodeSerializer
+from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
+from agentrig.utils.context import (AgentContext, Answer, BashToolCall,
+    CustomToolCall, EditToolCall, GlobToolCall, GrepToolCall, Prompt, ReadToolCall, Reasoning,
+    ReasoningState, SubagentToolCall, ToolStatus, WebFetchToolCall, WriteToolCall)
+from agentrig.utils.result import AgentResult
+from agentrig.exec import Execution, ExecutionResult
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def opencodeExecutable(monkeypatch):
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "_executable",
+        staticmethod(lambda env_vals: Path("/opt/opencode")),
+    )
+
+
+def test_projection_rejects_unsupported_reasoning_and_missing_files(tmp_path):
+    serializer = OpenCodeSerializer()
+    with pytest.raises(NotImplementedError):
+        serializer.serialize(AgentContext(turns=[Reasoning(ReasoningState.SUMMARY, "summary"), Prompt("go")]), tmp_path)
+    with pytest.raises(ValueError, match="missing.txt"):
+        serializer.serialize(AgentContext(turns=[Prompt("go", ["missing.txt"])]), tmp_path)
+
+
+def test_token_usage_accepts_a_completed_history(tmp_path):
+    config = AgentConfig._create(
+        tmp_path,
+        harness=HarnessConfig("opencode", {}),
+        provider_config=ProviderConfig(),
+        env=EnvConfig(tmp_path),
+        model=None,
+    )
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("question"), Answer("answer")])
+
+    assert harness.tokenUsage(context, "tokens") is None
+
+
+def toolFromExport(tmp_path, tool, state):
+    serializer = OpenCodeSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    product.readExport({"info": {"id": product.session_id}, "messages": [{
+        "info": {"id": "msg_new", "role": "assistant"},
+        "parts": [{"id": "part", "type": "tool", "tool": tool, "callID": "call", "state": state}],
+    }]})
+    return serializer, serializer.deserialize(product)[-1]
+
+
+def replayedPart(serializer, tmp_path, turn):
+    replay = serializer.serialize(
+        AgentContext(turns=[Prompt("old"), turn, Prompt("next")]), tmp_path,
+    )
+    return replay.document["messages"][-1]["parts"][0]
+
+
+def test_real_opencode_1_19_4_tool_samples_use_semantic_types():
+    document = json.loads(
+        Path(__file__).with_name(
+            "opencode_1_19_4_tool_samples.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert document["version"] == "1.19.4"
+    serializer = OpenCodeSerializer()
+    turns = {
+        part["tool"]: serializer._translatePart(part)
+        for part in document["parts"]
+    }
+
+    assert isinstance(turns["write"], WriteToolCall)
+    assert turns["write"].existed is False
+    assert turns["write"].output == "Wrote file successfully."
+    assert isinstance(turns["webfetch"], WebFetchToolCall)
+    assert turns["webfetch"].content_type == "text/plain; charset=utf-8"
+    assert turns["webfetch"].content.startswith("fetched-body")
+    assert isinstance(turns["task"], SubagentToolCall)
+    assert turns["task"].task_id == "ses_dea0e4aa8ffezAs2om6TGgK83M"
+    assert "Subagent finished" in turns["task"].output
+    assert isinstance(turns["bash"], BashToolCall)
+    assert isinstance(turns["todowrite"], CustomToolCall)
+
+
+def test_read_tool_uses_the_standard_context_type(tmp_path):
+    state = {"status": "completed", "input": {"filePath": "a.txt", "offset": 2, "limit": 3},
+             "output": "body", "title": "a.txt", "metadata": {"truncated": False},
+             "time": {"start": 1, "end": 2}}
+    serializer, tool = toolFromExport(tmp_path, "read", state)
+    assert isinstance(tool, ReadToolCall)
+    assert (str(tool.path), tool.offset, tool.limit, tool.content, tool.truncated) == ("a.txt", 2, 3, "body", False)
+    replay = replayedPart(serializer, tmp_path, tool)
+    assert replay["tool"] == "read" and replay["state"]["input"] == state["input"]
+
+
+def test_edit_tool_uses_the_standard_context_type(tmp_path):
+    state = {"status": "completed", "input": {"filePath": "a.txt", "oldString": "old", "newString": "new", "replaceAll": False},
+             "output": "Edit applied successfully.", "title": "a.txt",
+             "metadata": {"diff": "@@ -7,5 +7,5 @@\n context 7\n context 8\n-old\n+new\n context 10\n context 11"},
+             "time": {"start": 1, "end": 2}}
+    serializer, tool = toolFromExport(tmp_path, "edit", state)
+    assert isinstance(tool, EditToolCall)
+    assert (str(tool.path), tool.line, tool.before, tool.after) == ("a.txt", 9, "old", "new")
+    replay = replayedPart(serializer, tmp_path, tool)
+    assert replay["tool"] == "edit" and replay["state"]["input"] == {**state["input"], "replaceAll": False}
+
+
+def test_grep_tool_uses_the_standard_context_type(tmp_path):
+    output = "Found 1 matches\n\n/tmp/a.py:\n  Line 4: value"
+    state = {"status": "completed", "input": {"pattern": "value", "path": "/tmp"},
+             "output": output, "title": "value", "metadata": {"matches": 1, "truncated": False},
+             "time": {"start": 1, "end": 2}}
+    serializer, tool = toolFromExport(tmp_path, "grep", state)
+    assert isinstance(tool, GrepToolCall)
+    assert tool.matches == ({"path": "/tmp/a.py", "line": 4, "text": "value"},)
+    replay = replayedPart(serializer, tmp_path, tool)
+    assert replay["tool"] == "grep" and replay["state"]["output"] == output
+
+
+def test_bash_tool_uses_the_standard_context_type(tmp_path):
+    state = {"status": "completed", "input": {"command": "pwd", "workdir": "/tmp"},
+             "output": "/tmp\n", "title": "pwd",
+             "metadata": {"output": "/tmp\n", "exit": 0, "truncated": False},
+             "time": {"start": 1, "end": 2}}
+    serializer, tool = toolFromExport(tmp_path, "bash", state)
+    assert isinstance(tool, BashToolCall)
+    assert (tool.command, str(tool.workdir), tool.exit_code, tool.stdout, tool.stderr) == ("pwd", "/tmp", 0, "/tmp\n", "")
+    replay = replayedPart(serializer, tmp_path, tool)
+    assert replay["tool"] == "bash" and replay["state"]["input"] == state["input"]
+
+
+def test_unrepresentable_tool_export_replays_as_custom_without_losing_state(tmp_path):
+    serializer = OpenCodeSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    state = {"status": "completed", "input": {"cmd": "pwd"}, "output": "ok", "title": "shell", "metadata": {"x": 1}, "time": {"start": 1, "end": 2}}
+    product.readExport({"info": {"id": product.session_id}, "messages": [{"info": {"id": "msg_new", "role": "assistant"}, "parts": [{"id": "part", "type": "tool", "tool": "bash", "callID": "call", "state": state, "metadata": {"other": 2}}]}]})
+    tool = serializer.deserialize(product)[-1]
+    assert isinstance(tool, CustomToolCall) and tool.status == ToolStatus.SUCCEEDED
+    assert tool.response == {"state": state, "metadata": {"other": 2}}
+    replay = serializer.serialize(AgentContext(turns=[Prompt("old"), tool, Prompt("next")]), tmp_path)
+    assert replay.document["messages"][-1]["parts"][0]["state"] == state
+
+
+@pytest.mark.parametrize("change", ["metadata", "state", "request", "top"])
+def test_unrepresentable_tool_semantics_remain_custom(tmp_path, change):
+    state = {
+        "status": "completed",
+        "input": {"filePath": "a", "content": "x"},
+        "output": "ok",
+        "title": "a",
+        "metadata": {"exists": True},
+        "time": {"start": 1, "end": 2},
+    }
+    part = {"id": "part", "type": "tool", "tool": "write", "callID": "call", "state": state}
+    if change == "metadata":
+        state["metadata"]["semanticExtension"] = {"meaning": True}
+    elif change == "state":
+        state["semanticResult"] = "value"
+    elif change == "request":
+        state["input"]["semanticOption"] = True
+    else:
+        part["metadata"] = {"semanticExtension": True}
+    serializer = OpenCodeSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    product.readExport({"info": {"id": product.session_id}, "messages": [{"info": {"id": "m", "role": "assistant"}, "parts": [part]}]})
+    turn, = serializer.deserialize(product)
+    assert isinstance(turn, CustomToolCall)
+    replay = replayedPart(serializer, tmp_path, turn)
+    assert replay["state"] == state
+    assert replay.get("metadata") == part.get("metadata")
+
+
+def test_failed_tool_output_is_preserved(tmp_path):
+    state = {"status": "error", "input": {"command": "pwd"}, "error": "denied", "output": "partial"}
+    serializer, turn = toolFromExport(tmp_path, "bash", state)
+    assert isinstance(turn, CustomToolCall)
+    assert replayedPart(serializer, tmp_path, turn)["state"] == state
+
+
+@pytest.mark.parametrize("metadata", [None, ["noncanonical"]])
+def test_write_nonobject_metadata_is_preserved(tmp_path, metadata):
+    state = {"status": "completed", "input": {"filePath": "a", "content": "x"}, "output": "ok", "title": "a", "metadata": metadata}
+    serializer, turn = toolFromExport(tmp_path, "write", state)
+    assert isinstance(turn, CustomToolCall)
+    assert replayedPart(serializer, tmp_path, turn)["state"] == state
+
+
+def test_glob_trailing_newline_is_semantically_normalized(tmp_path):
+    state = {"status": "completed", "input": {"pattern": "*.py"}, "output": "a.py\n", "title": "*.py", "metadata": {"truncated": False}}
+    serializer, turn = toolFromExport(tmp_path, "glob", state)
+    assert isinstance(turn, GlobToolCall)
+    assert tuple(map(str, turn.matches)) == ("a.py",)
+
+
+def test_skills_remain_validated_path_references(tmp_path):
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    context = AgentContext(turns=[Prompt("go")])
+    context.persist.system.skills["example"] = ("Use it", Path("skill"))
+
+    product = OpenCodeSerializer().serialize(context, tmp_path)
+
+    guidance = json.loads(product.system)
+    assert guidance["skills"] == [{
+        "name": "example", "cue": "Use it", "path": str(skill),
+    }]
+
+
+def test_prompt_skill_is_projected_and_unknown_skill_rejected(tmp_path):
+    (tmp_path / "skill").mkdir()
+    context = AgentContext(turns=[Prompt("go", skills=["example"])])
+    context.persist.system.skills["example"] = ("Use it", Path("skill"))
+    assert '"name": "example"' in OpenCodeSerializer().serialize(context, tmp_path).message
+    context.turns[-1].skills.append("missing")
+    with pytest.raises(ValueError, match="missing"):
+        OpenCodeSerializer().serialize(context, tmp_path)
+
+
+@pytest.mark.parametrize("name,tool_input,metadata,output,title,expected", [
+    ("write", {"filePath": "a", "content": "x"}, {"exists": True}, "written", "a", WriteToolCall),
+    ("glob", {"pattern": "*.py"}, {"truncated": False}, "a.py\nb.py", "*.py", GlobToolCall),
+    ("webfetch", {"url": "https://example.test", "format": "text"}, {"truncated": False}, "body", "https://example.test (text/plain)", WebFetchToolCall),
+    ("task", {"subagent_type": "general", "description": "work", "prompt": "go"}, {"parentSessionId": "parent", "sessionId": "ses_child", "model": {"providerID": "p", "modelID": "m"}, "truncated": False}, "done", "work", SubagentToolCall),
+])
+def test_new_standard_tools_round_trip(tmp_path, name, tool_input, metadata, output, title, expected):
+    state = {"status": "completed", "input": tool_input, "output": output, "title": title, "metadata": metadata, "time": {"start": 1, "end": 2}}
+    serializer, turn = toolFromExport(tmp_path, name, state)
+    assert isinstance(turn, expected)
+    assert replayedPart(serializer, tmp_path, turn)["tool"] == name
+
+
+@pytest.mark.parametrize("name,tool_input,metadata,output", [
+    ("bash", {"command": "pwd", "timeout": 1000}, {"output": "out", "exit": 0, "truncated": False}, "out"),
+    ("edit", {"filePath": "a", "oldString": "old", "newString": "new", "replaceAll": True}, {"diff": "@@ -1,1 +1,1 @@\n-old\n+new"}, "Edit applied successfully."),
+    ("webfetch", {"url": "https://example.test", "timeout": 30}, {"truncated": False}, "body"),
+    ("task", {"subagent_type": "general", "description": "work", "prompt": "go", "task_id": "existing"}, {"sessionId": "child"}, "done"),
+])
+def test_unexpressible_tool_request_options_remain_custom(
+    tmp_path, name, tool_input, metadata, output,
+):
+    state = {
+        "status": "completed", "input": tool_input, "output": output,
+        "title": name, "metadata": metadata,
+    }
+    serializer, turn = toolFromExport(tmp_path, name, state)
+    assert isinstance(turn, CustomToolCall)
+    assert replayedPart(serializer, tmp_path, turn)["state"] == state
+
+
+@pytest.mark.parametrize("status", ["error", "pending"])
+def test_failed_or_cancelled_unknown_metadata_remains_custom(status):
+    state = {
+        "status": status,
+        "input": {"filePath": "a"},
+        "metadata": {"semanticExtension": True},
+    }
+    if status == "error":
+        state["error"] = "denied"
+    part = {
+        "id": "part", "type": "tool", "tool": "read",
+        "callID": "call", "state": state,
+    }
+    assert isinstance(OpenCodeSerializer()._translatePart(part), CustomToolCall)
+
+
+@pytest.mark.parametrize("name,state", [
+    ("write", {"status": "completed", "input": {"filePath": "a", "content": "x"}, "output": "ok", "metadata": {"exists": False, "truncated": True}}),
+    ("task", {"status": "completed", "input": {"subagent_type": "general", "description": "work", "prompt": "go"}, "output": "partial", "metadata": {"sessionId": "child", "truncated": True}}),
+    ("bash", {"status": "completed", "input": {"command": "pwd"}, "output": "stdout", "metadata": {"output": "different", "exit": 0, "truncated": False}}),
+    ("edit", {"status": "completed", "input": {"filePath": "a", "oldString": "old", "newString": "new", "replaceAll": False}, "output": "ok", "metadata": {"diff": "@@ -7,1 +7,1 @@\n-other\n+new"}}),
+    ("edit", {"status": "completed", "input": {"filePath": "a", "oldString": "old", "newString": "new", "replaceAll": False}, "output": "extra result", "metadata": {"diff": "@@ -7,1 +7,1 @@\n-old\n+new"}}),
+    ("edit", {"status": "completed", "input": {"filePath": "a", "oldString": "old", "newString": "new", "replaceAll": False}, "output": "Edit applied successfully.", "metadata": {"diff": "@@ -1,3 +1,3 @@\n-old\n+new\n context\n-secret\n+changed"}}),
+    ("edit", {"status": "completed", "input": {"filePath": "a", "oldString": "old", "newString": "new", "replaceAll": False}, "output": "Edit applied successfully.", "metadata": {"diff": "@@ -1,2 +1,2 @@\n-old\n+new"}}),
+    ("edit", {"status": "completed", "input": {"filePath": "a", "oldString": "old\n", "newString": "new\n", "replaceAll": False}, "output": "Edit applied successfully.", "metadata": {"diff": "@@ -1,1 +1,1 @@\n-old\n\\ No newline at end of file\n+new"}}),
+    ("bash", {"status": "error", "input": {"command": "pwd"}, "error": "failed", "metadata": {"output": "partial", "exit": 1, "truncated": False}}),
+])
+def test_incomplete_or_unverified_results_remain_custom(name, state):
+    part = {
+        "id": "part", "type": "tool", "tool": name,
+        "callID": "call", "state": state,
+    }
+    assert isinstance(OpenCodeSerializer()._translatePart(part), CustomToolCall)
+
+
+def test_multiline_edit_round_trips_with_a_valid_diff(tmp_path):
+    state = {
+        "status": "completed",
+        "input": {
+            "filePath": "a", "oldString": "old one\nold two",
+            "newString": "new one\nnew two", "replaceAll": False,
+        },
+        "output": "Edit applied successfully.",
+        "metadata": {
+            "diff": "@@ -4,2 +4,2 @@\n-old one\n-old two\n+new one\n+new two",
+        },
+    }
+    serializer, turn = toolFromExport(tmp_path, "edit", state)
+    assert isinstance(turn, EditToolCall) and turn.line == 4
+    replay = replayedPart(serializer, tmp_path, turn)
+    assert replay["state"]["metadata"]["diff"] == state["metadata"]["diff"]
+
+
+def test_models_parse_metadata_and_reject_unsupported(monkeypatch):
+    data = {"id": "model", "providerID": "vendor", "api": {"npm": "@ai-sdk/openai"}, "limit": {"context": 8192, "output": 512}, "variants": {"high": {}}}
+    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="vendor/model\n" + json.dumps(data, indent=2) + "\n"))
+    model, = OpenCodeHarnessFactory.getProvidedModelList()
+    assert (model.api_format, model.effects, model.context_window, model.max_tokens) == (ApiFormat.OPENAI, ("high",), 8192, 512)
+    data["api"]["npm"] = "unknown"
+    with pytest.raises(ValueError, match="Unsupported"):
+        OpenCodeHarnessFactory.getProvidedModelList()
+
+
+class ScriptedExecution:
+    def __init__(
+        self, run_status="exited", error_event=False, export_status="exited", finish="stop", failed_tool=False,
+        export_text="answer", export_only=False, malformed=False, omission=None,
+    ):
+        self.calls = []
+        self.run_status = run_status
+        self.error_event = error_event
+        self.export_status = export_status
+        self.finish = finish
+        self.failed_tool = failed_tool
+        self.export_text = export_text
+        self.export_only = export_only
+        self.malformed = malformed
+        self.omission = omission
+        self.session = None
+        self.cancelled = False
+
+    def resetCancellation(self):
+        raise AssertionError("The harness must not reset cancellation")
+
+    def execute(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        if argv[1] == "--version":
+            return ExecutionResult("exited", 0, "1.19.4")
+        if argv[1] == "import":
+            from pathlib import Path
+            self.session = json.loads(Path(argv[2]).read_text())["info"]["id"]
+            return ExecutionResult("exited", 0, "Imported session: " + self.session + "\n")
+        if argv[1] == "run":
+            self.cancelled = self.run_status == "cancelled"
+            base = {"sessionID": self.session, "timestamp": 1}
+            part = {"id": "prt_text", "sessionID": self.session, "messageID": "msg_reply", "type": "text", "text": "answer", "time": {"start": 1, "end": 2}}
+            events = [] if self.export_only else [{**base, "type": "text", "part": part}]
+            if self.cancelled:
+                events += [
+                    {**base, "type": "reasoning", "part": {**part, "id": "prt_reason", "type": "reasoning", "text": "thought"}},
+                    {**base, "type": "tool_use", "part": {"id": "prt_tool", "sessionID": self.session, "messageID": "msg_reply", "type": "tool", "tool": "bash", "callID": "call", "state": {"status": "completed", "input": {"command": "pwd"}, "output": "ok", "title": "pwd", "metadata": {"output": "ok", "exit": 0, "truncated": False}, "time": {"start": 1, "end": 2}}}},
+                    {**base, "type": "tool_use", "part": {"id": "prt_error", "sessionID": self.session, "messageID": "msg_reply", "type": "tool", "tool": "read", "callID": "call2", "state": {"status": "error", "input": {}, "error": "denied", "time": {"start": 1, "end": 2}}}},
+                    {**base, "type": "text", "part": {**part, "id": "prt_incomplete", "time": {"start": 1}}},
+                ]
+            if self.error_event:
+                events.append({**base, "type": "error", "error": {"name": "Error"}})
+            for event in events:
+                kwargs["on_stdout"](json.dumps(event) + "\n")
+            return ExecutionResult(self.run_status, 0 if self.run_status == "exited" else None, "\n".join(json.dumps(item) for item in events))
+        if self.export_status != "exited":
+            return ExecutionResult(
+                self.export_status, None, error="export unavailable",
+            )
+        export = {"info": {"id": self.session}, "messages": [{"info": {"id": "msg_reply", "role": "assistant", "finish": self.finish}, "parts": [{"id": "prt_text", "sessionID": self.session, "messageID": "msg_reply", "type": "text", "text": self.export_text, "time": {"start": 1, "end": 2}}]}]}
+        if self.malformed:
+            export["messages"][0]["parts"].append({"id": "prt_bad", "type": "text", "text": 42, "time": {"end": 2}})
+        if self.failed_tool:
+            export["messages"][0]["parts"].append({"id": "prt_failed", "type": "tool", "tool": "bash", "callID": "failed", "state": {"status": "error", "input": {"command": "pwd"}, "error": "denied"}})
+        if self.omission == "part":
+            export["messages"][0]["parts"] = []
+        elif self.omission == "message":
+            export["messages"] = []
+        return ExecutionResult("exited", 0, json.dumps(export), "Exporting session")
+
+
+@pytest.mark.parametrize("status,error_event,expected", [("exited", False, "succeeded"), ("exited", True, "failed"), ("cancelled", False, "cancelled")])
+def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_event, expected):
+    model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("high",), "high", 8192, 512)
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig({"vendor": ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")}), env=EnvConfig(tmp_path), model=model)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("question")])
+    product = harness.serializer.serialize(context, tmp_path)
+    execution = ScriptedExecution(status, error_event)
+    result = harness._run(execution, product, AgentResult(), on_turn=context.turns.append)
+    assert result.status == expected and result.text == "answer"
+    assert isinstance(context.turns[1], Answer)
+    if status == "cancelled":
+        assert [call[0][1] for call in execution.calls] == ["--version", "import", "run"]
+        assert execution.cancelled
+        assert len(context.turns) == 5
+        assert isinstance(context.turns[2], Reasoning) and context.turns[2].content == "thought"
+        assert isinstance(context.turns[3], BashToolCall) and context.turns[3].stdout == "ok"
+        assert context.turns[4].status == ToolStatus.FAILED and context.turns[4].error == "denied"
+    else:
+        assert [call[0][1] for call in execution.calls] == ["--version", "import", "run", "export"]
+        assert len(context.turns) == 2
+    run, args = execution.calls[2]
+    assert run[-1] == "question" and run[run.index("--variant") + 1] == "high"
+    assert "--thinking" in run
+    assert "timeout" not in args
+    assert all(call[0][0] == "/opt/opencode" for call in execution.calls)
+    provider = json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["provider"]["vendor"]
+    assert provider["npm"] == "@ai-sdk/openai-compatible" and provider["options"]["apiKey"] == "secret"
+    assert provider["models"]["model"]["variants"] == {"high": {"reasoningEffort": "high"}}
+    assert provider["models"]["model"]["limit"] == {"context": 8192, "output": 512}
+    assert json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == "deny"
+    assert not list(tmp_path.glob("opencode-*-*"))
+
+
+@pytest.mark.parametrize("permissions,expected", [
+    (None, "deny"),
+    ({"bash": "allow"}, {"*": "deny", "bash": "allow"}),
+    ({"bash": {"safe *": "allow"}}, {"*": "deny", "bash": {"*": "deny", "safe *": "allow"}}),
+])
+def test_permission_overlay_replaces_host_policy(tmp_path, permissions, expected):
+    options = {} if permissions is None else {"permissions": permissions}
+    host = {"permission": "ask", "agent": {"build": {"permission": "ask"}}}
+    config = AgentConfig._create(
+        tmp_path, harness=HarnessConfig("opencode", options), provider_config=ProviderConfig(),
+        env=EnvConfig(tmp_path, env_vals={"OPENCODE_CONFIG_CONTENT": json.dumps(host)}), model=None,
+    )
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    execution = ScriptedExecution()
+    assert harness._run(execution, product, AgentResult()).status == "succeeded"
+    overlay = json.loads(execution.calls[2][1]["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert overlay["permission"] == expected
+    assert overlay["agent"]["build"]["permission"] == expected
+
+
+def test_events_reject_foreign_session_and_keep_prior_parts(tmp_path):
+    product = OpenCodeSerializer().serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    part = {"id": "prt_1", "sessionID": product.session_id, "messageID": "msg_1", "type": "text", "text": "kept", "time": {"end": 1}}
+    events = [
+        {"type": "text", "timestamp": 1, "sessionID": product.session_id, "part": part},
+        {"type": "text", "timestamp": 2, "sessionID": "ses_other", "part": part},
+    ]
+    product.readEvent(json.dumps(events[0]))
+    with pytest.raises(ValueError):
+        product.readEvent(json.dumps(events[1]))
+    serializer = OpenCodeSerializer()
+    assert [turn.content for turn in serializer.deserialize(product)] == ["kept"]
+    assert serializer.deserialize(product) == []
+
+
+@pytest.mark.parametrize("export_text,expected", [("answer", "succeeded"), ("changed", "failed")])
+def test_streamed_part_must_match_export(tmp_path, export_text, expected):
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("go")])
+    product = harness.serializer.serialize(context, tmp_path)
+    result = harness._run(ScriptedExecution(export_text=export_text), product, AgentResult(), on_turn=context.turns.append)
+    assert result.status == expected
+    assert result.text == context.turns[-1].content == "answer"
+    assert product.document["messages"][-1]["parts"][0]["text"] == "answer"
+
+
+@pytest.mark.parametrize("omission", ["part", "message"])
+def test_export_must_include_consumed_streamed_part(tmp_path, omission):
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("go")])
+    product = harness.serializer.serialize(context, tmp_path)
+    result = harness._run(ScriptedExecution(omission=omission), product, AgentResult(), on_turn=context.turns.append)
+    assert result.status == "failed"
+    assert result.text == "answer"
+    assert [turn.content for turn in context.turns] == ["go", "answer"]
+
+
+def test_export_may_omit_incomplete_unconsumed_part(tmp_path):
+    serializer = OpenCodeSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    part = {"id": "p", "sessionID": product.session_id, "messageID": "m", "type": "text", "text": "partial", "time": {"start": 1}}
+    product.readEvent(json.dumps({"type": "text", "sessionID": product.session_id, "part": part}))
+    assert serializer.deserialize(product) == []
+    product.readExport({"info": {"id": product.session_id}, "messages": []})
+
+
+def test_incomplete_streamed_part_is_completed_by_export(tmp_path):
+    serializer = OpenCodeSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    part = {"id": "p", "sessionID": product.session_id, "messageID": "m", "type": "text", "text": "partial", "time": {"start": 1}}
+    product.readEvent(json.dumps({"type": "text", "sessionID": product.session_id, "part": part}))
+    assert serializer.deserialize(product) == []
+    complete = {**part, "text": "complete", "time": {"start": 1, "end": 2}}
+    product.readExport({"info": {"id": product.session_id}, "messages": [{"info": {"id": "m", "role": "assistant"}, "parts": [complete]}]})
+    assert [turn.content for turn in serializer.deserialize(product)] == ["complete"]
+    assert serializer.deserialize(product) == []
+
+
+def test_valid_export_part_before_malformed_part_is_delivered_and_fails(tmp_path):
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("go")])
+    product = harness.serializer.serialize(context, tmp_path)
+    result = harness._run(ScriptedExecution(export_only=True, malformed=True), product, AgentResult(), on_turn=context.turns.append)
+    assert result.status == "failed"
+    assert result.text == "answer"
+    assert [turn.content for turn in context.turns] == ["go", "answer"]
+    with pytest.raises(ValueError, match="Invalid OpenCode text part"):
+        harness.serializer.deserialize(product)
+
+
+@pytest.mark.parametrize("bad_part", [
+    {"id": "bad", "type": "text", "text": "bad", "time": None},
+    {"id": "bad", "type": "text", "text": "bad", "time": 7},
+    {"id": "bad", "type": "tool", "state": []},
+    {"id": "bad", "type": "unknown"},
+])
+def test_bad_export_after_answer_preserves_prefix_through_harness_final_drain(tmp_path, bad_part):
+    class BadExport(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            response = super().execute(argv, **kwargs)
+            if argv[1] != "export":
+                return response
+            export = json.loads(response.stdout)
+            export["messages"][0]["parts"].append(bad_part)
+            return ExecutionResult("exited", 0, json.dumps(export))
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("go")])
+    execution = Execution(config)
+    execution.execute = BadExport(export_only=True).execute
+    try:
+        result = harness.run(execution, context, AgentResult(), on_turn=context.turns.append)
+    finally:
+        execution.close()
+    assert result.status == "failed"
+    assert result.text == "answer"
+    assert [turn.content for turn in context.turns] == ["go", "answer"]
+
+
+@pytest.mark.parametrize("bad_message", [False, True])
+def test_export_structure_error_drains_valid_prefix(tmp_path, bad_message):
+    class BrokenExport(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            response = super().execute(argv, **kwargs)
+            if argv[1] != "export":
+                return response
+            export = json.loads(response.stdout)
+            if bad_message:
+                export["messages"].append({"info": {}, "parts": []})
+            else:
+                export["messages"][0]["parts"].append({"type": "text", "text": "invalid"})
+            return ExecutionResult("exited", 0, json.dumps(export))
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("go")])
+    product = harness.serializer.serialize(context, tmp_path)
+    result = harness._run(BrokenExport(export_only=True), product, AgentResult(), on_turn=context.turns.append)
+    assert result.status == "failed"
+    assert result.text == "answer"
+    assert [turn.content for turn in context.turns] == ["go", "answer"]
+    assert harness.serializer.deserialize(product) == []
+
+
+def test_export_bool_is_not_equal_to_numeric_stream_value(tmp_path):
+    serializer = OpenCodeSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    part = {"id": "p", "sessionID": product.session_id, "messageID": "m", "type": "text", "text": "answer", "time": {"end": 1}, "data": [{"flag": True}]}
+    product.readEvent(json.dumps({"type": "text", "sessionID": product.session_id, "part": part}))
+    assert serializer.deserialize(product)[0].content == "answer"
+    changed = {**part, "data": [{"flag": 1}]}
+    with pytest.raises(ValueError, match="differs"):
+        product.readExport({"info": {"id": product.session_id}, "messages": [{"info": {"id": "m", "role": "assistant"}, "parts": [changed]}]})
+
+
+@pytest.mark.parametrize("probe,expected", [
+    (ExecutionResult("timed_out", None, stderr="secret"), "OpenCode version probe timed out after 10 seconds"),
+    (ExecutionResult("exited", 17, stderr="secret"), "OpenCode version probe exited with code 17"),
+])
+def test_version_probe_reports_safe_failure(tmp_path, probe, expected):
+    class FailedProbe(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            assert argv[1] == "--version"
+            return probe
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    result = harness._run(FailedProbe(), product, AgentResult())
+    assert result.status == "failed" and result.error == expected
+
+
+@pytest.mark.parametrize(
+    "export_status, expected", [("cancelled", "cancelled"), ("failed", "failed")],
+)
+def test_export_failure_keeps_completed_run_events(
+    tmp_path, export_status, expected,
+):
+    config = AgentConfig._create(
+        tmp_path,
+        harness=HarnessConfig("opencode", {}),
+        provider_config=ProviderConfig(),
+        env=EnvConfig(tmp_path),
+        model=None,
+    )
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    context = AgentContext(turns=[Prompt("question")])
+    product = harness.serializer.serialize(context, tmp_path)
+    execution = ScriptedExecution(export_status=export_status)
+
+    result = harness._run(execution, product, AgentResult(), on_turn=context.turns.append)
+
+    assert result.status == expected
+    assert result.text == "answer"
+    assert isinstance(context.turns[-1], Answer)
+    assert context.turns[-1].content == "answer"
+
+
+def test_zero_exit_without_session_finish_fails(tmp_path):
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    result = harness._run(ScriptedExecution(finish="tool-calls"), product, AgentResult(), on_turn=lambda turn: None)
+    assert result.status == "failed"
+
+
+@pytest.mark.parametrize("finish,expected", [("tool-calls", "failed"), ("stop", "succeeded")])
+def test_failed_tool_depends_on_session_finish(tmp_path, finish, expected):
+    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    result = harness._run(ScriptedExecution(finish=finish, failed_tool=True), product, AgentResult(), on_turn=lambda turn: None)
+    assert result.status == expected

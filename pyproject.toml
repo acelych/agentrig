@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentrig"
+version = "0.1.0"
+description = "Configurable agent execution with pluggable harness products"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agentrig", "agentrig.*"]
+
+[tool.setuptools.package-data]
+agentrig = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib --strict-markers"
+markers = [
+    "unit: single domain behavior or validation, isolated from real CLI, HTTP, Git and subprocesses",
+    "integration: collaboration with real facilities such as HTTP, subprocesses, or a sandbox",
+    "e2e: complete path from the public entry",
+    "fake_model: e2e driven by a substitute Agent or harness",
+    "real_model: e2e driven by a real model; live tests are opt-in and outside default testpaths",
+]

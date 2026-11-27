@@ -1,0 +1,149 @@
+{
+  "version": "1.19.4",
+  "source": "Captured from opencode run --format json and opencode export",
+  "parts": [
+    {
+      "type": "tool",
+      "tool": "write",
+      "callID": "call_write_1",
+      "state": {
+        "status": "completed",
+        "input": {
+          "filePath": "/tmp/oc-probe-q6dmixy6/work/demo.txt",
+          "content": "alpha\nbeta\n"
+        },
+        "output": "Wrote file successfully.",
+        "metadata": {
+          "diagnostics": {},
+          "filepath": "/tmp/oc-probe-q6dmixy6/work/demo.txt",
+          "exists": false,
+          "truncated": false
+        },
+        "title": "tmp/oc-probe-q6dmixy6/work/demo.txt",
+        "time": {
+          "start": 1795664491122,
+          "end": 1795664491129
+        }
+      },
+      "id": "prt_215f1b26b001OfWQ32d61RyC7m",
+      "sessionID": "ses_dea0e5426ffewR3MR6GJL2CF5o",
+      "messageID": "msg_215f1ae0f001Nd7q80K3L3FX15"
+    },
+    {
+      "type": "tool",
+      "tool": "todowrite",
+      "callID": "call_todowrite_2",
+      "state": {
+        "status": "completed",
+        "input": {
+          "todos": [
+            {
+              "content": "Check demo.txt",
+              "status": "in_progress",
+              "priority": "high"
+            }
+          ]
+        },
+        "output": "[\n  {\n    \"content\": \"Check demo.txt\",\n    \"status\": \"in_progress\",\n    \"priority\": \"high\"\n  }\n]",
+        "metadata": {
+          "todos": [
+            {
+              "content": "Check demo.txt",
+              "status": "in_progress",
+              "priority": "high"
+            }
+          ],
+          "truncated": false
+        },
+        "title": "1 todos",
+        "time": {
+          "start": 1795664491157,
+          "end": 1795664491158
+        }
+      },
+      "id": "prt_215f1b291001ncfpVcTK93EHh8",
+      "sessionID": "ses_dea0e5426ffewR3MR6GJL2CF5o",
+      "messageID": "msg_215f1b281001Kn3U1t2aLpRVCc"
+    },
+    {
+      "type": "tool",
+      "tool": "bash",
+      "callID": "call_bash_3",
+      "state": {
+        "status": "completed",
+        "input": {
+          "command": "sleep 0.6 && echo bash-ok"
+        },
+        "output": "bash-ok\n",
+        "metadata": {
+          "output": "bash-ok\n",
+          "exit": 0,
+          "truncated": false
+        },
+        "title": "sleep 0.6 && echo bash-ok",
+        "time": {
+          "start": 1795664491178,
+          "end": 1795664491822
+        }
+      },
+      "id": "prt_215f1b2a7001X3FzzFFUzu8ZDW",
+      "sessionID": "ses_dea0e5426ffewR3MR6GJL2CF5o",
+      "messageID": "msg_215f1b29b001pckRc3VvXhhG5R"
+    },
+    {
+      "type": "tool",
+      "tool": "webfetch",
+      "callID": "call_webfetch_4",
+      "state": {
+        "status": "completed",
+        "input": {
+          "url": "http://127.0.0.1:43993/fetch-target",
+          "format": "text"
+        },
+        "output": "fetched-body-from-local-server\nsecond-line\n",
+        "metadata": {
+          "truncated": false
+        },
+        "title": "http://127.0.0.1:43993/fetch-target (text/plain; charset=utf-8)",
+        "time": {
+          "start": 1795664491842,
+          "end": 1795664491844
+        }
+      },
+      "id": "prt_215f1b53f001072uGc2Hu9zIxA",
+      "sessionID": "ses_dea0e5426ffewR3MR6GJL2CF5o",
+      "messageID": "msg_215f1b534001mtiT6oNL1i4Aha"
+    },
+    {
+      "type": "tool",
+      "tool": "task",
+      "callID": "call_task_5",
+      "state": {
+        "status": "completed",
+        "input": {
+          "description": "Inspect workspace via subagent",
+          "prompt": "PROBE_SUBAGENT_PROMPT: list files",
+          "subagent_type": "general"
+        },
+        "output": "<task id=\"ses_dea0e4aa8ffezAs2om6TGgK83M\" state=\"completed\">\n<task_result>\nSubagent finished finding existing.txt.\n</task_result>\n</task>",
+        "metadata": {
+          "parentSessionId": "ses_dea0e5426ffewR3MR6GJL2CF5o",
+          "sessionId": "ses_dea0e4aa8ffezAs2om6TGgK83M",
+          "model": {
+            "modelID": "stub-model",
+            "providerID": "stub"
+          },
+          "truncated": false
+        },
+        "title": "Inspect workspace via subagent",
+        "time": {
+          "start": 1795664491865,
+          "end": 1795664492202
+        }
+      },
+      "id": "prt_215f1b55300189g4gUNEgGsjrx",
+      "sessionID": "ses_dea0e5426ffewR3MR6GJL2CF5o",
+      "messageID": "msg_215f1b549001i9LHr2u4ImYpdd"
+    }
+  ]
+}

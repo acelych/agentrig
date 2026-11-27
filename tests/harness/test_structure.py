@@ -1,0 +1,104 @@
+"""Harness contracts and upstream dependency boundaries."""
+
+import ast
+from importlib.util import resolve_name
+from inspect import isabstract
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from agentrig.harness.base import Harness, HarnessFactory, HarnessState
+from agentrig.harness.serializer import HarnessContext, HarnessSerializer
+
+pytestmark = pytest.mark.unit
+
+
+def test_configuration_modules_are_split_by_responsibility():
+    import importlib
+
+    config = importlib.import_module("agentrig.utils.config")
+    builder = importlib.import_module("agentrig.utils.configbuilder")
+    assert config.AgentConfig is builder.AgentConfig
+    assert builder.AgentConfigBuilder is not None
+    for removed in ("agentrig.configuration", "agentrig.utils.configuration"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(removed)
+
+
+def test_abstract_contracts_and_factory_defaults():
+    assert isabstract(Harness)
+    assert Harness.__abstractmethods__ == {"_run"}
+    assert isabstract(HarnessFactory)
+    assert HarnessFactory.__abstractmethods__ == {"validate", "createHarness"}
+    assert isabstract(HarnessSerializer)
+    assert HarnessSerializer.__abstractmethods__ == {"serialize", "deserialize", "tokenUsage"}
+    assert issubclass(HarnessContext, object)
+    assert HarnessFactory.getProvidedModelList() == ()
+    assert HarnessFactory.getRequiredPaths({}) == ()
+    assert HarnessFactory.getHarnessOptions() is None
+    assert {state.name for state in HarnessState} == {"READY", "RUNNING", "CLOSING", "CLOSED", "FAULTED"}
+    for name in ("prepare", "default", "listModels", "complete", "fail", "cancel", "runner", "context", "status", "text", "error", "artifacts"):
+        assert not hasattr(Harness, name)
+
+
+def module_imports(path, root):
+    relative = path.relative_to(root).with_suffix("")
+    package = ".".join(("agentrig", *relative.parts[:-1]))
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            name = "." * node.level + (node.module or "")
+            yield resolve_name(name, package) if node.level else name
+
+
+def test_upstream_dependencies_and_construction_boundary():
+    root = Path(__file__).resolve().parents[2] / "agentrig"
+    for file in root.rglob("*.py"):
+        dependencies = set(module_imports(file, root))
+        assert not any(name == "kplibr" or name.startswith("kplibr.") for name in dependencies), file
+        assert not any(name == "libview" or name.startswith("libview.") for name in dependencies), file
+        if file.is_relative_to(root / "harness"):
+            assert not any(name == "agentrig" or name == "agentrig.agent" or name.startswith("agentrig.agent.") for name in dependencies), file
+        if file.is_relative_to(root / "exec"):
+            assert not any(name == "agentrig" or name == "agentrig.harness" or name.startswith("agentrig.harness.") for name in dependencies), file
+    dependencies = set(module_imports(root / "agent.py", root))
+    assert any(name == "agentrig.utils.configbuilder" or name.startswith("agentrig.utils.configbuilder.") for name in dependencies)
+    assert not any(name.startswith("agentrig.harness.entry") for name in dependencies)
+
+
+def test_execution_facilities_do_not_import_entries_or_harness():
+    package = Path(__file__).resolve().parents[2] / "agentrig"
+    assert (package / "harness" / "entry" / "opencode.py").is_file()
+    for file in (package / "exec").glob("*.py"):
+        dependencies = set(module_imports(file, package))
+        assert not any(name == "agentrig" or name == "agentrig.harness" or name.startswith("agentrig.harness.") for name in dependencies), file
+
+
+@pytest.mark.integration
+def test_public_import_is_independent_of_downstream_and_products(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    code = '''
+import importlib.abc
+import sys
+class NoApplication(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "kplibr" or fullname.startswith("kplibr."):
+            raise ImportError("Upstream must not load the application")
+        if fullname == "libview" or fullname.startswith("libview."):
+            raise ImportError("Upstream must not load the application")
+sys.meta_path.insert(0, NoApplication())
+sys.path.insert(0, sys.argv[1])
+import agentrig
+for name in agentrig.__all__:
+    getattr(agentrig, name)
+assert "agentrig.harness.entry" not in sys.modules
+assert not any(name == "kplibr" or name.startswith("kplibr.") for name in sys.modules)
+assert not any(name == "libview" or name.startswith("libview.") for name in sys.modules)
+assert "RunEnvironment" not in agentrig.__all__
+'''
+    result = subprocess.run([sys.executable, "-I", "-c", code, str(root)], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr

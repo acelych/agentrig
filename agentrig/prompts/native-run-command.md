@@ -1,0 +1,1 @@
+Run one command in the invocation working directory. Supply argv as a nonempty array of strings and optional standard input. The command runs under the invocation execution policy and returns its exit code, standard output and standard error.

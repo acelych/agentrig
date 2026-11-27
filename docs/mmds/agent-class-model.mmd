@@ -1,0 +1,440 @@
+classDiagram
+    direction TB
+    class Agent {
+        +Agent(builder)
+        +cfg : AgentConfig
+        +exe : Execution
+        -harness : Harness
+        -run_lock : Lock
+        -cancel_lock : Lock
+        -context_save_lock : Lock
+        -closed : bool
+        -closing : bool
+        +__enter__() Agent
+        +__exit__(exc_type, exc_val, exc_tb) bool
+        +run(context, prompt) AgentResult
+        +stream(context, prompt) Iterator~TurnContext | AgentResult~
+        +arun(context, prompt) Awaitable~AgentResult~
+        +astream(context, prompt) AsyncIterator~TurnContext | AgentResult~
+        +copyWorkspace(destination) Optional~Path~
+        +loadContext(id) AgentContext
+        +saveContext(context)
+        +listContexts() List~String~
+        +tokenUsage(context, unit) Optional~int~
+        +cancel()
+        +close()
+    }
+    namespace Utils {
+        class AgentResultStatus {
+            <<enumeration>>
+            PENDING
+            RUNNING
+            SUCCEEDED
+            FAILED
+            CANCELLED
+            UNSUPPORTED
+        }
+        class AgentResult {
+            +status : AgentResultStatus
+            +text : String
+            +error : Optional~String~
+            +artifacts : Mapping
+            +complete : bool
+            +context_id : String
+            +added_turn_ids : Tuple~String~
+            +turns : int
+            +markRunning() AgentResult
+            +appendText(text) AgentResult
+            +addArtifact(name, path) AgentResult
+            +markSucceeded() AgentResult
+            +markFailed(error) AgentResult
+            +markCancelled() AgentResult
+            +markUnsupported(error) AgentResult
+            +setContextTurns(context_id, turn_ids) AgentResult
+        }
+        class AgentConfig {
+            +harness : HarnessConfig
+            +provider_config : ProviderConfig
+            +env : EnvConfig
+            +model() Optional~ModelSpec~
+            +contextDirectory() Path
+            +toBuilder() AgentConfigBuilder
+            +close()
+            +__enter__() AgentConfig
+            +__exit__(exc_type, exc_val, exc_tb) bool
+        }
+        class ModelSpec {
+            +provider : String
+            +api_format : ApiFormat
+            +name : String
+            +effects : Tuple~String~
+            +effect : Optional~String~
+            +context_window : Optional~int~
+            +max_tokens : Optional~int~
+            +selectEffect(effect) ModelSpec
+            +format() String
+            +toJson() Mapping
+            +fromJson(value) ModelSpec$
+        }
+        class ApiFormat {
+            <<enumeration>>
+            OPENAI
+            OPENAI_COMPATIBLE
+        }
+        class EnvConfig {
+            +workspace : Optional~Path~
+            +runtime_workspace : Path
+            +owns_workspace : bool
+            +paths : Tuple~Tuple~
+            +runtime_paths : Tuple~Tuple~
+            +env_vals : Mapping~String,String~
+            +mode : String
+            -_runtime_env_vals : Dict~String,String~
+            -_env_lock : Lock
+            +runtime_env_vals() Mapping~String,String~
+            +setEnv(key, value)
+            +updateEnv(values)
+            +unsetEnv(key)
+        }
+        class ProviderConfig {
+            +providers : Mapping~String,ProviderSpec~
+            +get(name) Optional~ProviderSpec~
+            +require(name) ProviderSpec
+            +names() Tuple~String~
+            +validateName(value) String
+            +validateGateway(value) String
+        }
+        class ProviderSpec {
+            +api_format : ApiFormat
+            +gateway : String
+            +api_key : String
+            +models : Tuple~ModelSpec~
+        }
+        class HarnessConfig {
+            +name : String
+            +options : Mapping~String,Object~
+        }
+        class AgentContext {
+            +id : String
+            +revision : int
+            +persist : PersistContext
+            +turns : List~TurnContext~
+            -run_lock : Lock
+            +AgentContext()
+            +setRevision(value)
+            +validate()
+            +toJson() Mapping
+            +fromJson(value) AgentContext$
+        }
+        class PersistContext {
+            +system : SystemContext
+            +project : ProjectContext
+            +toJson() Mapping
+            +fromJson(value) PersistContext$
+        }
+        class SystemContext {
+            +meta : String
+            +tools : String
+            +skills : Mapping&lt;String, Tuple&lt;String, Path&gt;&gt;
+            +toJson() Mapping
+            +fromJson(value) SystemContext$
+        }
+        class ProjectContext {
+            +texts : List~String~
+            +files : List~Path~
+            +ProjectContext()
+            +toJson() Mapping
+            +fromJson(value) ProjectContext$
+        }
+        class TurnContext {
+            <<abstract>>
+            +id : String
+            +toJson() Mapping
+            +fromJson(value) TurnContext$
+        }
+        class Prompt {
+            +content : String
+            +files : List~Path~
+            +skills : List~String~
+            +fromInput(value) Prompt$
+        }
+        class Reasoning {
+            +state : ReasoningState
+            +content : Optional~String~
+        }
+        class ReasoningState {
+            <<enumeration>>
+            FULL
+            SUMMARY
+            UNAVAILABLE
+        }
+        class Answer {
+            +content : String
+        }
+        class ToolCall {
+            <<abstract>>
+            +call_id : String
+            +status : ToolStatus
+            +error : Optional~String~
+        }
+        class ToolStatus {
+            <<enumeration>>
+            SUCCEEDED
+            FAILED
+            CANCELLED
+            REJECTED
+        }
+        class ReadToolCall {
+            +path : Path
+            +offset : Optional~int~
+            +limit : Optional~int~
+            +content : String
+            +truncated : bool
+        }
+        class WriteToolCall {
+            +path : Path
+            +content : String
+            +existed : Optional~bool~
+            +output : String
+        }
+        class EditToolCall {
+            +path : Path
+            +line : int
+            +before : String
+            +after : String
+        }
+        class GrepToolCall {
+            +pattern : String
+            +path : Optional~Path~
+            +include : Optional~String~
+            +matches : Tuple~Mapping~
+            +truncated : bool
+        }
+        class GlobToolCall {
+            +pattern : String
+            +path : Optional~Path~
+            +matches : Tuple~Path~
+            +truncated : bool
+        }
+        class BashToolCall {
+            +command : String
+            +workdir : Optional~Path~
+            +input : Optional~String~
+            +exit_code : Optional~int~
+            +stdout : String
+            +stderr : String
+        }
+        class WebFetchToolCall {
+            +url : String
+            +format : Optional~String~
+            +content : String
+            +content_type : Optional~String~
+            +truncated : bool
+        }
+        class SubagentToolCall {
+            +agent_type : String
+            +description : String
+            +prompt : String
+            +output : String
+            +task_id : Optional~String~
+        }
+        class CustomToolCall {
+            +harness_name : String
+            +name : String
+            +request : Mapping
+            +response : Mapping
+        }
+    }
+    namespace Construction {
+        class AgentConfigBuilder {
+            +AgentConfigBuilder(source)
+            +env : EnvConfigBuilder
+            +harness : HarnessConfigBuilder
+            +provider : ProviderConfigBuilder
+            +revision : Optional~int~
+            -_model : Optional~ModelSpec~
+            -_published_document : Optional~Mapping~
+            +adapterDirectory(root) Path$
+            +directory() Path
+            +publishedDocument() Optional~Mapping~
+            +contextDirectory() Path
+            +loadFrom(root) AgentConfigBuilder$
+            +createFrom(root, sections, validateCandidate) AgentConfigBuilder$
+            +updateFrom(root, patch, expectedRevision, validateCandidate) AgentConfigBuilder$
+            +saveTo(root, expectedRevision) AgentConfigBuilder
+            +model(value)
+            +validate()
+            +build() AgentConfig
+        }
+        class ProviderConfigBuilder {
+            -root : AgentConfigBuilder
+            -_providers : Dict~String,ProviderSpec~
+            +providers(value)
+            +getProvidedModelList(provider, api_format, gateway, api_key) Tuple~ModelSpec~$
+            +verified(provider, api_format, gateway, api_key, model=None) bool$
+        }
+        class EnvConfigBuilder {
+            -root : AgentConfigBuilder
+            -_workspace : Optional~Path~
+            -_paths : Tuple~Tuple~
+            -_env_vals : Dict~String,String~
+            -_mode : String
+            +workspace(value)
+            +paths(value)
+            +env_vals(value)
+            +mode(value)
+        }
+        class HarnessConfigBuilder {
+            -root : AgentConfigBuilder
+            -_name : String
+            -_options : Dict~String,Object~
+            +name(value)
+            +options(value)
+            +factory() type~HarnessFactory~
+        }
+    }
+    namespace HarnessContracts {
+        class HarnessFactory {
+            <<abstract factory>>
+            +name : String$
+            +validate(builder)$
+            +getProvidedModelList() Tuple~ModelSpec~$
+            +getHarnessOptions() Optional~Mapping~$
+            +getRequiredPaths(env_vals) Tuple~Tuple~$
+            +createHarness(config) Harness$
+        }
+        class Harness {
+            <<abstract>>
+            -cfg : AgentConfig
+            +state : HarnessState
+            +serializer : HarnessSerializer
+
+            +Harness(cfg, serializer)
+            +run(execution : Execution, context, result, on_turn=None) AgentResult
+            +tokenUsage(context, unit) Optional~int~
+            +close()
+            #_run(execution : Execution, context : HarnessContext, result, on_turn=None) AgentResult*
+        }
+        class HarnessSerializer {
+            <<abstract product>>
+            +serialize(context : AgentContext, workspace : Path) HarnessContext*
+            +deserialize(source : HarnessContext) List~TurnContext~*
+            +tokenUsage(context : HarnessContext, unit) Optional~int~*
+        }
+        class HarnessContext {
+            <<abstract product>>
+        }
+        class HarnessState {
+            <<enumeration>>
+            READY
+            RUNNING
+            CLOSING
+            CLOSED
+            FAULTED
+        }
+    }
+    namespace OpenCodeProduct {
+        class OpenCodeHarnessFactory
+        class OpenCodeSerializer
+        class OpenCodeContext
+        class OpenCodeHarness
+    }
+    namespace NativeProduct {
+        class NativeHarnessFactory
+        class NativeSerializer
+        class NativeContext
+        class NativeHarness
+    }
+    namespace Exec {
+        class Execution {
+            -cfg : AgentConfig
+            -active_process : Optional~Popen~
+            -cancel_requested : Event
+            -process_lock : Lock
+            -closed : bool
+            +Execution(cfg)
+            +execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None) ExecutionResult
+            +cancel()
+            +resetCancellation()
+            +close()
+        }
+        class ExecutionResult {
+            <<value object>>
+            +status : String
+            +returncode : Optional~int~
+            +stdout : String
+            +stderr : String
+            +error : Optional~String~
+            +ExecutionResult(status, returncode, stdout, stderr, error)
+        }
+    }
+    Agent *-- AgentConfig : cfg
+    Agent *-- Harness : harness
+    Agent *-- Execution : exe
+    Agent ..> HarnessFactory : Builder 解析／创建 Harness
+    Agent ..> AgentContext : 存取、运行期借用与实时追加
+    Agent ..> AgentResult : «create»
+    Agent ..> TurnContext : stream／astream 实时产出
+    Agent ..> AgentConfigBuilder : 构造参数
+    AgentResult --> AgentResultStatus : status
+    AgentConfig *-- EnvConfig : env
+    AgentConfig *-- HarnessConfig : harness
+    AgentConfig *-- ProviderConfig : provider_config
+    AgentConfig *-- "0..1" ModelSpec : 构造期固定模型
+    ModelSpec --> ApiFormat : api_format
+    ProviderConfig *-- "0..*" ProviderSpec : providers
+    ProviderSpec --> ApiFormat : api_format
+    ProviderSpec o-- "0..*" ModelSpec : models
+    AgentConfigBuilder *-- EnvConfigBuilder : env
+    AgentConfigBuilder *-- HarnessConfigBuilder : harness
+    AgentConfigBuilder *-- ProviderConfigBuilder : provider
+    AgentConfigBuilder ..> AgentConfig : 构建并移交唯一运行配置
+    AgentConfigBuilder ..> HarnessFactory : 从 harness.__all__ 解析／校验
+    ProviderConfigBuilder ..> ModelSpec : provider 发现／验证
+    HarnessFactory ..> AgentConfig : createHarness(config)
+    HarnessFactory ..> ModelSpec : 构建期类方法返回
+    AgentContext *-- PersistContext : persist
+    AgentContext o-- "0..*" TurnContext : turns／可编辑有序列表
+    PersistContext *-- SystemContext : system
+    PersistContext *-- ProjectContext : project
+    Prompt --|> TurnContext
+    Reasoning --|> TurnContext
+    Answer --|> TurnContext
+    ToolCall --|> TurnContext
+    Reasoning --> ReasoningState : state
+    ToolCall --> ToolStatus : status
+    ReadToolCall --|> ToolCall
+    WriteToolCall --|> ToolCall
+    EditToolCall --|> ToolCall
+    GrepToolCall --|> ToolCall
+    GlobToolCall --|> ToolCall
+    BashToolCall --|> ToolCall
+    WebFetchToolCall --|> ToolCall
+    SubagentToolCall --|> ToolCall
+    CustomToolCall --|> ToolCall
+    Harness ..> AgentContext : run参数
+    Harness ..> AgentResult : 更新并返回
+    Harness ..> TurnContext : on_turn 增量推送
+    Harness ..> Execution : run参数
+    Harness ..> ExecutionResult : 消费命令结果
+    Harness --> AgentConfig : cfg
+    Harness *-- HarnessSerializer : serializer
+    Harness ..> HarnessContext : _run
+    Harness --> HarnessState : state
+    HarnessFactory ..> Harness : creates
+    HarnessFactory ..> HarnessSerializer : creates
+    HarnessSerializer ..> AgentContext : serialize
+    HarnessSerializer ..> TurnContext : deserialize 增量译出
+    HarnessSerializer ..> HarnessContext : creates／consumes
+    OpenCodeHarnessFactory --|> HarnessFactory
+    OpenCodeHarnessFactory ..> OpenCodeHarness : creates
+    OpenCodeHarnessFactory ..> OpenCodeSerializer : creates
+    OpenCodeSerializer ..> OpenCodeContext : creates
+    OpenCodeHarness ..> OpenCodeContext : executes
+    NativeHarnessFactory --|> HarnessFactory
+    NativeHarnessFactory ..> NativeHarness : creates
+    NativeHarnessFactory ..> NativeSerializer : creates
+    NativeSerializer ..> NativeContext : creates
+    NativeHarness ..> NativeContext : executes
+    Execution --> AgentConfig : cfg
+    Execution ..> ExecutionResult : «create»

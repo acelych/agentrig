@@ -26,8 +26,48 @@ with Agent(AgentConfigBuilder.loadFrom()) as agent:
 
 ## 安装与测试
 
+### 方式一：克隆仓库并通过管理脚本安装到当前 Python 环境
+
 ```bash
-pip install -e ".[test]"
+git clone <repo-url> agentrig
+cd agentrig
+
+./scripts/setup.py                      # 交互式菜单（方向键选择，含 git describe 版本对比）
+./scripts/setup.py install              # 安装到当前激活的 Python 3.11+ 环境
+./scripts/setup.py install -e           # 可编辑模式（开发联调推荐）
+./scripts/setup.py install --with-test  # 一并安装 pytest 测试依赖
+./scripts/setup.py update               # git pull --ff-only 并在版本变化时刷新安装
+./scripts/setup.py reinstall            # 强制重装
+./scripts/setup.py uninstall            # 卸载（不删除 ~/.agents/agentrig/）
+./scripts/setup.py status               # 查看当前环境并对比已安装与目标版本（git describe）
+```
+
+`./scripts/setup.sh` 作为薄入口保留，与 `./scripts/setup.py` 参数完全等价。脚本优先使用目标环境的 `pip`，若虚拟环境由 `uv` 创建且未内置 `pip` 则自动回退到 `uv pip`，无 `setuptools` 时自动离线打包安装；也可通过 `--python <path>` 或环境变量 `PYTHON` 指定解释器。
+
+### 交互式配置 `~/.agents/agentrig/config.json`
+
+```bash
+./scripts/config.py                     # 交互式 CRUD（Providers / Models / Defaults / Validate）
+./scripts/config.py --show              # 查看脱敏后的配置摘要与 JSON
+./scripts/config.py --validate          # 校验当前默认配置
+./scripts/config.py --root ./my-cfg     # 指定独立配置目录
+```
+
+`scripts/setup.py` 与 `scripts/config.py` 共用纯标准库终端交互层 [scripts/_tui.py](scripts/_tui.py)，全部配置持久化均直接通过 `AgentConfigBuilder` / `ProviderConfigBuilder` 公开契约完成（自带目录锁、乐观锁 `revision`、`0700`/`0600` 权限与凭据脱敏）。
+
+### 方式二：下游项目通过 Git URL 直接声明依赖
+
+不上传 PyPI 时，下游项目可直接在 `pyproject.toml` 中按 tag 或 commit 声明依赖：
+
+```toml
+dependencies = [
+    "agentrig @ git+https://<host>/<org>/agentrig.git@<tag-or-commit>",
+]
+```
+
+### 运行测试
+
+```bash
 python -m pytest -q
 ```
 

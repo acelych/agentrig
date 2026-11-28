@@ -21,7 +21,7 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append((self.path, self.headers.get("Authorization"), payload))
+            requests.append((self.path, self.headers.get("Authorization"), self.headers.get("User-Agent"), payload))
             body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -45,9 +45,9 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
             execution, context, AgentResult(), on_turn=context.turns.append,
         )
         assert result.status == "succeeded" and result.text == "done"
-        assert requests[0][0:2] == ("/v1/chat/completions", "Bearer secret")
-        assert requests[0][2]["stream"] is False
-        assert requests[0][2]["reasoning_effort"] == "high"
+        assert requests[0][0:3] == ("/v1/chat/completions", "Bearer secret", "agentrig/0.1.0")
+        assert requests[0][3]["stream"] is False
+        assert requests[0][3]["reasoning_effort"] == "high"
         assert context.turns[-1].content == "done"
     finally:
         execution.close()

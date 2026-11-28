@@ -68,7 +68,14 @@ class ProviderConfigBuilder:
     def getProvidedModelList(provider, api_format, gateway, api_key):
         ProviderConfig.validateName(provider)
         spec = ProviderSpec(api_format, gateway, api_key)
-        request = Request(spec.gateway.rstrip("/") + "/models", headers={"Authorization": "Bearer " + spec.api_key, "Accept": "application/json"})
+        request = Request(
+            spec.gateway.rstrip("/") + "/models",
+            headers={
+                "Authorization": "Bearer " + spec.api_key,
+                "Accept": "application/json",
+                "User-Agent": "agentrig/0.1.0",
+            },
+        )
         try:
             with urlopen(request, timeout=30) as response:
                 document = json.loads(response.read().decode("utf-8"))

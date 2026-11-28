@@ -319,6 +319,7 @@ def test_gateway_discovery_and_verification(monkeypatch):
     def open_url(request, timeout):
         assert request.full_url == "https://example.test/v1/models"
         assert request.get_header("Authorization") == "Bearer secret"
+        assert request.get_header("User-agent") == "agentrig/0.1.0"
         assert timeout > 0
         return Response()
 

@@ -94,7 +94,11 @@ def _request(payload):
         body["tool_choice"] = "auto"
     if reasoningEffort is not None:
         body["reasoning_effort"] = reasoningEffort
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "agentrig/0.1.0",
+    }
     if apiKey is not None:
         headers["Authorization"] = "Bearer " + apiKey
     request = Request(

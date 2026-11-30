@@ -23,7 +23,7 @@
 ```python
 from agentrig import Agent, AgentConfigBuilder, AgentContext
 
-with Agent(AgentConfigBuilder.loadFrom()) as agent:
+with Agent(AgentConfigBuilder.default()) as agent:
     result = agent.run(AgentContext(), "帮我总结这段日志的关键错误")
     print(result.text)
 ```
@@ -39,17 +39,18 @@ from agentrig import (
     ProviderConfigBuilder,
 )
 
-# 1. 读取默认静态配置 (~/.agents/agentrig/config.json) 并选择模型
-base = AgentConfigBuilder.loadFrom()
-provider = base.provider.providers()["my-provider"]
+# 1. 从默认目录 (~/.agents/agentrig/config.json) 静态读取已保存的 provider，不顺带注入全局默认
+providers = {p.name: p for p in AgentConfigBuilder.getProviderList()}
+provider = providers["my-provider"]
 models = ProviderConfigBuilder.getProvidedModelList(
-    "my-provider", provider.api_format, provider.gateway, provider.api_key,
+    provider.name, provider.api_format, provider.gateway, provider.api_key,
 )
 selected_model = models[0]  # /models 只提供身份，不声明推理强度
 
 # 2. 拼装配置并用 with 管理 Agent 生命周期
 builder = (
-    AgentConfigBuilder(base)
+    AgentConfigBuilder()
+    .provider.providers([provider])
     .harness.name("native")
     .harness.options({"allowedTools": ["run_command"], "requestTimeout": 60})
     .env.mode("sandbox")
@@ -82,24 +83,28 @@ with Agent(builder) as agent:
 
 ```python
 from agentrig import AgentConfigBuilder, ApiFormat, ProviderConfigBuilder
+from agentrig.harness import OpenCodeHarnessFactory
 
-# 从默认目录 (~/.agents/agentrig) 读取一份 provider、可选全局默认与 revision 快照
-# 也可传入显式目录 loadFrom("./my-agent-dir")
-base = AgentConfigBuilder.loadFrom()
+# 从默认目录 (~/.agents/agentrig) 读取默认静态配置（含 provider、全局默认与 revision）
+# 如需从自定义目录加载，使用 AgentConfigBuilder.load("./my-agent-dir")
+base = AgentConfigBuilder.default()
+
+# 若只想取某个已保存的 provider 资源而不加载全局默认，可调用静态方法：
+saved_providers = AgentConfigBuilder.getProviderList()
 
 # 构建前直接用静态方法校验网关连通性与拉取模型列表，无需先构造 Agent
 spec = base.provider.providers()["my-provider"]
 ok = ProviderConfigBuilder.verified(
-    "my-provider", spec.api_format, spec.gateway, spec.api_key,
+    spec.name, spec.api_format, spec.gateway, spec.api_key,
 )
 models = ProviderConfigBuilder.getProvidedModelList(
-    "my-provider", spec.api_format, spec.gateway, spec.api_key,
+    spec.name, spec.api_format, spec.gateway, spec.api_key,
 )
 
 # 从已配置的自述模型选择声明过的强度，再验证远端模型身份
 chosen = spec.models[0].selectEffect("high")
 if not ProviderConfigBuilder.verified(
-    "my-provider", spec.api_format, spec.gateway, spec.api_key, chosen,
+    spec.name, spec.api_format, spec.gateway, spec.api_key, chosen,
 ):
     raise ValueError("模型身份不在远端列表中")
 
@@ -113,53 +118,50 @@ readonly_builder = (
     .model(chosen)
 )
 
+# harness.name 既支持字符串，也支持直接传入已导出的 Factory 类
 opencode_builder = (
     AgentConfigBuilder(base)
-    .harness.name("opencode")
+    .harness.name(OpenCodeHarnessFactory)
     .harness.options({"permissions": {"*": "allow"}})  # 非交互模式下禁止 "ask"
     .env.mode("sandbox")
     .env.workspace("./work-dir")      # 显式工作区天然可读写，无需重复写入 paths
     .model(chosen)
 )
+
+# 若想显式读取本机 OpenCode 的真实安装默认配置并注入 Builder：
+opencode_local_default = AgentConfigBuilder().harness.default(OpenCodeHarnessFactory)
 ```
 
-此例要求 `spec.models[0]` 已自述支持 `high`。标准 `/models` 候选只有身份，`verified` 只核对 provider／API 格式／模型名，不证明推理能力或传输支持；选定 effect 必须属于 ModelSpec 自述的 effects，具体 Factory 还会校验能否传输该 effect。`harness.name(value)` 在有效产品变化时自动清空旧 options，同名保留，非法名称不改变状态。
+此例要求 `spec.models[0]` 已自述支持 `high`。标准 `/models` 候选只有身份，`verified` 只核对 provider／API 格式／模型名，不证明推理能力或传输支持；选定 effect 必须属于 ModelSpec 自述的 effects，具体 Factory 还会校验能否传输该 effect。`harness.name(value)` 在有效产品变化时自动清空旧 options，同名保留，非法名称或未导出类不改变状态。
 
 > [!TIP]
-> `AgentConfigBuilder(base)` 会复制所有静态构建输入，但不会修改原 `base`，也不会复制文件发布版本（`revision`）。你可以放心地以一份公共基线派生任意多个不同角色的配置。
+> `AgentConfigBuilder(base)` 会复制所有静态构建输入（含 `env.home`），但不会修改原 `base`，也不会复制文件发布版本（`revision`）。你可以放心地以一份公共基线派生任意多个不同角色的配置。
 
 #### 持久化维护 `config.json`
 
-`~/.agents/agentrig/config.json` 保存 `provider_config`、可选全局默认项（`default_harness`、`default_model`、`default_options`，均可为 `null`）与整数 `revision`；运行期环境（`workspace`、`paths`、`env_vals`、`mode`）绝不写入该文件。所有写入入口共用目录锁和同目录原子替换，通过 `expectedRevision` 防止并发覆盖（版本或存在性冲突时抛出 `AgentConfigConflict`，请求字段或文档非法时抛出 `AgentConfigRequestError`）：
+`~/.agents/agentrig/config.json`（或通过 `builder.env.home(path)` 指定的自定义目录）保存 `provider_config`、全局默认项（`default_harness`、`default_model`、`default_options`）与整数 `revision`；运行期环境（`home`、`workspace`、`paths`、`env_vals`、`mode`）绝不写入该文件。持久化统一通过 `builder.save(home=None, *, expectedRevision=None)` 完成，共用目录锁和同目录原子替换，版本或锁冲突时抛出 `AgentConfigConflict`：
 
 ```python
-# 首次创建（目标文件已存在时直接拒绝）
-created = AgentConfigBuilder.createFrom(
-    None,
-    {
-        "provider_config": {
-            "my-provider": {
-                "api_format": ApiFormat.OPENAI_COMPATIBLE.value,
-                "gateway": "https://gateway.example/v1",
-                "api_key": "sk-...",
-                "models": [],
-            }
-        },
-        "default_harness": "native",
-        "default_model": None,
-        "default_options": None,
-    },
+from agentrig import AgentConfigBuilder, ApiFormat, ProviderSpec
+
+# 首次创建并写入默认目录 (~/.agents/agentrig/config.json)
+provider = ProviderSpec(
+    name="my-provider",
+    api_format=ApiFormat.OPENAI_COMPATIBLE,
+    gateway="https://gateway.example/v1",
+    api_key="sk-...",
+)
+created = (
+    AgentConfigBuilder()
+    .provider.providers([provider])
+    .harness.name("native")
+    .save()
 )
 
-# 乐观锁局部更新（可选传 validateCandidate 在落盘前做跨配置校验）
-updated = AgentConfigBuilder.updateFrom(
-    None,
-    {"provider_config": {"my-provider": {...}}},
-    expectedRevision=created.revision,
-)
-
-# 将当前内存草稿显式发版，返回带有最新 revision 的新 Builder
-published = base.saveTo(expectedRevision=base.revision)
+# 加载 -> 编辑 Builder -> 乐观锁保存（省略 home 时写回 builder.env.home()）
+loaded = AgentConfigBuilder.default()
+loaded.harness.options({"allowedTools": ["run_command"]})
+published = loaded.save(expectedRevision=loaded.revision)
 ```
 
 ---
@@ -172,6 +174,7 @@ published = base.saveTo(expectedRevision=base.revision)
 
 ```python
 # 用户配置（与 Builder 严格 1:1 同名同义）
+print("AgentRig 数据目录 home:", agent.cfg.env.home)
 print("用户配置的 workspace:", agent.cfg.env.workspace)      # 未指定时为 None
 print("用户声明的白名单 paths:", agent.cfg.env.paths)
 print("用户声明的初始 env_vals:", agent.cfg.env.env_vals)
@@ -196,7 +199,7 @@ with Agent(next_builder) as next_agent:
     ...
 ```
 
-`toBuilder()` 直接 1:1 还原 `workspace`、`paths`、`env_vals`、`mode` 等干净用户配置，自动剥离上一个 `Agent` 的临时目录句柄、产品自动附加路径（`runtime_paths`）和运行期动态环境变量（`runtime_env_vals()`），跨产品派生干净无残留。
+`toBuilder()` 直接 1:1 还原 `home`、`workspace`、`paths`、`env_vals`、`mode` 等干净用户配置，自动剥离上一个 `Agent` 的临时目录句柄、产品自动附加路径（`runtime_paths`）和运行期动态环境变量（`runtime_env_vals()`），跨产品派生干净无残留。
 
 ---
 
@@ -351,7 +354,7 @@ if tokens is not None and tokens > 60_000:
         if not (isinstance(t, ReadToolCall) and len(t.content) > 10_000)
     ]
 
-# 5. 显式持久化与跨进程恢复（落盘至 cfg.contextDirectory()）
+# 5. 显式持久化与跨进程恢复（落盘至 cfg.env.home / "contexts"）
 agent.saveContext(ctx)
 all_ids = agent.listContexts()
 restored = agent.loadContext(ctx.id)
@@ -371,14 +374,13 @@ restored = agent.loadContext(ctx.id)
 #### 免启动查询产品能力
 
 ```python
-builder = AgentConfigBuilder().harness.name("opencode")
-factory = builder.harness.factory()
+from agentrig.harness import OpenCodeHarnessFactory
 
 # 获取产品或本机安装配置自带的模型候选（不启动运行会话）
-product_models = factory.getProvidedModelList()
+product_models = OpenCodeHarnessFactory.getProvidedModelList()
 
 # 查询该产品是否支持下游命令工具（None 表示不支持，映射表示所需选项）
-tool_options = factory.getHarnessOptions()
+tool_options = OpenCodeHarnessFactory.getHarnessOptions()
 ```
 
 #### 在执行包中接入新产品
@@ -416,6 +418,11 @@ class CustomHarnessFactory(HarnessFactory):
     @classmethod
     def validate(cls, builder):
         """说明本产品必需的 provider、model、options（非交互拒绝 ask、诚实校验 effect）及环境要求。"""
+        ...
+
+    @classmethod
+    def default(cls, builder):
+        # 显式读取该产品在本机的真实默认配置并注入 builder
         ...
 
     @classmethod

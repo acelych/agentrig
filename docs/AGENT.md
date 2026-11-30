@@ -157,7 +157,7 @@ flowchart TB
     end
 ```
 
-HarnessFactory 是无运行状态的抽象工厂，公开 `name`、`validate(builder)`、`getProvidedModelList()`、`getHarnessOptions()`、`getRequiredPaths(env_vals)` 与 `createHarness(config)`。Builder 只从 harness 包 `__all__` 解析具体 Factory；Factory.validate 的 docstring 说明配置要求，校验错误列出已提供和缺失字段名但不泄露值；build 时自动把 `Factory.getRequiredPaths(env_vals)` 合并进冻结后的 `EnvConfig.runtime_paths`（`EnvConfig.paths` 原样保留调用方声明供派生）。Factory.createHarness 原子创建同产品 Harness 与无状态 Serializer，调用方不能单独取得 Serializer。Harness 组合持有 Serializer 和公开只读 state；`run` 通过 Serializer 把 AgentContext 转为同产品 HarnessContext，在 `_run` 执行中及收尾时通过增量 `deserialize(source) -> list[TurnContext]` 按游标译出新增 turn。Factory 不写入 Config，也不由 Agent 长期持有。
+HarnessFactory 是无运行状态的抽象工厂，公开 `name`、`validate(builder)`、`default(builder)`、`getProvidedModelList()`、`getHarnessOptions()`、`getRequiredPaths(env_vals)` 与 `createHarness(config)`。Builder 只从 harness 包 `__all__` 解析具体 Factory；Factory.validate 的 docstring 说明配置要求，校验错误列出已提供和缺失字段名但不泄露值；Factory.default(builder) 读取该产品本机安装的真实默认配置并显式注入 Builder；build 时自动把 `Factory.getRequiredPaths(env_vals)` 合并进冻结后的 `EnvConfig.runtime_paths`（`EnvConfig.paths` 原样保留调用方声明供派生）。Factory.createHarness 原子创建同产品 Harness 与无状态 Serializer，调用方不能单独取得 Serializer。Harness 组合持有 Serializer 和公开只读 state；`run` 通过 Serializer 把 AgentContext 转为同产品 HarnessContext，在 `_run` 执行中及收尾时通过增量 `deserialize(source) -> list[TurnContext]` 按游标译出新增 turn。Factory 不写入 Config，也不由 Agent 长期持有。
 
 执行职责集中在 `agentrig` 包内，Agent 编排代码位于包根模块。通用配置与上下文契约归 utils，Builder 也归 utils 的构造层，布局如下：
 
@@ -188,7 +188,7 @@ agentrig/
 | `agentrig.utils` | 自身值对象、标准库、包资源读取 | Agent/Harness/exec 执行实现、产品协议、下游业务对象 |
 | 下游应用 | 包的公开入口与值类型 | 包私有运行句柄；不得要求包回读下游全局设施 |
 
-AgentConfig 持有 HarnessConfig(name, options)、ProviderConfig、构造期选定的 ModelSpec 与 EnvConfig，以及供上下文仓库使用的只读目录位置；它是运行时配置和配置资源的唯一管理者，不持有 Factory、配置文件 revision 或管理接口。除 Builder 构建链外，Agent、Harness 和 exec 只与 AgentConfig 对接，不另行持有其子配置。默认 `~/.agents/agentrig/config.json` 保存 `provider_config`、可选全局默认项（`default_harness`、`default_model`、`default_options`，均可为 `null`）与 `revision`；调用方加载静态 Agent 文档后仍可显式覆盖 harness 与 model。options 是自由 JSON，公共层校验形状、冻结并深拷贝，具体键由解析出的 Factory.validate 校验。workspace、paths、env_vals 与 mode 不持久化。ProviderConfig 是按 provider 名索引的冻结映射，ProviderSpec 包含 API 格式、gateway、api_key 与以 ModelSpec 表达的自述模型。Builder 管理文件快照、revision、provider 发现、Factory 解析与构建；不存在独立 ModelConfig。
+AgentConfig 持有 HarnessConfig(name, options)、ProviderConfig、构造期选定的 ModelSpec 与 EnvConfig（含 `home`）；它是运行时配置和配置资源的唯一管理者，不持有 Factory、配置文件 revision 或管理接口。除 Builder 构建链外，Agent、Harness 和 exec 只与 AgentConfig 对接，不另行持有其子配置。默认 `~/.agents/agentrig/config.json` 保存 `provider_config`、可选全局默认项（`default_harness`、`default_model`、`default_options`，均可为 `null`）与 `revision`；调用方加载静态 Agent 文档后仍可显式覆盖 harness 与 model。options 是自由 JSON，公共层校验形状、冻结并深拷贝，具体键由解析出的 Factory.validate 校验。`home`、`workspace`、`paths`、`env_vals` 与 `mode` 不持久化。ProviderConfig 是按 provider 名索引的冻结映射，ProviderSpec 包含必填 `name`、API 格式、gateway、api_key 与以 ModelSpec 表达的自述模型。Builder 管理静态配置读取／发布、revision、静态 provider 资源查询、Factory 解析与构建；不存在独立 ModelConfig。
 
 调用方注入提示词组合回调时，上游不导入下游调用方；接口只约束通用参数与返回值，业务含义由回调闭包及其拥有者解释。
 
@@ -213,7 +213,7 @@ AgentConfig 持有 HarnessConfig(name, options)、ProviderConfig、构造期选�
 
 **外部看到的是一个可配置、可复用的 Agent 执行器。** 调用方为它选择执行实现、提供指导与执行条件，再提交任务，取得结果或继续已有会话。agent／harness／exec 是内部责任划分，调用方通过单一入口使用。
 
-包名为 **`agentrig`**，根入口导出 `Agent`、`AgentConfig`、`AgentConfigBuilder`、`ProviderConfigBuilder`、`AgentConfigConflict`、`AgentConfigRequestError`、`ApiFormat`、`ModelSpec`、`ProviderSpec`、`AgentContext`、`AgentResult`、`AgentResultStatus`，以及调用方编辑上下文所需的 `PersistContext`、`SystemContext`、`ProjectContext`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`ToolCall`、`ToolStatus` 和全部 8 个标准 ToolCall 子类（`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`BashToolCall`、`WebFetchToolCall`、`SubagentToolCall`）与 `CustomToolCall`。配置值与上下文定义在 utils，Builder 定义在 `utils/configbuilder.py`。`HarnessFactory`、`Harness`、`HarnessSerializer` 与 `HarnessContext` 是 `agentrig.harness` 的扩展合同；该包 `__all__` 还明确导出具体 Factory，Builder 只经这些公开出口解析产品。`EnvConfig` 区分用户配置（`workspace`、`paths`、`env_vals`、`mode`）与运行态（`runtime_workspace`、`owns_workspace`、`runtime_paths`、`runtime_env_vals()`／`setEnv`／`updateEnv`／`unsetEnv`）；具体产品 Context 和原生事件留在产品边界。
+包名为 **`agentrig`**，根入口导出 `Agent`、`AgentConfig`、`AgentConfigBuilder`、`ProviderConfigBuilder`、`AgentConfigConflict`、`ApiFormat`、`ModelSpec`、`ProviderSpec`、`AgentContext`、`AgentResult`、`AgentResultStatus`，以及调用方编辑上下文所需的 `PersistContext`、`SystemContext`、`ProjectContext`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`ToolCall`、`ToolStatus` 和全部 8 个标准 ToolCall 子类（`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`BashToolCall`、`WebFetchToolCall`、`SubagentToolCall`）与 `CustomToolCall`。配置值与上下文定义在 utils，Builder 定义在 `utils/configbuilder.py`。`HarnessFactory`、`Harness`、`HarnessSerializer` 与 `HarnessContext` 是 `agentrig.harness` 的扩展合同；该包 `__all__` 还明确导出具体 Factory，Builder 只经这些公开出口解析产品。`EnvConfig` 区分用户配置（`home`、`workspace`、`paths`、`env_vals`、`mode`）与运行态（`runtime_workspace`、`owns_workspace`、`runtime_paths`、`runtime_env_vals()`／`setEnv`／`updateEnv`／`unsetEnv`）；具体产品 Context 和原生事件留在产品边界。
 
 普通调用使用 `Agent`、`AgentConfigBuilder`、`AgentContext` 与 `AgentResult`；`Agent` 直接承担任务，支持 `with Agent(builder) as agent:`，提供 `run`／`stream`／`arun`／`astream`。高级接入与具体实现扩展复用已有设施：
 
@@ -234,7 +234,7 @@ AgentConfig 持有 HarnessConfig(name, options)、ProviderConfig、构造期选�
 from pathlib import Path
 from agentrig import Agent, AgentConfigBuilder, AgentContext
 
-builder = AgentConfigBuilder.loadFrom().harness.name("opencode")
+builder = AgentConfigBuilder.default().harness.name("opencode")
 builder.env.workspace(Path("/project"))
 with Agent(builder) as coder:
     context = AgentContext()
@@ -245,11 +245,11 @@ with Agent(builder) as coder:
 如果 `~/.agents/agentrig/config.json` 已配置全局默认（如 `default_harness` 与 `default_model`），简单下游可直接一行开箱即用：
 
 ```python
-with Agent(AgentConfigBuilder.loadFrom()) as agent:
+with Agent(AgentConfigBuilder.default()) as agent:
     result = agent.run(AgentContext(), "帮我总结这段日志")
 ```
 
-Builder build 时解析唯一 Factory 并调用 `validate(builder)`；不存在 prepare/default 旁路。未配置全局默认时独立 Builder 默认 `host` 和 `native`；选择 OpenCode 使用 `builder.harness.name("opencode")`。宿主原生 auth/session 由 OpenCode 产品族处理；sandbox 下所需配置、数据库和资源仍须由 Builder 显式提供并授权，且非交互模式下禁止 `"ask"` 权限。应用侧 Config 到 name、options 和资源声明的转换由下游完成。
+Builder build 时解析唯一 Factory 并调用 `validate(builder)`；不存在与 `default` 重合的 `prepare` 旁路。需要显式加载某个产品本机真实默认配置时，调用 `builder.harness.default(target)`（`target` 可为产品名或导出 Factory 类）；未配置全局默认时独立 Builder 默认 `host` 和 `native`，选择 OpenCode 使用 `builder.harness.name("opencode")` 或 `builder.harness.name(OpenCodeHarnessFactory)`。宿主原生 auth/session 由 OpenCode 产品族处理；sandbox 下所需配置、数据库和资源仍须由 Builder 显式提供并授权，且非交互模式下禁止 `"ask"` 权限。应用侧 Config 到 name、options 和资源声明的转换由下游完成。
 
 ### 2.5 Agent 对象与输入契约
 
@@ -261,7 +261,7 @@ Builder build 时解析唯一 Factory 并调用 `validate(builder)`；不存在 
 
 同一个 Agent 连续运行时可以读取上次写入工作区（`cfg.env.runtime_workspace`）的文件，并通过 `agent.cfg.env`（`runtime_env_vals()`／`setEnv`／`updateEnv`／`unsetEnv`）维持跨 run 的常驻环境变量与执行边界（即使底层 `bwrap` 按单次子进程实现，常驻环境状态也是面向使用者的产品语义）。对话保存在调用方持有的 `AgentContext` 中：传入新 `AgentContext()` 可以在同一工作区开始新对话，沿用原上下文则保留已有交互，包括取消前已追加的轮次。
 
-Builder 保存构建意图，每个 Agent 的 `AgentConfig` 统一管理其运行时配置和资源。`EnvConfig` 上无前缀字段（`workspace`、`paths`、`env_vals`、`mode`）严格保存冻结后的用户配置，与 `EnvConfigBuilder` 1:1 同名同义；运行期物化、合并与可变状态统一归 `runtime_workspace`、`owns_workspace`、`runtime_paths` 与 `runtime_env_vals()`。`AgentConfig.toBuilder()` 直接 1:1 还原这四个干净配置字段：显式指定的工作目录沿用原路径，自动分配的工作区仍为 `None`；`paths` 只还原调用方原始声明，不把上一个产品的自动附加路径或运行期注入环境变量带入新 Builder。Agent 不提供同名捷径。
+Builder 保存构建意图，每个 Agent 的 `AgentConfig` 统一管理其运行时配置和资源。`EnvConfig` 上无前缀字段（`home`、`workspace`、`paths`、`env_vals`、`mode`）严格保存冻结后的用户配置，与 `EnvConfigBuilder` 1:1 同名同义；运行期物化、合并与可变状态统一归 `runtime_workspace`、`owns_workspace`、`runtime_paths` 与 `runtime_env_vals()`。`AgentConfig.toBuilder()` 直接 1:1 还原这五个干净配置字段：`home` 原样沿用，显式指定的工作目录沿用原路径，自动分配的工作区仍为 `None`；`paths` 只还原调用方原始声明，不把上一个产品的自动附加路径或运行期注入环境变量带入新 Builder。`env.home` 仅供 AgentRig 宿主机数据目录使用，绝不自动并入 `runtime_paths` 沙箱白名单。Agent 不提供同名捷径。
 
 ##### 更换执行产品时，哪些约定应当保持一致？
 
@@ -273,11 +273,11 @@ Builder 保存构建意图，每个 Agent 的 `AgentConfig` 统一管理其运�
 
 `Agent(builder)` 让 Builder 按 `builder.harness.name()` 从 `agentrig.harness.__all__` 解析唯一 HarnessFactory。Builder 先调用 `Factory.validate(builder)`，再自动合并 `Factory.getRequiredPaths(env_vals)` 进 `runtime_paths` 并冻结 AgentConfig；Agent 随后使用同一 `Factory.createHarness(config)` 原子创建匹配的 Harness 与无状态 Serializer，并同时构造常驻 `Execution(config)`（`agent.exe`）。Factory 不写入 Config，也不由 Agent 长期持有。模型候选在构建前取得：`ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)`（静态方法）从 provider 网关发现候选，`HarnessFactory.getProvidedModelList()` 提供产品或安装配置声明的候选。调用方从这些 ModelSpec 中选择并写入 Builder；Agent 构造不再打开第二条模型发现链。留空时是否允许由具体 Factory.validate 的合同决定。
 
-根 Builder 提供 `env`、`harness`、`provider`、`model()`、`validate()`、`build()` 和静态配置管理入口。**ConfigBuilder 族遵循统一设计规范：对于目标 Config 所需的每个静态字段，对应 Builder 都提供同名 callable 配置方法（无参读取、传参写入并返回根 Builder）以及对应的私有存储成员**（例如 `env.env_vals(value)` 对应 `-_env_vals`，`provider.providers(value)` 对应 `-_providers`，`harness.name(value)` 对应 `-_name`，根 `model(value)` 对应 `-_model`）。`build()` 先执行纯值校验、Factory.validate(builder) 与 `Factory.getRequiredPaths` 合并，再冻结配置。`AgentConfigBuilder(source)` 接受 Builder 或 AgentConfig，直接 1:1 复制静态构建输入（`workspace`、`paths`、`env_vals`、`mode`、name、options、model、providers）。`cfg.toBuilder()` 不读取磁盘、不复制 revision、发布身份、自动合并的产品路径、运行期动态环境变量、已解析 Factory 或产品实例。
+根 Builder 提供 `env`、`harness`、`provider`、`model()`、`validate()`、`build()` 和静态配置管理入口（`default()`、`load(home)`、`getProviderList(home=None)`、`save(home=None, *, expectedRevision=None)`）。**ConfigBuilder 族遵循统一设计规范：对于目标 Config 所需的每个静态字段，对应 Builder 都提供同名 callable 配置方法（无参读取、传参写入并返回根 Builder）以及对应的私有存储成员**（例如 `env.home(value)` 对应 `-_home`，`env.env_vals(value)` 对应 `-_env_vals`，`provider.providers(value)` 对应 `-_providers`，`harness.name(value)` 对应 `-_name`，根 `model(value)` 对应 `-_model`）。`build()` 先执行纯值校验、Factory.validate(builder) 与 `Factory.getRequiredPaths` 合并，再冻结配置。`AgentConfigBuilder(source)` 接受 Builder 或 AgentConfig，直接 1:1 复制静态构建输入（`home`、`workspace`、`paths`、`env_vals`、`mode`、name、options、model、providers）。`cfg.toBuilder()` 不读取磁盘、不复制 revision、自动合并的产品路径、运行期动态环境变量、已解析 Factory 或产品实例。
 
-字段沿所属对象访问，多词字段用 `snake_case`（如 `env_vals`），动作用小驼峰（如 `getProvidedModelList`）。链式设置返回根 Builder，读取操作返回对应值。`harness.name(value)` 选择产品名称，`harness.name()` 读取名称，`harness.factory()` 只解析并返回匹配 Factory；独立 Builder 在未配置全局默认时默认名称为 `native`。`ProviderConfigBuilder` 通过 `providers(value)` 管理 provider 草稿，并通过静态方法 `getProvidedModelList`／`verified` 提供构建期网关探测与验证；`ProviderConfig` 只作为构建完成后的冻结值进入 `AgentConfig`。
+字段沿所属对象访问，多词字段用 `snake_case`（如 `env_vals`），动作用小驼峰（如 `getProvidedModelList`）。链式设置返回根 Builder，读取操作返回对应值。`harness.name(value)` 接受产品名字符串或 `agentrig.harness.__all__` 中导出的具体 `HarnessFactory` 子类并保存其名称纯值，`harness.name()` 读取名称；`harness.default(target=None)` 查验唯一导出 Factory 并委托 `Factory.default(builder)` 显式读取本机产品真实默认配置注入 Builder（找不到工厂时直接报错）；独立 Builder 在未配置全局默认时默认名称为 `native`。`ProviderConfigBuilder` 通过 `providers(value)`（支持 `Mapping[str, ProviderSpec]` 或 `Sequence[ProviderSpec]`）管理 provider 草稿，并通过静态方法 `getProvidedModelList`／`verified` 提供构建期网关探测与验证；`ProviderConfig` 只作为构建完成后的冻结值进入 `AgentConfig`。
 
-`EnvConfigBuilder` 暴露 `workspace(value)`、`paths(value)`、`env_vals(value)` 与 `mode(value)` 四个同名 callable 方法（对应私有 `-_workspace`、`-_paths`、`-_env_vals`、`-_mode`）。`workspace` 可以留空，表示为该 Agent 自动分配临时工作区（物化为 `cfg.env.runtime_workspace`，`owns_workspace=True`）。
+`EnvConfigBuilder` 暴露 `home(value)`、`workspace(value)`、`paths(value)`、`env_vals(value)` 与 `mode(value)` 五个同名 callable 方法（对应私有 `-_home`、`-_workspace`、`-_paths`、`-_env_vals`、`-_mode`）。`home` 默认动态解析为 `Path.home() / ".agents" / "agentrig"`（由 `EnvConfig.defaultHome()` 提供，不随模块导入固化），且绝不并入沙箱白名单 `runtime_paths`；`workspace` 可以留空，表示为该 Agent 自动分配临时工作区（物化为 `cfg.env.runtime_workspace`，`owns_workspace=True`）。
 
 `paths` 是调用方为 sandbox 声明的额外授权，每项在内存中为 `(Path, bool)`，可指向普通文件或目录；`build()` 时会自动将所选 Factory 的 `getRequiredPaths` 合并到 `EnvConfig.runtime_paths`，同时 `EnvConfig.paths` 原样保持调用方声明。`runtime_workspace` 天然可读写，不必再加入 `paths`。`mode` 是 `host` 或 `sandbox`。`env_vals(value)` 设置或读取初始环境变量映射；名称和值的完整校验及冻结由 `AgentConfigBuilder.validate()`／`build()` 统一完成。运行期间需要动态注入或更新环境变量时，统一通过 `agent.cfg.env`（`setEnv`／`updateEnv`／`unsetEnv`）维护，`runtime_env_vals()` 返回线程安全的只读快照；单条子进程命令还可通过 `exe.execute(..., env=...)` 做局部覆盖。
 
@@ -286,7 +286,7 @@ Builder 保存构建意图，每个 Agent 的 `AgentConfig` 统一管理其运�
 调用方用 Builder 选择实现、设置工作区，再将 Builder 交给 `Agent`。provider 来自已保存的 Agent 设置。以下两个 Builder 分别选择 OpenCode 和 Native：
 
 ```python
-base = AgentConfigBuilder.loadFrom().harness.name("opencode").env.workspace(repo)
+base = AgentConfigBuilder.default().harness.name("opencode").env.workspace(repo)
 native = AgentConfigBuilder(base).harness.name("native")
 ```
 
@@ -296,7 +296,7 @@ native = AgentConfigBuilder(base).harness.name("native")
 next_agent = Agent(agent.cfg.toBuilder().env.workspace(other_repo))
 ```
 
-模型是构造期固定值。构建前，配置维护者可直接调用静态方法 `ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)`，或从 `builder.harness.factory().getProvidedModelList()` 取得 ModelSpec；前者无须已保存或已绑定的 Builder 实例即可查询网关，后者只读取产品或安装配置提供的模型，不构造运行实例。选择通过 `builder.model(spec)` 写入；`AgentConfig.model()` 只读返回最终固定值。需要不同模型时，用另一个 Builder 选择另一个 ModelSpec 并构造新的 Agent。
+模型是构造期固定值。构建前，配置维护者可直接调用静态方法 `ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)`，或直接调用具体 Factory 类方法（如 `OpenCodeHarnessFactory.getProvidedModelList()`）取得 ModelSpec；前者无须已保存或已绑定的 Builder 实例即可查询网关，后者只读取产品或安装配置提供的模型，不构造运行实例。选择通过 `builder.model(spec)` 写入；`AgentConfig.model()` 只读返回最终固定值。需要不同模型时，用另一个 Builder 选择另一个 ModelSpec 并构造新的 Agent。
 
 ```python
 models = ProviderConfigBuilder.getProvidedModelList(
@@ -307,24 +307,24 @@ agent = Agent(base.model(selected))
 agent.cfg.model()  # 构造期固定值
 ```
 
-`AgentConfigBuilder.loadFrom(root=None)` 以目录为单位一次读取并严格解析 `config.json`，直接返回含 provider、可选全局默认项与 revision 同一快照的 Builder；不经运行时 cfg 往返。`root=None` 使用默认 `~/.agents/agentrig`，显式 root 按公共路径规则原样使用，不改全局默认。若文档中配置了 `default_harness`、`default_model` 或 `default_options`，`loadFrom` 将其直接写入返回的 Builder 对应字段（`default_harness` 为 `null` 时使用默认 `native`），调用方随后可显式覆盖。加载失败不创建文件。Builder 的 `build()` 不隐式读文件；未加载 provider 时使用 Builder 当前值，产品要求 provider 时由 Factory.validate 明确失败。
+`AgentConfigBuilder.default()` 从默认 `home`（`~/.agents/agentrig`）读取并严格解析 `config.json`，直接返回含 `env.home`、provider、可选全局默认项与 `revision` 同一快照的 Builder；从显式指定的非默认目录读取时使用 `AgentConfigBuilder.load(home)`。若只需要静态读取已保存的 provider 资源而不构造完整 Builder、不注入 `default_*`，调用静态方法 `AgentConfigBuilder.getProviderList(home=None) -> list[ProviderSpec]`。若文档中配置了 `default_harness`、`default_model` 或 `default_options`，`default()` / `load(home)` 将其原样写入返回的 Builder 对应字段（`default_harness` 为 `null` 时使用默认 `native`；Builder 从不自行猜测模型），调用方随后可显式覆盖。加载失败不创建文件。Builder 的 `build()` 不隐式读文件；未加载 provider 时使用 Builder 当前值，产品要求 provider 时由 Factory.validate 明确失败。
 
-`default_options` 属于该文档有效的 `default_harness`；harness 省略或为 null 时有效产品为 native。`harness.name(value)` 先校验名称，有效产品变化时原子清空当前 options，同一有效产品保留，非法名称不改变状态。调用方显式设置 harness 后再设置该产品的 options，也可用显式 model（包括 null）覆盖静态 `default_model`。
+`default_options` 属于该文档有效的 `default_harness`；harness 省略或为 null 时有效产品为 native。`harness.name(value)` 先校验名称或导出 Factory 类，有效产品变化时原子清空当前 options，同一有效产品保留，非法输入不改变状态。调用方显式设置 harness 后再设置该产品的 options，也可用显式 model（包括 null）覆盖静态 `default_model`。
 
-文档顶层允许 `provider_config`、可选全局默认项（`default_harness`、`default_model`、`default_options`，均可为 `null`）与非负整数 `revision`。provider 条目包含 `api_format`、`gateway`、`api_key` 与 `models`；`models` 是完整的自述 ModelSpec 列表。`ApiFormat` 是闭合字符串枚举，初始成员为 `OPENAI = "openai"` 与 `OPENAI_COMPATIBLE = "openai-compatible"`；前者表示 OpenAI 原生 API 语义，后者表示通用 `GET /models` 与非流式 `POST /chat/completions` 契约。未知格式、未知键、缺字段 ModelSpec、重复名称、provider／API 格式不一致或非法值拒绝。运行环境（`workspace`、`paths`、`env_vals`、`mode`）绝不进入文档。`ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)` 是显式静态网络发现入口；`ProviderConfigBuilder.verified(provider, api_format, gateway, api_key, model=None)` 检查 provider 可用性，并可核实给定 ModelSpec 是否由该 provider 实际提供。`builder.validate()` 与 `build()` 校验冻结值及其关系，不把一次网络验证伪装成永久可用性。
+文档顶层允许 `provider_config`、可选全局默认项（`default_harness`、`default_model`、`default_options`，均可为 `null`）与非负整数 `revision`。provider 条目包含 `api_format`、`gateway`、`api_key` 与 `models`；`models` 是完整的自述 ModelSpec 列表。`ApiFormat` 是闭合字符串枚举，初始成员为 `OPENAI = "openai"` 与 `OPENAI_COMPATIBLE = "openai-compatible"`；前者表示 OpenAI 原生 API 语义，后者表示通用 `GET /models` 与非流式 `POST /chat/completions` 契约。未知格式、未知键、缺字段 ModelSpec、重复名称、provider／API 格式不一致或非法值拒绝。运行环境（`home`、`workspace`、`paths`、`env_vals`、`mode`）绝不进入文档。`ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)` 是显式静态网络发现入口；`ProviderConfigBuilder.verified(provider, api_format, gateway, api_key, model=None)` 检查 provider 可用性，并可核实给定 ModelSpec 是否由该 provider 实际提供。`builder.validate()` 与 `build()` 校验冻结值及其关系，不把一次网络验证伪装成永久可用性。
 
-配置管理的明确签名与发布语义见 3.2.1。`AgentConfig.toBuilder()` 是运行配置的派生入口，管理读取必须调用 `loadFrom`，不能把运行时 cfg 当成文件视图。
+配置管理的明确签名与发布语义见 3.2.1。`AgentConfig.toBuilder()` 是运行配置的派生入口，管理读取必须调用 `default()` 或 `load(home)`，不能把运行时 cfg 当成文件视图。
 
-ProviderConfig 的 map key 是必填 provider 名；每个 ProviderSpec 的 `api_format: ApiFormat`、gateway 与 api_key 必填，gateway 必须是绝对 HTTP／HTTPS URL 且不含 userinfo、query、fragment、空白或控制字符。ProviderSpec 的 `models` 直接持有 ModelSpec，不再存在 ModelEntry。每个持久化 ModelSpec 都显式包含 provider、api_format、name、effects、effect、context_window 与 max_tokens 七个字段；provider 与 api_format 必须与父 ProviderSpec 相同，effects 是字符串数组，effect／context_window／max_tokens 可为 null 但不能省略。`effect=None` 表示能力描述或使用默认推理强度，非空 effect 必须属于 effects。ProviderConfigBuilder 负责维护 provider 构建输入并从网关取得、验证 ModelSpec；最终的 ProviderConfig、ProviderSpec、HarnessConfig、EnvConfig 与选中 ModelSpec 都由 AgentConfigBuilder 在同一次 `build()` 中统一形成并装入 AgentConfig。运行时各 Harness 只通过 AgentConfig 取得配置并组织请求。
+`ProviderSpec` 自包含必填 `name: str`、`api_format: ApiFormat`、gateway、api_key 与自述 `models`；持久化 `config.json` 中 `provider_config` 仍以 provider 名为外层键，加载时由键填充 `ProviderSpec.name`，`ProviderConfig` 要求映射键与 `spec.name` 一致（也支持直接传入 `Sequence[ProviderSpec]` 按 `spec.name` 建索引）。gateway 必须是绝对 HTTP／HTTPS URL 且不含 userinfo、query、fragment、空白或控制字符。ProviderSpec 的 `models` 直接持有 ModelSpec，不再存在 ModelEntry。每个持久化 ModelSpec 都显式包含 provider、api_format、name、effects、effect、context_window 与 max_tokens 七个字段；provider 与 api_format 必须与父 ProviderSpec 相同，effects 是字符串数组，effect／context_window／max_tokens 可为 null 但不能省略。`effect=None` 表示能力描述或使用默认推理强度，非空 effect 必须属于 effects。ProviderConfigBuilder 负责维护 provider 构建输入并从网关取得、验证 ModelSpec；最终的 ProviderConfig、ProviderSpec、HarnessConfig、EnvConfig 与选中 ModelSpec 都由 AgentConfigBuilder 在同一次 `build()` 中统一形成并装入 AgentConfig。运行时各 Harness 只通过 AgentConfig 取得配置并组织请求。
 
-OpenCode 可在未提供 provider 文档时使用其本机配置运行；需要显式模型时，调用方在构造前选择 opencode Factory 并取得候选：
+OpenCode 可在未提供 provider 文档时使用其本机配置运行；需要显式读取本机默认配置或模型候选时，调用方通过 `harness.default(...)` 或直接调用 `OpenCodeHarnessFactory.getProvidedModelList()`：
 
 ```python
 from agentrig import Agent, AgentConfigBuilder, AgentContext
+from agentrig.harness import OpenCodeHarnessFactory
 
-builder = AgentConfigBuilder().env.workspace(repo)
-builder.harness.name("opencode")
-models = builder.harness.factory().getProvidedModelList()
+builder = AgentConfigBuilder().env.workspace(repo).harness.default(OpenCodeHarnessFactory)
+models = OpenCodeHarnessFactory.getProvidedModelList()
 builder.model(models[0])
 with Agent(builder) as agent:
     context = AgentContext()
@@ -339,12 +339,12 @@ with Agent(builder) as agent:
 | 对象／概念 | 语义 | 生命周期与使用范围 |
 | --- | --- | --- |
 | Agent | 持有 `cfg`、Factory 创建的 `Harness` 和常驻 `Execution`（`exe`），不另持 Factory 或 AgentConfig 子配置，支持 `with` 上下文管理与 `run`/`stream`/`arun`/`astream` | 构造时让 Builder 解析并校验 Factory、合并产品所需路径并冻结 cfg，随后原子创建 Harness／Serializer 并拉起常驻 `exe`；`close` 运行中拒绝，统一关闭 Harness、`exe` 并释放自有资源；`__exit__` 调用 `close()` 且不吞异常。 |
-| AgentConfig | 每个 Agent 唯一的运行时配置资源管理者；Config 值不依赖 Factory | 冻结并持有 HarnessConfig(name, options)、ProviderConfig、EnvConfig（含用户配置与 `runtime_*` 生效状态）、选定 ModelSpec、实际运行资源及只读上下文目录；统一释放其拥有的资源，不管理 Factory、配置文件或 revision。 |
-| AgentConfigBuilder | 根构建器以及静态配置目录读取、Factory 解析、候选校验和发布 | 组合 ProviderConfigBuilder、EnvConfigBuilder 与 HarnessConfigBuilder；各子 Builder 均以同名 callable 与私有存储管理字段；build 时自动合并 `Factory.getRequiredPaths` 进 `runtime_paths`；不把 Factory 写入 Config。 |
-| HarnessFactory | 无运行状态的抽象工厂 | 具体 Factory 由包 `__all__` 导出；validate(builder) 完整核实产品配置，getRequiredPaths(env_vals) 声明产品所需原路径白名单，createHarness(config) 原子创建同产品 Harness 与无状态 Serializer。 |
+| AgentConfig | 每个 Agent 唯一的运行时配置资源管理者；Config 值不依赖 Factory | 冻结并持有 HarnessConfig(name, options)、ProviderConfig、EnvConfig（含 `home` 等用户配置与 `runtime_*` 生效状态）、选定 ModelSpec 与实际运行资源；统一释放其拥有的资源，不管理 Factory、配置文件或 revision。 |
+| AgentConfigBuilder | 根构建器以及静态配置读取（`default`/`load`/`getProviderList`）、Factory 解析、候选校验和发布（`save`） | 组合 ProviderConfigBuilder、EnvConfigBuilder 与 HarnessConfigBuilder；各子 Builder 均以同名 callable 与私有存储管理字段；build 时自动合并 `Factory.getRequiredPaths` 进 `runtime_paths`；不把 Factory 写入 Config。 |
+| HarnessFactory | 无运行状态的抽象工厂 | 具体 Factory 由包 `__all__` 导出；validate(builder) 完整核实产品配置，default(builder) 显式读取本机产品真实默认配置并注入 Builder，getRequiredPaths(env_vals) 声明产品所需原路径白名单，createHarness(config) 原子创建同产品 Harness 与无状态 Serializer。 |
 | HarnessSerializer／HarnessContext | 无状态的产品上下文双向投影合同与具体产物 | Serializer 无运行状态、无需关闭；`serialize` 生成同产品 Context，增量 `deserialize(source) -> list[TurnContext]` 按游标译出新增 turn，幂等可多次调用；`tokenUsage` 复用同一投影。 |
-| ProviderConfigBuilder | provider 静态草稿及静态网关发现／验证入口 | 通过 `providers(value)` 维护草稿，通过静态方法 `getProvidedModelList(provider, api_format, gateway, api_key)` 与 `verified(...)` 探测／验证；不单独构建或发布 ProviderConfig。 |
-| ProviderSpec | api_format、gateway、api_key 与自述 models 的不可变 provider 规格 | 由 ProviderConfig 按 provider 名索引；名称属于映射键，ModelSpec 的 provider 与 api_format 必须与所属 ProviderSpec 一致。 |
+| ProviderConfigBuilder | provider 静态草稿及静态网关发现／验证入口 | 通过 `providers(value)` 维护草稿（支持映射或 `ProviderSpec` 序列），通过静态方法 `getProvidedModelList(provider, api_format, gateway, api_key)` 与 `verified(...)` 探测／验证；不单独构建或发布 ProviderConfig。 |
+| ProviderSpec | name、api_format、gateway、api_key 与自述 models 的不可变 provider 规格 | 自包含 `name`；由 ProviderConfig 按 `spec.name` 索引，ModelSpec 的 provider 与 api_format 必须与所属 ProviderSpec 一致。 |
 | ApiFormat | provider 与模型使用的闭合 API 格式枚举 | 初始仅 `openai` 与 `openai-compatible`；新增格式须随实现版本显式增加，配置不得携带任意字符串。 |
 | ModelSpec | provider、api_format、name、effects、effect、context_window、max_tokens 的不可变模型规格 | `effect=None` 表示能力描述或默认选择；设置 effect 后表示选中的推理强度。可来自 provider 或 HarnessFactory 类方法，最终选中值由 AgentConfig 持有。 |
 | AgentContext | 调用方通过 `AgentContext()` 创建并持有的 `PersistContext` 与可编辑 `list[TurnContext]` | persist 必需组合 system 与 project；turns 可由调用方任意追加、删除、替换和重排。每次 run 传入并由 Harness 临时借用；`Agent` 在调用方线程安全追加新增 turn；`Agent.close` 不删除、不失效实例或 contexts 文件。 |
@@ -367,7 +367,7 @@ coder.saveContext(context)
 - 调用方把本轮指令组合为 Prompt；上游使用正文、技能名和 SystemContext／ProjectContext／Prompt 直接保存的 Path。
 - `AgentContext` 是调用方持有的独立内存对象，不设 base；SystemContext.skills、ProjectContext.files 和 Prompt.files 直接保存 Path，不做相对路径拼接。Serializer 投影时才以 `cfg.env.runtime_workspace` 解释相对路径。只有 `Agent.saveContext` 才写入配置目录的 `contexts/`。
 - 公共路径入口接受 `str | Path`，用 `isinstance(value, (str, Path))` 校验并转为 Path 后使用；软件不做 `expanduser`、`resolve`、`abspath` 或 base 拼接，也不判断相对／绝对，路径形态由调用方负责。
-- `loadFrom(root)` 固定该 Builder 的配置目录；其 build 结果只读携带同目录的 `contextDirectory`，供 Agent 上下文仓库定位。无来源 Builder 使用默认 `~/.agents/agentrig`；派生保留该位置但不携带文件发布身份。目录不随运行改变，显式加载另一目录得到独立 Builder。
+- `AgentConfigBuilder.default()` 从默认 `~/.agents/agentrig` 读取配置并将 `env.home` 设为该目录；`AgentConfigBuilder.load(home)` 从显式目录读取并将 `env.home` 设为该目录；无来源 Builder 的 `env.home` 默认为 `~/.agents/agentrig`，调用方也可通过 `builder.env.home(path)` 显式指定。`build()` 将 `env.home` 冻结进 `cfg.env.home` 供 Agent 上下文仓库（`cfg.env.home / "contexts"`）定位；派生保留 `env.home` 但不携带文件发布身份 `revision`。目录不随运行改变。
 - `Agent.run`/`stream`/`arun`/`astream(context, prompt)` 只接收 context 与 prompt，并在开始时创建本次唯一 AgentResult、复位常驻 `agent.exe` 的取消状态。调用方错误在追加 Prompt 前抛出，不改动 context；重叠运行抛 RuntimeError。Agent 把常驻 `exe`、context、result 与可选 `on_turn` 传给 `Harness.run`，运行期失败返回同一个 AgentResult。失败、取消或 unsupported 不删除、不回滚本次追加的 Prompt、Reasoning、Answer 或 ToolCall；`added_turn_ids` 按 turns 中的稳定 id 精确定位本次增量。AgentResult 不复制这些正文。
 - 配置按层校验：`ProviderConfigBuilder.getProvidedModelList`／`verified` 在构建前提供静态网关发现与验证；`HarnessFactory.getProvidedModelList()` 提供产品候选；`AgentConfigBuilder.validate()` 校验纯值、解析唯一 Factory 并调用 `Factory.validate(builder)`，`build()` 先执行同一校验并自动合并 `Factory.getRequiredPaths(env_vals)` 进 `EnvConfig.runtime_paths` 后冻结 `AgentConfig`。Factory.validate 的具体实现 docstring 说明必需配置，错误只列已提供和缺失字段名。Agent 构造取得冻结 cfg 后让同一 Factory 原子创建 Harness 与无状态 Serializer，并构造常驻 `Execution`（`agent.exe`）；运行期 Harness 和 exec 只通过 AgentConfig 取得配置。run 再校验本次上下文与运行条件；执行失败或取消保留对应状态、错误与已有成果。
 
@@ -393,7 +393,7 @@ Harness 将运行正文、错误、产物和终态（`AgentResultStatus`）追�
 | --- | --- | --- |
 | Agent 构造与 `with` | `AgentConfigBuilder`；`__enter__`／`__exit__` | Builder 按 name 解析并校验 Factory、自动合并 `Factory.getRequiredPaths(env_vals)` 进 `runtime_paths` 并冻结 AgentConfig；同一 Factory 原子创建 Harness 与无状态 Serializer，Agent 同时创建常驻 `agent.exe`。`__enter__` 拒绝已关闭／关闭中实例；`__exit__` 调 `close()` 且不吞异常。Config 不保存 Factory，Agent 构造后也不持有 Factory。 |
 | 模型 | `ProviderConfigBuilder.getProvidedModelList`／`verified`（静态）、`HarnessFactory.getProvidedModelList`、`builder.model(value)`、`AgentConfig.model()` | provider 与产品 Factory 在构建期提供 ModelSpec；builder 接受选中值并随复制／toBuilder 携带；AgentConfig 是运行期唯一所有者，构造后只读 |
-| 上下文入口 | `AgentContext()`、`Agent.loadContext`、`Agent.saveContext`、`Agent.listContexts` | 新建直接用 `AgentContext()`（无 `Agent.newContext()`）；`loadContext` 从 AgentConfig 关联配置目录下的 `contexts/` 读取已保存实例；`saveContext` 显式保存，且在 Agent 运行中拒绝（使用空闲锁） |
+| 上下文入口 | `AgentContext()`、`Agent.loadContext`、`Agent.saveContext`、`Agent.listContexts` | 新建直接用 `AgentContext()`（无 `Agent.newContext()`）；`loadContext` 从 `cfg.env.home / "contexts"` 读取已保存实例；`saveContext` 显式保存，且在 Agent 运行中拒绝（使用空闲锁） |
 | `run`／`stream`／`arun`／`astream` | `context`、`prompt` | 装载上下文，经 `Prompt.fromInput(prompt)` 规范化并追加为 `Prompt`，再按实际执行顺序追加 `Reasoning`、`Answer` 与 `ToolCall`。`run`/`arun` 返回权威 `AgentResult`；`stream`/`astream` 以 Turn 完成级实时产出新增 `TurnContext`，末尾产出同一权威 `AgentResult` |
 | 单次调用输入与结果边界 | `context`、`prompt`（`Prompt`／`str`／`(str, files)`／`(str, files, skills)`） | `AgentContext` 不保存 environment、cancellation、requiredCapabilities 或产品会话字段。失败、取消或 unsupported 保留已追加轮次；`AgentResult` 以 `AgentResultStatus` 表达状态（无 `error_kind`），以 `context_id` 和 `added_turn_ids` 定位本次 context 增量，具体内容留在 context；流式观测直接复用 `TurnContext`，不单设平行事件类 |
 
@@ -415,9 +415,9 @@ Agent 持有 AgentConfig、当前 Harness 与常驻 Execution（`agent.exe`）�
 
 图中实线表示持有引用，虚线表示调用、创建或返回对象。Agent 组合持有 AgentConfig、Factory 创建的 Harness 和常驻 Execution（`exe`，三者生命周期同构）；EnvConfig、ProviderConfig、HarnessConfig(name, options) 与选中的 ModelSpec 是 AgentConfig 的组成部分，Factory 不是。AgentConfigBuilder 组合三个子 Builder，每个子 Builder 均对目标静态字段提供同名 callable 配置方法及私有存储成员；由根 Builder 解析 Factory、统一校验、自动合并 `Factory.getRequiredPaths` 进 `EnvConfig.runtime_paths` 并构建 AgentConfig。Harness 持有同一 AgentConfig，组合拥有同产品无状态 Serializer；HarnessState 是字段类型，不是组合对象。AgentContext 组合 PersistContext 并聚合可编辑有序 turns；PersistContext 必需组合 SystemContext 与 ProjectContext。Prompt、Reasoning、Answer、ToolCall 是显式 TurnContext 子类，Prompt 持有 `content`、`files`、`skills` 并提供 `fromInput` 简易构造。标准 ToolCall 子类（Read／Write／Edit／Grep／Glob／Bash／WebFetch／Subagent）直接保存各自调用与响应字段；EditToolCall 直接保存一条 path／line／before／after 原子修改，同一产品调用的多条修改以相同 call_id 归组。CustomToolCall 以 harness_name 记录所属产品。AgentResult 由 Agent 创建并沿调用链传递，`status` 为闭合枚举 `AgentResultStatus`（无 `error_kind`）；Harness 不组合持有 Execution、AgentContext 或结果。
 
-Agent 直接位于图的顶层。Utils 对应配置值、上下文与 AgentResult／AgentResultStatus；Construction 对应 Builder；HarnessContracts、OpenCodeProduct、NativeProduct、Exec 分别对应抽象工厂／产品合同、两个具体产品族和执行设施。HarnessConfig 只保存 name/options 纯值；Builder 通过公开 Factory 出口校验，Config 不导入执行类型。不存在 prepare/default、Factory 注册表、provider 元数据字段或分散校验 hook。ModelSpec 既表达 provider／Factory 给出的能力，也表达最终选中的 effect，并负责自身显示格式；不存在 ModelConfig 或 ModelEntry。
+Agent 直接位于图的顶层。Utils 对应配置值、上下文与 AgentResult／AgentResultStatus；Construction 对应 Builder；HarnessContracts、OpenCodeProduct、NativeProduct、Exec 分别对应抽象工厂／产品合同、两个具体产品族和执行设施。HarnessConfig 只保存 name/options 纯值；Builder 通过公开 Factory 出口校验，Config 不导入执行类型。不存在与 `default` 重合的 `prepare`、Factory 注册表、provider 元数据字段或分散校验 hook。ModelSpec 既表达 provider／Factory 给出的能力，也表达最终选中的 effect，并负责自身显示格式；不存在 ModelConfig 或 ModelEntry。
 
-Builder 拥有静态配置读取、Factory 解析、候选校验与发布；ProviderConfigBuilder 静态方法与 HarnessFactory 类方法分别提供两类 ModelSpec 来源。Agent 上下文仓库使用 cfg 的只读目录。具体事务、冲突和模型取得契约见 3.2.1。
+Builder 拥有静态配置读取（`default`/`load`/`getProviderList`）、Factory 解析、候选校验与发布（`save`）；ProviderConfigBuilder 静态方法与 HarnessFactory 类方法分别提供两类 ModelSpec 来源。Agent 上下文仓库直接定位 `cfg.env.home / "contexts"`。具体持久化、冲突和模型取得契约见 3.2.1。
 
 ### 3.1 调用与完成接口
 
@@ -438,6 +438,7 @@ Builder 拥有静态配置读取、Factory 解析、候选校验与发布；Prov
 | --- | --- |
 | `HarnessConfig.name`／`options` | 产品选择和自由 JSON 选项的纯值；未配置全局默认时默认 name 为 native。Config 不引用 Factory。Builder build 时从 harness 包 `__all__` 中解析 `name` 相同的唯一 HarnessFactory 具体子类；缺失或重名失败。 |
 | `HarnessFactory.validate(builder)` | 公开类方法，由每个具体 Factory 完整核实安装、可执行性、provider、模型、options 与产品固定规则（含非交互拒绝 `"ask"` 与 `model.effect` 诚实 Fail-Closed 校验）。其 docstring 必须说明所需配置；错误准确列出已提供和缺失字段名，不泄露字段值。不得修改 Builder。 |
+| `HarnessFactory.default(builder)` | 公开抽象类方法，由 `acb.harness.default(target=None)` 委托调用。显式读取该产品在本机安装的真实默认配置（不跟 `env.home` 走）并注入 `builder`；无本机配置时明确警告或写入确定性安全默认，不静默伪造模型或凭据。 |
 | `HarnessFactory.getProvidedModelList()` | 构建期类方法；返回产品或安装配置提供的 ModelSpec，不创建运行产品，不访问 AgentConfig 子配置。Provider 网关模型由 ProviderConfigBuilder 静态方法负责。 |
 | `HarnessFactory.getHarnessOptions()` | 返回可合并到 HarnessConfig.options 的独立 JSON 映射，或以 None 明确表示不支持调用方所需的本机命令能力；它不授予工具权限。 |
 | `HarnessFactory.getRequiredPaths(env_vals)` | 无副作用类方法，返回产品自身运行所需的 `(Path, bool)` 原路径白名单（默认空元组）；由 `AgentConfigBuilder.build()` 自动与调用方 `paths` 合并进冻结的 `EnvConfig.runtime_paths`（去重并拒绝读写冲突），不改写调用方原始 `EnvConfig.paths`。 |
@@ -457,19 +458,20 @@ Builder 拥有静态配置读取、Factory 解析、候选校验与发布；Prov
 
 ### 3.2.1 静态配置管理和模型取得
 
-AgentConfigBuilder 组合 ProviderConfigBuilder、EnvConfigBuilder 与 HarnessConfigBuilder。三个子 Builder 遵循统一规范：对目标 Config 的每个静态字段提供同名 callable（无参读取、传参写入并返回根 Builder）及对应私有存储成员；子 Builder 不各自提供 build，也不独立形成 Config。`AgentConfigBuilder.build()` 按 HarnessConfig.name 解析唯一 Factory、调用 `Factory.validate(builder)`、合并 `Factory.getRequiredPaths(env_vals)` 进 `EnvConfig.runtime_paths`，再统一冻结输入并构造 AgentConfig。目录参数 `root: str | Path | None` 的 None 在类级加载／创建／更新中表示默认目录 **`~/.agents/agentrig`**；实例 saveTo 的默认目标按下文确定。`loadFrom(root=None) -> AgentConfigBuilder` 只读取一次并返回同一文档的 `provider_config`、可选全局默认项（`default_harness`、`default_model`、`default_options`）与 `revision` 快照；未配置 `default_harness` 时默认 `native`，调用方随后可显式覆盖。缺失、损坏或格式不符直接报错。`provider`、`harness` 分别返回所属子 Builder；`revision` 为文件发布身份；`directory()` 和 `contextDirectory()` 不读盘。`AgentConfigBuilder(source)` 与 `AgentConfig.toBuilder()` 直接 1:1 复制 `workspace`、`paths`、`env_vals`、`mode`、name、options、model、providers 等纯构建输入和关联目录，不复制 revision、自动合并的产品路径（`runtime_paths`）、运行期动态环境变量（`runtime_env_vals()`）、已解析 Factory 或产品实例。
+AgentConfigBuilder 组合 ProviderConfigBuilder、EnvConfigBuilder 与 HarnessConfigBuilder。三个子 Builder 遵循统一规范：对目标 Config 的每个静态字段提供同名 callable（无参读取、传参写入并返回根 Builder）及对应私有存储成员；子 Builder 不各自提供 build，也不独立形成 Config。`AgentConfigBuilder.build()` 按 HarnessConfig.name 解析唯一 Factory、调用 `Factory.validate(builder)`、合并 `Factory.getRequiredPaths(env_vals)` 进 `EnvConfig.runtime_paths`，再统一冻结输入并构造 AgentConfig。`EnvConfig.home`（默认由 `EnvConfig.defaultHome()` 动态解析为 `~/.agents/agentrig`）是 AgentRig 宿主机数据目录的一等静态字段，由 `acb.env.home(value)` 读写并冻结在 `cfg.env.home`（绝不并入沙箱白名单 `runtime_paths`）。`AgentConfigBuilder(source)` 与 `AgentConfig.toBuilder()` 直接 1:1 复制 `home`、`workspace`、`paths`、`env_vals`、`mode`、name、options、model、providers 等纯构建输入，不复制 `revision`、自动合并的产品路径（`runtime_paths`）、运行期动态环境变量（`runtime_env_vals()`）、已解析 Factory 或产品实例。
 
-`createFrom(root, sections, *, validateCandidate=None) -> AgentConfigBuilder` 要求目标文件不存在，严格解析持久字段并以 revision 0 发布。`updateFrom(root, patch, *, expectedRevision, validateCandidate=None)` 读取同一快照、校验期待 revision、应用 patch，并在锁内复核后以 revision 加一发布。sections 与 patch 允许 `provider_config` 及可选全局默认项（`default_harness`、`default_model`、`default_options`，均可为 `null`）；`revision`、运行环境（`workspace`、`paths`、`env_vals`、`mode`）和未知键不能作为文档字段提交。两个入口在发布前调用可选 `validateCandidate(builder)`；回调不得修改候选，但可复制它、补入调用方持有的 harness name／model／options，再对该副本调用 validate()。这是跨配置组合校验的唯一注入点；发布入口自身不假定未持久化的运行构建输入，也不以默认 native 代替调用方产品。持久化模型项直接形成 ModelSpec，不创建 ModelEntry 或 ModelConfig。若需要磁盘缓存以加速展示模型列表，仅可作为 `~/.agents/agentrig/cache/` 下的纯可丢弃加速提示（best-effort hint），不带 `revision`，删除后不影响任何构建或运行，且绝不参与 `validate()` 或 `build()` 裁决。
+静态配置读取与持久化统一收口为四个清晰入口：
 
-更新使有效 `default_harness` 变为另一产品且 patch 省略 `default_options` 时，旧原始 `default_options` 键被移除；显式对象或 null 原样保留。省略／null 均代表 native，有效产品仍为 native 时保留原选项。
+- `AgentConfigBuilder.default() -> AgentConfigBuilder`：从默认目录 `~/.agents/agentrig` 一次读取并严格解析 `config.json`，返回含 `env.home`、`provider`、可选全局默认项（`default_harness`、`default_model`、`default_options`）与 `revision` 的 Builder；缺失、损坏或格式不符直接报错。
+- `AgentConfigBuilder.load(home) -> AgentConfigBuilder`：从显式指定的非默认目录 `home`（必填 `str | Path`）读取 `config.json`，并将返回的 Builder 的 `env.home` 设为该目录；其余解析规则与 `default()` 一致。
+- `AgentConfigBuilder.getProviderList(home=None) -> list[ProviderSpec]`：静态方法，`home=None` 时使用 `EnvConfig.defaultHome()`。仅读取并解析 `home / "config.json"` 中的 `provider_config`，返回自包含 `name` 的 `list[ProviderSpec]`，不构造完整 Builder，也不注入全局 `default_*`。
+- `builder.save(home=None, *, expectedRevision=None) -> AgentConfigBuilder`：将当前 Builder 的持久字段（`provider_config`、`default_harness`、`default_model`、`default_options`）原子写入目标目录的 `config.json`（`home` 省略时写入 `builder.env.home()`；运行环境 `home`/`workspace`/`paths`/`env_vals`/`mode` 绝不落盘）。目标缺失且 `expectedRevision` 为 `None` 时以 `revision=0` 创建；目标存在且 `expectedRevision` 为 `None` 或与锁内当前 `revision` 相等时以 `current + 1` 发布；指定整数而目标缺失或 `revision` 不符、以及目录锁竞争均抛出 `AgentConfigConflict`。返回带目标 `env.home` 与新 `revision` 的新 Builder，原 Builder 不变。所有写操作使用目录锁 `.config.lock`、目录权限 `0700`、文件权限 `0600` 与同目录临时文件 `fsync` + `os.replace` 原子替换。
 
-公开的 `publishedDocument()` 返回该 Builder 最近一次成功 `loadFrom`／`createFrom`／`updateFrom`／`saveTo` 所加载或发布的精确静态 JSON 文档的独立深拷贝，包含 revision，保留可选键省略与显式 null 的区别。编辑 Builder 不改变快照；独立构造或由 Builder／AgentConfig 派生的 Builder 的 `revision` 和快照均为 None。`saveTo` 返回的新 Builder 持有发布快照，原 Builder 不变。快照由 Builder 的 `_published_document` 拥有，不属于 AgentConfig；原始文档可能含凭据，调用方展示前必须脱敏。
+`save` 只校验持久字段结构；完整产品、安装、模型和 options 校验由 `builder.validate()` / `build()` 完成。若需要磁盘缓存以加速展示模型列表，仅可作为 `~/.agents/agentrig/cache/` 下的纯可丢弃加速提示（best-effort hint），不带 `revision`，删除后不影响任何构建或运行，且绝不参与 `validate()` 或 `build()` 裁决。
 
-发布入口校验文档自身结构及 revision；`validateCandidate` 是可选的调用方跨配置钩子。经 ProviderConfigBuilder 静态方法和已解析 HarnessFactory 类方法发现模型候选，只需可解析的 provider 文档及可解析的 Factory，不调用完整 `Factory.validate(builder)`，不要求已选可运行模型；网络或产品自身发现仍可能失败。完整产品、安装、模型和 options 校验留给 `validate()`／`build()` 及调用方显式检查。
+`HarnessConfigBuilder.name(value)` 同时接受产品名 `str` 或 `agentrig.harness.__all__` 导出的具体 `HarnessFactory` 子类（统一存为产品名纯值 `_name`）；有效产品变化时原子清空当前 `options`，同名保留，非法输入不改变状态。`HarnessConfigBuilder.default(target=None) -> AgentConfigBuilder` 接受产品名、具体 Factory 类或省略（使用当前 `_name`），核验唯一导出 Factory 并委托 `Factory.default(builder)` 显式读取该产品本机真实默认配置注入 `builder`；不调用时保持现有行为不变。
 
-`builder.saveTo(root=None, *, expectedRevision=None) -> AgentConfigBuilder` 显式发布当前持久字段：目标缺失且 expectedRevision 为 None 时以 0 创建；目标存在时，无论传入匹配的整数还是以 None 显式覆盖，都以锁内当前 revision 加一发布。指定整数而目标缺失、revision 不符均报冲突。None 是无条件创建或覆盖；需要仅创建的调用使用 createFrom。返回新 Builder 带目标目录及已发布 revision，原 Builder 不变；发布前只校验持久字段结构，完整产品校验仍由 validate()/build() 或 validateCandidate 中的派生副本完成。root 省略时使用该 Builder 的关联目录。createFrom、updateFrom 和 saveTo 所有公开写入口使用同一目录锁：锁内检查存在性／revision、分配新 revision、同目录临时文件原子替换；竞争直接报冲突。目录权限 0700、文件 0600，失败不报告发布成功。
-
-ProviderConfigBuilder 通过 `providers(value)`（私有 `-_providers`）管理 provider 草稿，并提供两个构建期静态方法。`ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key) -> tuple[ModelSpec, ...]` 使用给定 provider 与认证访问标准 `GET <gateway>/models`，返回只有身份的 ModelSpec，不证明推理能力，结果不写入旁路缓存。`ProviderConfigBuilder.verified(provider, api_format, gateway, api_key, model=None) -> bool` 检查 provider 可达；提供 model 时只核实 provider、api_format、name 的远端身份存在，不验证 effect 能力或传输支持。ModelSpec 自身要求所选 effect 属于自述 effects，具体 Factory 校验能否传输。目标可达但模型身份不存在返回 false；参数、网络、认证或响应格式错误抛出错误，不把自述模型当成远端已经验证。
+ProviderConfigBuilder 通过 `providers(value)`（私有 `-_providers`，支持 `Mapping[str, ProviderSpec]` 与 `Sequence[ProviderSpec]`）管理 provider 草稿，并提供两个构建期静态方法。`ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key) -> tuple[ModelSpec, ...]` 使用给定 provider 与认证访问标准 `GET <gateway>/models`，返回只有身份的 ModelSpec，不证明推理能力，结果不写入旁路缓存。`ProviderConfigBuilder.verified(provider, api_format, gateway, api_key, model=None) -> bool` 检查 provider 可达；提供 model 时只核实 provider、api_format、name 的远端身份存在，不验证 effect 能力或传输支持。ModelSpec 自身要求所选 effect 属于自述 effects，具体 Factory 校验能否传输。目标可达但模型身份不存在返回 false；参数、网络、认证或响应格式错误抛出错误，不把自述模型当成远端已经验证。
 
 HarnessFactory 的 `getProvidedModelList() -> tuple[ModelSpec, ...]` 是无实例的类方法，只返回该产品或安装配置提供的模型。ProviderConfigBuilder 和 Factory 返回相同的 ModelSpec 值类型；配置维护者可以比较、展示并选择这些结果。两侧同名候选不能只按 name 合并，至少核对 provider、api_format 与能力字段。Factory 方法不接收 ProviderConfig、EnvConfig 或 AgentConfig，不替 provider 发起网关发现。
 
@@ -622,7 +624,7 @@ Native 的模型响应、工具请求、工具结果和 HTTP 请求数据仅在�
 
 | 类型 | 字段／操作 |
 | --- | --- |
-| EnvConfig | 冻结用户配置字段（与 `EnvConfigBuilder` 1:1 同名同义）：`workspace`、`paths`、`env_vals`、`mode`；运行期实际生效状态：`runtime_workspace`、`owns_workspace`、`runtime_paths`（已合并 `Factory.getRequiredPaths`）、`runtime_env_vals()` 及线程安全变更方法 `setEnv(key, value)`、`updateEnv(values)`、`unsetEnv(key)`；由 AgentConfig 持有，不写入 `config.json` |
+| EnvConfig | 冻结用户配置字段（与 `EnvConfigBuilder` 1:1 同名同义）：`home`（默认 `~/.agents/agentrig`，不进入沙箱白名单）、`workspace`、`paths`、`env_vals`、`mode`；运行期实际生效状态：`runtime_workspace`、`owns_workspace`、`runtime_paths`（已合并 `Factory.getRequiredPaths`）、`runtime_env_vals()` 及线程安全变更方法 `setEnv(key, value)`、`updateEnv(values)`、`unsetEnv(key)`；由 AgentConfig 持有，不写入 `config.json` |
 | Execution | 构造接收 AgentConfig，与 Agent 生命周期同构（暴露为 `agent.exe`），**不持有任何环境变量或配置状态**；`execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None)` 实时读取 `cfg.env.runtime_workspace`／`runtime_paths`／`runtime_env_vals()`（叠加单条命令 `env` 覆盖），支持边读管道边触发 `on_stdout`/`on_stderr` 回调；提供 `cancel()`、`resetCancellation()` 与 `close()`；同一实例拒绝重叠命令。 |
 | ExecutionResult | 一条命令的不可变 status、returncode、stdout、stderr、error；status 为 exited／timed_out／cancelled／failed，timed_out 只用于有界命令，不成为 Agent 状态。 |
 
@@ -670,7 +672,7 @@ stateDiagram-v2
 
 调用方把 `harness="opencode"` 写入 Builder；build 从 harness 包 `__all__` 解析 OpenCodeHarnessFactory，由其 validate(builder) 完整核实产品配置并冻结 AgentConfig，再由 createHarness(config) 原子创建 OpenCodeSerializer 与 OpenCodeHarness。构建前，ProviderConfigBuilder 从配置网关发现 provider 模型；OpenCodeHarnessFactory.getProvidedModelList() 可运行有界的 `opencode models --verbose`，从 provider、AI SDK adapter、variants、context limit 与 output limit 映射 ModelSpec。初始映射只接受 `@ai-sdk/openai` → ApiFormat.OPENAI 与 `@ai-sdk/openai-compatible` → ApiFormat.OPENAI_COMPATIBLE，其他 adapter 明确报不支持。选中的 ModelSpec 随 AgentConfig 固定，effect 映射为 `--variant`。workspace、paths 与 env_vals 来自应用运行输入。已核验 OpenCode 1.19.4 CLI；其他版本及 HTTP／SDK 接入另行验证。
 
-OpenCodeHarnessFactory.validate(builder) 直接检查安装、可执行性、provider／模型一致性、options、`model.effect` 诚实透传能力及非交互权限规则（直接拒绝 `"ask"`）；`OpenCodeHarnessFactory.getRequiredPaths(env_vals)` 声明 `opencode` 可执行文件及显式 `OPENCODE_CONFIG`／`OPENCODE_DB` 所需原路径，并在 `build()` 时自动合并进 `EnvConfig.runtime_paths`。不存在 prepare 或分散的配置 hook。OPENCODE_CONFIG 与 OPENCODE_DB 可由应用运行环境提供，不写入 Agent 配置；配置歧义交给 OpenCode 原生处理。
+OpenCodeHarnessFactory.validate(builder) 直接检查安装、可执行性、provider／模型一致性、options、`model.effect` 诚实透传能力及非交互权限规则（直接拒绝 `"ask"`）；`OpenCodeHarnessFactory.default(builder)` 显式读取本机 OpenCode 配置（`OPENCODE_CONFIG` 或 XDG／HOME 下的 `opencode.json`）并将可读到的默认模型、agent 与非交互合法权限注入 `builder`；`OpenCodeHarnessFactory.getRequiredPaths(env_vals)` 声明 `opencode` 可执行文件及显式 `OPENCODE_CONFIG`／`OPENCODE_DB` 所需原路径，并在 `build()` 时自动合并进 `EnvConfig.runtime_paths`。不存在 `prepare` 或分散的配置 hook。OPENCODE_CONFIG 与 OPENCODE_DB 可由应用运行环境提供，不写入 Agent 配置；配置歧义交给 OpenCode 原生处理。
 
 | 设置 | 原生含义 |
 | --- | --- |
@@ -731,7 +733,7 @@ Harness 从调用方持有的 AgentContext 读取托管历史；同一 Agent 和
 from pathlib import Path
 from agentrig import Agent, AgentConfigBuilder, AgentContext, ApiFormat, ProviderConfigBuilder
 
-builder = AgentConfigBuilder.loadFrom().harness.name("native")
+builder = AgentConfigBuilder.default().harness.name("native")
 builder.env.workspace(Path("/project")).env.paths(paths).env.mode("sandbox")
 models = ProviderConfigBuilder.getProvidedModelList(
     "my-provider", ApiFormat.OPENAI_COMPATIBLE, "https://gateway.example/v1", api_key,
@@ -747,7 +749,7 @@ OpenCode 同样从 provider_config 读取 gateway／api_key 并自行组织自�
 from pathlib import Path
 from agentrig import Agent, AgentConfigBuilder, AgentContext, ApiFormat, ProviderConfigBuilder
 
-builder = AgentConfigBuilder.loadFrom().harness.name("opencode")
+builder = AgentConfigBuilder.default().harness.name("opencode")
 builder.env.workspace(Path("/project"))
 models = ProviderConfigBuilder.getProvidedModelList(
     "my-provider", ApiFormat.OPENAI_COMPATIBLE, "https://gateway.example/v1", api_key,
@@ -757,7 +759,7 @@ with Agent(builder) as agent:
     result = agent.run(AgentContext(), "检查项目并报告结果")
 ```
 
-`builder.harness.name(value)` 保存产品名称，未配置全局默认时独立 Builder 默认为 native；`options(value)` 保存产品自由 JSON 选项。provider 配置只从 Agent 文档或来源 AgentConfig 复制，不存在产品 default 入口。Builder 的嵌套写入方法返回 root，可在 env 与 harness 之间继续链式设置。更换产品时从现有 builder 派生新 builder、修改 name 并重新构造 Agent。示例通过 env.mode 指定 sandbox 边界，要求本机 Linux 命名空间与 bwrap；受信任的本地开发可显式设置 host，但 host 不提供隔离。
+`builder.harness.name(value)` 支持产品名称或已导出的具体 Factory 类，未配置全局默认时独立 Builder 默认为 native；`options(value)` 保存产品自由 JSON 选项；`builder.harness.default(target=None)` 显式读取目标产品本机安装默认配置并注入 Builder。provider 配置通过 `AgentConfigBuilder.default()`、`load(home)`、`getProviderList(home)` 或来源 AgentConfig 取得。Builder 的嵌套写入方法返回 root，可在 env 与 harness 之间继续链式设置。更换产品时从现有 builder 派生新 builder、修改 name 并重新构造 Agent。示例通过 env.mode 指定 sandbox 边界，要求本机 Linux 命名空间与 bwrap；受信任的本地开发可显式设置 host，但 host 不提供隔离。
 
 ### 6.3 上下文连续性
 
@@ -778,9 +780,9 @@ saveContext／loadContext 只保存和加载托管上下文，不表示调用方
 
 扩展边界：
 
-- **新 harness 产品族**：实现一个具体 HarnessFactory、Harness、无状态 HarnessSerializer 和 HarnessContext，并在 `agentrig.harness.__all__` 明确导出 Factory。Factory.name 必须唯一；`validate(builder)` 完整核实产品配置（含非交互拒绝 `"ask"` 与 `model.effect` 诚实校验），`getProvidedModelList()` 返回产品候选或空元组，`getHarnessOptions()` 表达调用方可合并选项，`getRequiredPaths(env_vals)` 声明产品所需原路径白名单并由 `build()` 自动合并进 `runtime_paths`，`createHarness(config)` 原子创建匹配无状态 Serializer／Harness。Harness 只实现受保护 `_run(execution, productContext, result, on_turn=None)`；Serializer 实现带 workspace 的 `serialize`、按游标增量返回 `list[TurnContext]` 的 `deserialize` 和 `tokenUsage`。provider 网关发现由 `ProviderConfigBuilder` 静态方法负责，返回模型使用公共 ApiFormat；不存在产品注册表、名称映射表、provider 元数据字段或分散校验 hook。
+- **新 harness 产品族**：实现一个具体 HarnessFactory、Harness、无状态 HarnessSerializer 和 HarnessContext，并在 `agentrig.harness.__all__` 明确导出 Factory。Factory.name 必须唯一；`validate(builder)` 完整核实产品配置（含非交互拒绝 `"ask"` 与 `model.effect` 诚实校验），`default(builder)` 显式读取该产品本机真实默认配置并注入 `builder`，`getProvidedModelList()` 返回产品候选或空元组，`getHarnessOptions()` 表达调用方可合并选项，`getRequiredPaths(env_vals)` 声明产品所需原路径白名单并由 `build()` 自动合并进 `runtime_paths`，`createHarness(config)` 原子创建匹配无状态 Serializer／Harness。Harness 只实现受保护 `_run(execution, productContext, result, on_turn=None)`；Serializer 实现带 workspace 的 `serialize`、按游标增量返回 `list[TurnContext]` 的 `deserialize` 和 `tokenUsage`。provider 网关发现由 `ProviderConfigBuilder` 静态方法负责，返回模型使用公共 ApiFormat；不存在产品注册表、名称映射表、provider 元数据字段或分散校验 hook。
 - **Native 工具**：在 native 工具定义与校验中加入已知名称，并由 `allowedTools` 显式授权；工具调用与模型响应的 JSON 由具体实现内部处理。
 - **Native 传输**：HTTP worker 通过 Execution 子进程运行，requestTimeout 只约束单次 HTTP；更换传输遵守 ExecutionResult 与共享 AgentResult 的映射边界。
-- **Agent 配置与上下文持久化**：Builder 按 3.2.1 管理静态配置（默认 `~/.agents/agentrig/config.json`，含 `provider_config`、可选全局默认与 `revision`）、provider 模型发现与验证；解析出的 Factory 提供产品自有模型。Agent 的上下文仓库使用 cfg 的只读目录（`contexts/`）。默认与显式目录互不干扰。
+- **Agent 配置与上下文持久化**：Builder 按 3.2.1 通过 `default()`、`load(home)`、`getProviderList(home)`、`save(home, expectedRevision)` 管理静态配置（默认 `~/.agents/agentrig/config.json`，含 `provider_config`、可选全局默认与 `revision`），并由 `ProviderConfigBuilder` 与 Factory 分别负责网关模型与产品模型发现。Agent 的上下文仓库直接定位 `cfg.env.home / "contexts"`，默认与显式目录互不干扰。
 
 待定事项包括上下文仓库跨 Agent 保存互斥、媒体回退的正文交付、基于本地 server SSE 的 token 级流式扩展和更多产品对标准 TurnContext 的无损映射。固定执行配置与运行态通过 EnvConfig 提供，字段与执行接口见 5.3。

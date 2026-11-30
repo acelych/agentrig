@@ -7,7 +7,7 @@ AgentRig 是纯标准库实现的 Python Agent 执行底座包（Python ≥ 3.11
 ```python
 from agentrig import Agent, AgentConfigBuilder, AgentContext
 
-with Agent(AgentConfigBuilder.loadFrom()) as agent:
+with Agent(AgentConfigBuilder.default()) as agent:
     result = agent.run(AgentContext(), "总结当前工作区的核心模块")
     print(result.text)
 ```

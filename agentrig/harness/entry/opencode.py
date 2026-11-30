@@ -541,7 +541,7 @@ class OpenCodeSerializer(HarnessSerializer):
             metadata = {"matches": len(turn.matches), "truncated": turn.truncated}
             empty_result = not turn.matches and not turn.truncated
         elif isinstance(turn, BashToolCall):
-            if turn.input is not None or turn.stderr:
+            if turn.input or turn.stderr:
                 raise NotImplementedError("OpenCode cannot replay this bash call losslessly")
             tool = "bash"
             request = {"command": turn.command}

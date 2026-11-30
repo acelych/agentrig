@@ -141,19 +141,82 @@ def test_input_validation_precedes_append(agent):
     assert context.turns == [existing]
 
 
-def test_context_repository_and_revision(agent):
+def test_context_repository_and_revision(tmp_path, agent):
+    ctx_dir = tmp_path / "contexts"
+    assert AgentContext.listContexts(ctx_dir) == []
     context = AgentContext()
     context.turns.append(Prompt("saved"))
-    agent.saveContext(context)
-    stale = agent.loadContext(context.id)
-    agent.saveContext(context)
+    context.save(ctx_dir)
+    stale = AgentContext.load(context.id, ctx_dir)
+    context.save(ctx_dir)
     with pytest.raises(ValueError, match="revision"):
-        agent.saveContext(stale)
-    assert agent.listContexts() == [context.id]
-    assert agent.loadContext(context.id).turns[0].content == "saved"
-    path = agent.cfg.env.home / "contexts" / (context.id + ".json")
+        stale.save(ctx_dir)
+    assert AgentContext.listContexts(ctx_dir) == [context.id]
+    assert AgentContext.load(context.id, ctx_dir).turns[0].content == "saved"
+    path = ctx_dir / (context.id + ".json")
     agent.close()
     assert path.is_file() and context.turns[0].content == "saved"
+    for invalid in (None, 123):
+        with pytest.raises(TypeError):
+            context.save(invalid)
+        with pytest.raises(TypeError):
+            AgentContext.listContexts(invalid)
+    for invalid in ("", "   ", path):
+        with pytest.raises(ValueError):
+            context.save(invalid)
+        with pytest.raises(ValueError):
+            AgentContext.listContexts(invalid)
+
+
+def test_context_save_rejects_running_context(tmp_path, agent):
+    ctx_dir = tmp_path / "contexts"
+    context = AgentContext()
+    Product.gate, Product.started = Event(), Event()
+    thread = Thread(target=agent.run, args=(context, "wait"))
+    thread.start()
+    assert Product.started.wait(3)
+    with pytest.raises(RuntimeError, match="in use"):
+        context.save(ctx_dir)
+    Product.gate.set()
+    thread.join(3)
+    Product.gate = None
+    context.save(ctx_dir)
+    assert AgentContext.listContexts(ctx_dir) == [context.id]
+
+
+def test_pre_execution_serialize_failure_does_not_mutate_context(agent, monkeypatch):
+    context = AgentContext()
+    existing = Prompt("old")
+    context.turns.append(existing)
+
+    def unsupported(ctx, workspace):
+        raise NotImplementedError("cannot represent")
+
+    monkeypatch.setattr(agent._harness.serializer, "serialize", unsupported)
+    result = agent.run(context, "new prompt")
+    assert result.status == "unsupported"
+    assert result.added_turn_ids == ()
+    assert context.turns == [existing]
+
+    def missing_file(ctx, workspace):
+        raise ValueError("Missing file: typo.py")
+
+    monkeypatch.setattr(agent._harness.serializer, "serialize", missing_file)
+    failed = agent.run(context, ("fix", ["typo.py"]))
+    assert failed.status == "failed"
+    assert "typo.py" in failed.error
+    assert failed.added_turn_ids == ()
+    assert context.turns == [existing]
+
+    # Once serialize succeeds and _run starts, a mid-run failure with 0 turns still records the prompt.
+    monkeypatch.undo()
+    def fail_in_run(execution, product, result, on_turn=None):
+        raise RuntimeError("network down")
+    monkeypatch.setattr(agent._harness, "_run", fail_in_run)
+    mid_run_fail = agent.run(context, "after validate")
+    assert mid_run_fail.status == "failed"
+    assert [turn.content for turn in context.turns] == ["old", "after validate"]
+    assert mid_run_fail.added_turn_ids == (context.turns[-1].id,)
 
 
 def test_close_retry_and_overlap(agent):

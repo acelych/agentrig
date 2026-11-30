@@ -379,19 +379,24 @@ def test_gateway_discovery_and_verification(monkeypatch):
         return Response()
 
     monkeypatch.setattr(module, "urlopen", open_url)
-    args = ("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")
-    discovered = ProviderConfigBuilder.getProvidedModelList(*args)
+    spec = ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")
+    discovered = ProviderConfigBuilder.getProvidedModelList(spec)
     assert discovered == (ModelSpec("vendor", ApiFormat.OPENAI, "m"),)
-    assert ProviderConfigBuilder.verified(*args, model=discovered[0])
+    assert ProviderConfigBuilder.verified(spec)
+    assert ProviderConfigBuilder.verified(spec, model=discovered[0])
     selected = ModelSpec("vendor", ApiFormat.OPENAI, "m", ("high",), "high")
-    assert ProviderConfigBuilder.verified(*args, model=selected)
-    assert not ProviderConfigBuilder.verified(*args, model=ModelSpec("vendor", ApiFormat.OPENAI, "missing"))
-    assert not ProviderConfigBuilder.verified(*args, model=ModelSpec("other", ApiFormat.OPENAI, "m"))
-    assert not ProviderConfigBuilder.verified(*args, model=ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "m"))
+    assert ProviderConfigBuilder.verified(spec, model=selected)
+    assert not ProviderConfigBuilder.verified(spec, model=ModelSpec("vendor", ApiFormat.OPENAI, "missing"))
+    assert not ProviderConfigBuilder.verified(spec, model=ModelSpec("other", ApiFormat.OPENAI, "m"))
+    assert not ProviderConfigBuilder.verified(spec, model=ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "m"))
+    with pytest.raises(TypeError):
+        ProviderConfigBuilder.getProvidedModelList("vendor")
+    with pytest.raises(TypeError):
+        ProviderConfigBuilder.verified("vendor")
 
     def fail(request, timeout):
         raise HTTPError(request.full_url, 401, "secret", {}, None)
     monkeypatch.setattr(module, "urlopen", fail)
     with pytest.raises(RuntimeError) as error:
-        ProviderConfigBuilder.getProvidedModelList(*args)
+        ProviderConfigBuilder.getProvidedModelList(spec)
     assert "secret" not in str(error.value)

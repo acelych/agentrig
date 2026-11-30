@@ -69,9 +69,9 @@ class ProviderConfigBuilder:
         return self._root
 
     @staticmethod
-    def getProvidedModelList(provider, api_format, gateway, api_key):
-        ProviderConfig.validateName(provider)
-        spec = ProviderSpec(provider, api_format, gateway, api_key)
+    def getProvidedModelList(spec):
+        if not isinstance(spec, ProviderSpec):
+            raise TypeError("Provider must be a ProviderSpec")
         request = Request(
             spec.gateway.rstrip("/") + "/models",
             headers={
@@ -99,18 +99,20 @@ class ProviderConfigBuilder:
             if item["id"] in names:
                 raise ValueError("Provider model discovery returned duplicate model names")
             names.add(item["id"])
-            result.append(ModelSpec(provider, spec.api_format, item["id"]))
+            result.append(ModelSpec(spec.name, spec.api_format, item["id"]))
         return tuple(result)
 
     @staticmethod
-    def verified(provider, api_format, gateway, api_key, model=None):
+    def verified(spec, model=None):
         """Verify provider reachability and, if supplied, remote model identity.
 
         The models endpoint does not establish reasoning or transport capabilities.
         """
+        if not isinstance(spec, ProviderSpec):
+            raise TypeError("Provider must be a ProviderSpec")
         if model is not None and not isinstance(model, ModelSpec):
             raise ValueError("model must be a ModelSpec or None")
-        models = ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)
+        models = ProviderConfigBuilder.getProvidedModelList(spec)
         if model is None:
             return True
         return any(candidate.provider == model.provider and candidate.api_format == model.api_format

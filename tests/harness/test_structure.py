@@ -55,6 +55,10 @@ def test_removed_configuration_entry_points_are_absent():
         assert not hasattr(utils, removed)
     assert not hasattr(HarnessConfigBuilder, "factory")
     assert not hasattr(AgentConfigBuilder, "revision")
+    for name in ("loadContext", "saveContext", "listContexts"):
+        assert not hasattr(agentrig.Agent, name)
+    for name in ("save", "load", "listContexts"):
+        assert hasattr(agentrig.AgentContext, name)
     for name in ("adapterDirectory", "directory", "contextDirectory", "publishedDocument",
                  "loadFrom", "createFrom", "updateFrom", "saveTo"):
         assert not hasattr(AgentConfigBuilder, name)

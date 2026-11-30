@@ -42,9 +42,7 @@ from agentrig import (
 # 1. 从默认目录 (~/.agents/agentrig/config.json) 静态读取已保存的 provider，不顺带注入全局默认
 providers = {p.name: p for p in AgentConfigBuilder.getProviderList()}
 provider = providers["my-provider"]
-models = ProviderConfigBuilder.getProvidedModelList(
-    provider.name, provider.api_format, provider.gateway, provider.api_key,
-)
+models = ProviderConfigBuilder.getProvidedModelList(provider)
 selected_model = models[0]  # /models 只提供身份，不声明推理强度
 
 # 2. 拼装配置并用 with 管理 Agent 生命周期
@@ -79,10 +77,20 @@ with Agent(builder) as agent:
 
 静态配置集中在 `AgentConfigBuilder` 及其三个子构建器（`env`、`harness`、`provider`）上。它们遵循一套统一的直觉：**目标配置需要什么字段，对应子构建器就提供同名方法——无参调用读取当前值，传参调用写入并返回根 `AgentConfigBuilder`**，因此可以顺畅链式拼接。
 
+先区分四类常见持久化／默认入口，避免混淆：
+
+| 你想做什么 | 调用入口 | 读写位置 / 说明 |
+| --- | --- | --- |
+| 读取全局默认配置 | `AgentConfigBuilder.default()` | 只读 `~/.agents/agentrig/config.json`（由 `./scripts/config.py` 维护） |
+| 只读取已保存的 provider | `AgentConfigBuilder.getProviderList(home=None)` | 只读 `(home 或 ~/.agents/agentrig)/config.json` 的 `provider_config` |
+| 保存／恢复整份 Builder 蓝图 | `builder.save(path)` / `AgentConfigBuilder.load(path)` | 读写你指定的任意 JSON 文件，含 `env`/`harness`/`provider`/`model` 全部静态字段 |
+| 导入某产品本机安装默认配置 | `builder.harness.default(target)` | 读取该产品本机真实配置并按覆盖语义写入 Builder（`OpenCode` 会清空自定义 `provider`） |
+| 保存／列举／加载历史对话 | `ctx.save(dir)` / `AgentContext.listContexts(dir)` / `AgentContext.load(id, dir)` | 直接按你传入的目录（如 `agent.cfg.env.home / "contexts"`）存取，无需先构造 `Agent` |
+
 #### 加载、校验与派生配置
 
 ```python
-from agentrig import AgentConfigBuilder, ApiFormat, ProviderConfigBuilder
+from agentrig import AgentConfigBuilder, ProviderConfigBuilder
 from agentrig.harness import OpenCodeHarnessFactory
 
 # 从默认目录 (~/.agents/agentrig/config.json) 读取全局默认静态配置
@@ -91,20 +99,14 @@ base = AgentConfigBuilder.default()
 # 若只想取某个已保存的 provider 资源而不加载全局默认，可调用静态方法：
 saved_providers = AgentConfigBuilder.getProviderList()
 
-# 构建前直接用静态方法校验网关连通性与拉取模型列表，无需先构造 Agent
+# 构建前直接传入 ProviderSpec 校验网关连通性与拉取模型列表，无需先构造 Agent 或拆包 api_key
 spec = base.provider.providers()["my-provider"]
-ok = ProviderConfigBuilder.verified(
-    spec.name, spec.api_format, spec.gateway, spec.api_key,
-)
-models = ProviderConfigBuilder.getProvidedModelList(
-    spec.name, spec.api_format, spec.gateway, spec.api_key,
-)
+ok = ProviderConfigBuilder.verified(spec)
+models = ProviderConfigBuilder.getProvidedModelList(spec)
 
 # 从已配置的自述模型选择声明过的强度，再验证远端模型身份
 chosen = spec.models[0].selectEffect("high")
-if not ProviderConfigBuilder.verified(
-    spec.name, spec.api_format, spec.gateway, spec.api_key, chosen,
-):
+if not ProviderConfigBuilder.verified(spec, chosen):
     raise ValueError("模型身份不在远端列表中")
 
 # 从同一份基础蓝图派生出多个互不干扰的配置（高层显式设置覆盖全局默认）
@@ -128,6 +130,8 @@ opencode_builder = (
 )
 
 # 若想显式读取本机 OpenCode 的真实安装默认配置并注入 Builder：
+# 注意覆盖语义：OpenCodeHarnessFactory.default 会清空 provider 以切换到本机配置；
+# 如需在其默认选项基础上叠加自定义 provider/model，在 .harness.default(...) 之后继续链式覆盖即可。
 opencode_local_default = AgentConfigBuilder().harness.default(OpenCodeHarnessFactory)
 ```
 
@@ -290,7 +294,8 @@ async def run_async(agent, ctx):
 #### 中断取消与安全关闭
 
 - **中断运行**：在另一个线程调用 `agent.cancel()`（或在异步任务中取消 `arun`/`astream`），常驻 `agent.exe` 请求终止当前活动进程；已产生的部分轮次保留在 `ctx.turns` 中。需要结果时继续消费流并检查实际 `AgentResult.status`；下一次调用会复位取消标记。
-- **互斥保护**：同一个 `Agent` 实例或同一个 `AgentContext` 都不允许重叠运行；运行中再次调用 `run`/`stream`/`arun`/`astream`、`close()`、`saveContext()` 或 `tokenUsage()` 会立即抛出 `RuntimeError`。
+- **互斥保护**：同一个 `Agent` 实例或同一个 `AgentContext` 都不允许重叠运行；`Agent` 运行中再次调用 `run`/`stream`/`arun`/`astream`、`close()` 或 `tokenUsage()` 会立即抛出 `RuntimeError`；上下文正在被任意 `Agent` 运行时调用 `ctx.save(directory)` 同样抛出 `RuntimeError`。
+- **前置校验不污染上下文**：`run`/`stream`/`arun`/`astream` 会在追加新 `Prompt` 之前先完成结构校验与 `Serializer.serialize` 投影检查；若文件缺失、技能未注册或当前产品不支持上下文结构（`UNSUPPORTED`），`ctx.turns` 保持原样不变（`result.added_turn_ids == ()`），你可以直接修正输入或切换产品重试。
 - **隔离边界**：沙箱仅执行**原路径白名单隔离，不做虚拟路径映射**，因此沙箱内看到的路径与宿主机原路径完全一致。
 - **可重试关闭**：`with` 退出或显式 `agent.close()` 依次关闭 `Harness`、常驻 `agent.exe` 并清理自有临时工作区；如果中途释放失败，异常向外传播并保留剩余句柄（`__exit__` 不吞异常），禁止新调用但允许再次 `agent.close()` 重试，全部释放成功后幂等。
 
@@ -298,7 +303,7 @@ async def run_async(agent, ctx):
 
 ### 2.4 上下文管理与运行结果审计
 
-`AgentContext` 是由调用方通过 `AgentContext()` 创建并完全自主掌控的纯内存对象，与 `Agent` 相互独立——关闭 `Agent` 不会删除、修改或作废你的 `AgentContext` 及其持久化文件；而目录存取（`loadContext` / `saveContext` / `listContexts`）由知道配置目录位置的 `Agent` 提供。
+`AgentContext` 是由调用方通过 `AgentContext()` 创建并完全自主掌控的独立对象，与 `Agent` 生命周期解耦——关闭 `Agent` 不会删除、修改或作废你的 `AgentContext` 及其持久化文件；目录存取（`save(directory)` / `AgentContext.load(id, directory)` / `AgentContext.listContexts(directory)`）直接挂在 `AgentContext` 上，按显式目录路径读写，**无需先启动一个活 `Agent` 就能列举或加载历史会话**。
 
 #### 常驻设定与单轮输入
 
@@ -358,16 +363,17 @@ if tokens is not None and tokens > 60_000:
         if not (isinstance(t, ReadToolCall) and len(t.content) > 10_000)
     ]
 
-# 5. 显式持久化与跨进程恢复（落盘至 cfg.env.home / "contexts"）
-agent.saveContext(ctx)
-all_ids = agent.listContexts()
-restored = agent.loadContext(ctx.id)
+# 5. 显式持久化与跨进程恢复（显式传入上下文目录，如 agent.cfg.env.home / "contexts"，无需依赖活体 Agent）
+ctx_dir = agent.cfg.env.home / "contexts"
+ctx.save(ctx_dir)
+all_ids = AgentContext.listContexts(ctx_dir)
+restored = AgentContext.load(ctx.id, ctx_dir)
 ```
 
 > [!IMPORTANT]
 > - 所有公开路径入口接受 `str | Path` 并按原样保存，不做隐式 `expanduser` 或 `resolve`；相对路径在投影时由 `Serializer` 以 `cfg.env.runtime_workspace` 为基点解释，且实际读写权限仍受 `EnvConfig.runtime_paths` 白名单约束。
-> - `Prompt.skills` 中的技能名必须存在于 `ctx.persist.system.skills` 中，未注册技能名会在 `serialize` 时立即失败关闭；目标产品若无原生附件或技能槽位，`Serializer` 会确定性地将路径与技能引用拼接进投影文本。
-> - 如果手工编辑 `ctx.turns` 后产生了目标产品无法无损表达的序列（或包含另一产品无法识别的 `CustomToolCall`），所选产品的 `Serializer` 会直接报错或返回 `AgentResultStatus.UNSUPPORTED`，不会静默删改你的上下文。
+> - `Prompt.skills` 中的技能名必须存在于 `ctx.persist.system.skills` 中，未注册技能名会在执行前 `serialize` 时立即失败，且不向 `ctx.turns` 追加脏 `Prompt`；目标产品若无原生附件或技能槽位，`Serializer` 会确定性地将路径与技能引用拼接进投影文本。
+> - **标准 `ToolCall` 与跨产品复用边界**：8 个标准子类定义各工具的统一语义（例如 `BashToolCall` 约定 `input=None` 表示无 stdin，空串 `""` 与无 stdin 等价，因此常规命令可在 `native` 与 `opencode` 之间无损互通）。若历史中包含目标产品协议本身无法无损表达的字段（如 OpenCode 不支持非空 `BashToolCall.input` 或独立 `stderr`、Native 不支持非 `run_command` 工具或含 `workdir` 的命令，或包含另一产品的 `CustomToolCall`），所选产品的 `Serializer` 会在执行前返回 `AgentResultStatus.UNSUPPORTED`，不会静默删改或污染你的上下文。
 
 ---
 

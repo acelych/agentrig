@@ -51,7 +51,7 @@
    以执行环境为例：Linux 下 `bwrap` 每次执行命令都会起一个短命子进程，跑完即销毁，但这只是**操作系统层面的实现策略**；对使用者而言，一个存活的 `Agent` 必须拥有连贯的、可跨 `run` 维护动态环境变量的执行环境（由 `agent.cfg.env` 统一维护），以及随主体常驻的无配置进程门面 `agent.exe`（负责流式管道、取消与回收），这是**产品体验层面的本体连续性**。不能因为 `bwrap` 不常驻，就把 `Execution` 削成按单次 `run` 反复新建销毁的临时对象，也不能让 `Execution` 私藏一份平行于 `EnvConfig` 的环境变量副本。
 
 2. **跨范畴对象坚决不硬绑组合关系**：
-   - `AgentContext` 属于范畴 ④（归调用方通过 `AgentContext()` 直接创建并所有），与 `Agent` 只是依赖与运行期临时借用关系，`Agent.close()` 绝不删除或作废上下文及其磁盘文件；而目录存取（`loadContext`/`saveContext`/`listContexts`）归知道配置目录位置的 `Agent` 管理，不污染纯内存的 `AgentContext`。
+   - `AgentContext` 属于范畴 ④（归调用方通过 `AgentContext()` 直接创建并所有），与 `Agent` 只是依赖与运行期临时借用关系，`Agent.close()` 绝不删除或作废上下文及其磁盘文件；目录存取（`save(directory)` / `load(id, directory)` / `listContexts(directory)`）直接归 `AgentContext` 自身提供且显式传入目录路径，调用方无需先构造活体 `Agent` 即可列出或加载历史对话。
    - `HarnessFactory` 属于范畴 ⑤（构造期媒介），完成校验与产品族创建后即退场，既不写入 `AgentConfig`，也不挂在 `Agent` 上。
    - `HarnessSerializer` 同样属于范畴 ⑤（无状态双向翻译器），不持有文件句柄或连接，因此不存在“关闭 Serializer”这种伪生命周期。
 
@@ -117,7 +117,7 @@
 - **构建瞬间定界**：子 Builder 不各自提供 `build()`；纯值校验、Factory 解析、`Factory.validate(builder)`、`Factory.getRequiredPaths(env_vals)` 自动合并与不可变冻结，全部在根 `AgentConfigBuilder.build()` 一次完成。
 - **精确回程（`toBuilder()`）**：依靠 `EnvConfig` 上干净的用户配置字段（`home` / `workspace` / `paths` / `env_vals` / `mode`）与运行期生效状态（`runtime_workspace` / `runtime_paths` / `runtime_env_vals()`）严格分离，`AgentConfig.toBuilder()` 直接 1:1 还原这五个干净字段，自然剥离活目录句柄、已解析 Factory、运行期动态环境变量及上一个产品的自动附加路径。
 - **全局默认库与蓝图文件解耦**：`AgentConfigBuilder.default()` / `getProviderList(home=None)` 只读 `~/.agents/agentrig/config.json` 中的全局静态资源；而 `builder.save(path)` / `AgentConfigBuilder.load(path)` 面向任意指定文件路径，完整序列化与还原整棵 Builder 蓝图（含 `env`、`harness`、`provider`、`model` 全部静态字段），互不缠绕。
-- **无状态静态探测**：`ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)` 与 `verified(...)` 为静态方法，无需已绑定或已保存的 Builder 实例即可直接测网关与拉候选，消除按 `gateway` 反查实例的歧义。
+- **无状态静态探测**：`ProviderConfigBuilder.getProvidedModelList(spec)` 与 `verified(spec, model=None)` 为静态方法，直接接收已校验的 `ProviderSpec` 值对象，无需拆包凭据，也无需已绑定或已保存的 Builder 实例即可测网关与拉候选。
 - **探测服从执行边界**：host 配置阶段可以执行有界产品探测；sandbox Builder 不在构建期直接启动产品进程，无法静态确认的版本与产品目录信息延后到 `Execution` 隔离内核实，或由调用方显式提供，不能用“清空环境变量”冒充文件系统隔离。
 
 ---

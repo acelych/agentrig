@@ -7,7 +7,6 @@ classDiagram
         -harness : Harness
         -run_lock : Lock
         -cancel_lock : Lock
-        -context_save_lock : Lock
         -closed : bool
         -closing : bool
         +__enter__() Agent
@@ -17,9 +16,6 @@ classDiagram
         +arun(context, prompt) Awaitable~AgentResult~
         +astream(context, prompt) AsyncIterator~TurnContext | AgentResult~
         +copyWorkspace(destination) Optional~Path~
-        +loadContext(id) AgentContext
-        +saveContext(context)
-        +listContexts() List~String~
         +tokenUsage(context, unit) Optional~int~
         +cancel()
         +close()
@@ -125,6 +121,9 @@ classDiagram
             +AgentContext()
             +setRevision(value)
             +validate()
+            +save(directory)
+            +load(id, directory) AgentContext$
+            +listContexts(directory) List~String~$
             +toJson() Mapping
             +fromJson(value) AgentContext$
         }
@@ -266,8 +265,8 @@ classDiagram
             -root : AgentConfigBuilder
             -_providers : Dict~String,ProviderSpec~
             +providers(value)
-            +getProvidedModelList(provider, api_format, gateway, api_key) Tuple~ModelSpec~$
-            +verified(provider, api_format, gateway, api_key, model=None) bool$
+            +getProvidedModelList(spec) Tuple~ModelSpec~$
+            +verified(spec, model=None) bool$
         }
         class EnvConfigBuilder {
             -root : AgentConfigBuilder
@@ -371,7 +370,7 @@ classDiagram
     Agent *-- Harness : harness
     Agent *-- Execution : exe
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
-    Agent ..> AgentContext : 存取、运行期借用与实时追加
+    Agent ..> AgentContext : 运行期借用与实时追加
     Agent ..> AgentResult : «create»
     Agent ..> TurnContext : stream／astream 实时产出
     Agent ..> AgentConfigBuilder : 构造参数

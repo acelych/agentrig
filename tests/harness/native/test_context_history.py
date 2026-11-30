@@ -57,3 +57,46 @@ def test_unsupported_turn_and_missing_file_fail(tmp_path):
         serializer.serialize(AgentContext(turns=[Prompt("work"), Reasoning(ReasoningState.SUMMARY, "summary")]), tmp_path)
     with pytest.raises(ValueError):
         serializer.serialize(AgentContext(turns=[Prompt("work", ["missing"])]), tmp_path)
+
+
+def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
+    from agentrig.harness.entry.opencode import OpenCodeSerializer
+
+    native = NativeSerializer()
+    opencode = OpenCodeSerializer()
+
+    # Native run_command without stdin produces canonical input=None and replays cleanly in OpenCode.
+    native_ctx = native.serialize(AgentContext(turns=[Prompt("run tests")]), tmp_path)
+    native_ctx.messages.append({
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "run_command", "arguments": json.dumps({"argv": ["pytest", "-q"]}),
+        }}],
+    })
+    native_ctx.messages.append({
+        "role": "tool", "tool_call_id": "c1",
+        "content": json.dumps({"returncode": 0, "stdout": "ok\n", "stderr": ""}),
+    })
+    tool, = native.deserialize(native_ctx)
+    assert isinstance(tool, BashToolCall)
+    assert tool.input is None and tool.command == "pytest -q"
+
+    shared = AgentContext(turns=[Prompt("run tests"), tool, Prompt("continue")])
+    oc_ctx = opencode.serialize(shared, tmp_path)
+    tool_parts = [p for m in oc_ctx.document["messages"] for p in m["parts"] if p["type"] == "tool"]
+    assert len(tool_parts) == 1 and tool_parts[0]["tool"] == "bash"
+    assert tool_parts[0]["state"]["input"] == {"command": "pytest -q"}
+
+    # OpenCode bash output replays cleanly in Native (with input=None).
+    oc_tool = BashToolCall("c2", ToolStatus.SUCCEEDED, "ls -la", "files\n", "", input=None, exit_code=0)
+    replayed_native = native.serialize(AgentContext(turns=[Prompt("list"), oc_tool, Prompt("next")]), tmp_path)
+    assert json.loads(replayed_native.messages[2]["tool_calls"][0]["function"]["arguments"]) == {"argv": ["ls", "-la"]}
+
+    # Empty string input="" is treated equivalently to no stdin by OpenCode, while non-empty input/stderr still fail-close.
+    empty_in = BashToolCall("c3", ToolStatus.SUCCEEDED, "pwd", "/tmp\n", "", input="", exit_code=0)
+    assert opencode.serialize(AgentContext(turns=[Prompt("go"), empty_in]), tmp_path) is not None
+    with pytest.raises(NotImplementedError):
+        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c4", ToolStatus.SUCCEEDED, "cat", "hi", "", input="hi", exit_code=0)]), tmp_path)
+    with pytest.raises(NotImplementedError):
+        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c5", ToolStatus.SUCCEEDED, "cmd", "", "err", input=None, exit_code=1)]), tmp_path)

@@ -96,7 +96,6 @@ class Harness(ABC):
                 raise RuntimeError(f"Harness is {self._state.value}")
             context.validate()
             self._state = HarnessState.RUNNING
-            result.markRunning()
             product = None
             try:
                 try:
@@ -106,6 +105,7 @@ class Harness(ABC):
                 except NotImplementedError as error:
                     result.markUnsupported(str(error) or type(error).__name__)
                 else:
+                    result.markRunning()
                     self._run(execution, product, result, on_turn=on_turn)
                     if result.status not in {AgentResultStatus.SUCCEEDED, AgentResultStatus.FAILED, AgentResultStatus.CANCELLED, AgentResultStatus.UNSUPPORTED}:
                         result.markFailed("Harness execution did not set a terminal status")

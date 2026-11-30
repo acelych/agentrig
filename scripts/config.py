@@ -653,7 +653,8 @@ class ConfigManager:
     ) -> tuple[ModelSpec, ...] | None:
         status_info(f"fetching {gateway.rstrip('/')}/models ...")
         try:
-            models = ProviderConfigBuilder.getProvidedModelList(name, api_format, gateway, api_key)
+            spec = ProviderSpec(name, api_format, gateway, api_key)
+            models = ProviderConfigBuilder.getProvidedModelList(spec)
         except Exception as error:
             status_err(f"model discovery failed: {error}")
             return None
@@ -693,9 +694,7 @@ class ConfigManager:
 
         status_info(f"verifying '{name}' ({spec.gateway})...")
         try:
-            ok = ProviderConfigBuilder.verified(
-                name, spec.api_format, spec.gateway, spec.api_key, model=target_model,
-            )
+            ok = ProviderConfigBuilder.verified(spec, model=target_model)
         except Exception as error:
             status_err(f"verification failed: {error}")
             return

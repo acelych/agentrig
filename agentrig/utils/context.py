@@ -7,7 +7,9 @@ from collections.abc import Mapping
 from copy import deepcopy
 from enum import Enum
 import json
+import os
 from pathlib import Path
+import tempfile
 from threading import Lock
 from uuid import uuid4
 
@@ -542,3 +544,132 @@ class AgentContext:
         if not isinstance(value["turns"], list):
             raise ValueError("turns must be a list")
         return cls(value["id"], revision=value["revision"], persist=PersistContext.fromJson(value["persist"]), turns=[TurnContext.fromJson(t) for t in value["turns"]])
+
+    @staticmethod
+    def _directory(value):
+        if not isinstance(value, (str, Path)):
+            raise TypeError("Context directory must be a path")
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("Context directory must not be empty")
+        directory = Path(value)
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"Context directory must be a directory: {directory}")
+        return directory
+
+    @staticmethod
+    def _validateContextId(identifier):
+        if (not isinstance(identifier, str) or not identifier or identifier in {".", ".."}
+                or any(c in identifier for c in ("/", "\\", "\0"))):
+            raise ValueError("Invalid context id")
+        return identifier
+
+    @classmethod
+    def _contextPath(cls, directory, identifier):
+        return directory / f"{cls._validateContextId(identifier)}.json"
+
+    @staticmethod
+    def _requireRegularFile(path, identifier):
+        if path.is_symlink():
+            raise ValueError(f"Context must not be a symlink: {identifier}")
+        if not path.exists():
+            raise FileNotFoundError(f"Context does not exist: {identifier}")
+        if not path.is_file():
+            raise ValueError(f"Context is not a regular file: {identifier}")
+
+    @staticmethod
+    def _readDocument(path, identifier):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError as error:
+            raise FileNotFoundError(f"Context does not exist: {identifier}") from error
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"Context is not valid JSON: {identifier}") from error
+        if not isinstance(document, Mapping):
+            raise ValueError(f"Context document must be a mapping: {identifier}")
+        return document
+
+    @staticmethod
+    def _publish(path, directory, document):
+        payload = json.dumps(
+            document, ensure_ascii=False, indent=2, allow_nan=False,
+        ) + "\n"
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".context-", suffix=".tmp", dir=directory,
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def save(self, directory):
+        target_dir = self._directory(directory)
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("Cannot save context while it is in use")
+        try:
+            self.validate()
+            identifier = self._validateContextId(self.id)
+            target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(target_dir, 0o700)
+            path = target_dir / f"{identifier}.json"
+            if os.path.lexists(path):
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f"Context target is not a regular file: {identifier}")
+                existing = self.fromJson(self._readDocument(path, identifier))
+                if existing.id != identifier:
+                    raise ValueError(f"Context id does not match its file: {identifier}")
+                if existing.revision != self.revision:
+                    raise ValueError(
+                        f"Context revision conflict for {identifier}: "
+                        f"stored {existing.revision}, current {self.revision}"
+                    )
+            elif self.revision != 0:
+                raise ValueError(f"Context revision conflict for {identifier}: file is missing")
+            newRevision = self.revision + 1
+            document = self.toJson()
+            document["revision"] = newRevision
+            self._publish(path, target_dir, document)
+            self.setRevision(newRevision)
+        finally:
+            self._run_lock.release()
+
+    @classmethod
+    def load(cls, id, directory):
+        target_dir = cls._directory(directory)
+        path = cls._contextPath(target_dir, id)
+        cls._requireRegularFile(path, id)
+        document = cls._readDocument(path, id)
+        context = cls.fromJson(document)
+        context.validate()
+        if context.id != id:
+            raise ValueError(f"Context id does not match its file: {id}")
+        return context
+
+    @classmethod
+    def _isReadableContext(cls, directory, identifier):
+        try:
+            cls.load(identifier, directory)
+            return True
+        except (ValueError, OSError):
+            return False
+
+    @classmethod
+    def listContexts(cls, directory):
+        target_dir = cls._directory(directory)
+        if not target_dir.exists():
+            return []
+        return sorted(
+            entry.stem for entry in target_dir.iterdir()
+            if entry.is_file() and not entry.is_symlink() and entry.suffix == ".json"
+            and cls._isReadableContext(target_dir, entry.stem)
+        )

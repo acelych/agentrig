@@ -21,6 +21,7 @@ class AgentResult:
         self.artifacts = {}
         self.context_id = ""
         self.added_turn_ids = ()
+        self._started = False
 
     @property
     def complete(self):
@@ -33,6 +34,7 @@ class AgentResult:
     def markRunning(self):
         self.status = AgentResultStatus.RUNNING
         self.error = None
+        self._started = True
         return self
 
     def appendText(self, text):

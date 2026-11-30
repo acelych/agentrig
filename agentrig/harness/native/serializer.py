@@ -91,17 +91,19 @@ class NativeSerializer(HarnessSerializer):
                 })
                 last = "assistant"
             elif isinstance(turn, BashToolCall):
-                if turn.workdir is not None or turn.input is None:
-                    raise NotImplementedError("Native cannot replay this tool workdir or input")
+                if turn.workdir is not None:
+                    raise NotImplementedError("Native cannot replay this tool workdir")
                 try:
                     argv = shlex.split(turn.command)
-                    request = NativeTools.validateRunCommand(json.dumps({"argv": argv, "input": turn.input or ""}))
+                    payload = {"argv": argv, "input": turn.input} if turn.input else {"argv": argv}
+                    request = NativeTools.validateRunCommand(json.dumps(payload, ensure_ascii=False))
                 except ValueError as error:
                     raise NotImplementedError("Native cannot replay this command") from error
                 if shlex.join(argv) != turn.command:
                     raise NotImplementedError("Native cannot replay this command losslessly")
+                arguments_payload = {"argv": request["argv"], "input": request["input"]} if request["input"] else {"argv": request["argv"]}
                 response = {"returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr} if turn.status == ToolStatus.SUCCEEDED else {"status": turn.status.value, "error": turn.error, "returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr}
-                call = {"id": turn.call_id, "type": "function", "function": {"name": "run_command", "arguments": json.dumps(request, ensure_ascii=False)}}
+                call = {"id": turn.call_id, "type": "function", "function": {"name": "run_command", "arguments": json.dumps(arguments_payload, ensure_ascii=False)}}
                 if last == "assistant" and "tool_calls" not in messages[-1]:
                     messages[-1]["tool_calls"] = [call]
                 elif last in ("user", "assistant", "tool"):
@@ -190,7 +192,7 @@ class NativeSerializer(HarnessSerializer):
                     raise ValueError("Incomplete native command result")
                 return BashToolCall(call["id"], status, shlex.join(values["argv"]),
                                     response.get("stdout", ""), response.get("stderr", ""),
-                                    input=values["input"], exit_code=response.get("returncode"), error=error)
+                                    input=values["input"] or None, exit_code=response.get("returncode"), error=error)
         return CustomToolCall(call["id"], status, "native", function["name"], request, response, error)
 
     def tokenUsage(self, context, unit):

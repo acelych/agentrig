@@ -1,6 +1,7 @@
 """Unit tests for the OpenCode product protocol using a scripted execution."""
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 
 from agentrig.harness.entry import OpenCodeHarnessFactory, OpenCodeSerializer
 from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
+from agentrig.utils.configbuilder import AgentConfigBuilder
 from agentrig.utils.context import (AgentContext, Answer, BashToolCall,
     CustomToolCall, EditToolCall, GlobToolCall, GrepToolCall, Prompt, ReadToolCall, Reasoning,
     ReasoningState, SubagentToolCall, ToolStatus, WebFetchToolCall, WriteToolCall)
@@ -25,6 +27,79 @@ def opencodeExecutable(monkeypatch):
     )
 
 
+@pytest.fixture
+def isolatedOpenCodeDefaults(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+    monkeypatch.setattr(OpenCodeHarnessFactory, "_providedModelList", classmethod(lambda cls, env: ()))
+    return AgentConfigBuilder()
+
+
+def test_default_reads_explicit_config_and_selects_model_variant(isolatedOpenCodeDefaults, monkeypatch, tmp_path):
+    builder = isolatedOpenCodeDefaults
+    path = tmp_path / "opencode.json"
+    path.write_text(json.dumps({"agent": "build", "permission": "allow",
+                                "model": "vendor/model", "variant": "high"}), encoding="utf-8")
+    model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("high",), None, 8192, 512)
+    seen = []
+    def models(cls, env):
+        seen.append(env)
+        return (model,)
+    monkeypatch.setattr(OpenCodeHarnessFactory, "_providedModelList", classmethod(models))
+    builder.env.env_vals({"OPENCODE_CONFIG": str(path)})
+
+    OpenCodeHarnessFactory.default(builder)
+
+    assert builder.harness.name() == "opencode"
+    assert builder.harness.options() == {"agent": "build", "permissions": "allow"}
+    assert builder.model() == model.selectEffect("high")
+    assert seen[0]["OPENCODE_CONFIG"] == str(path)
+
+
+def test_default_missing_config_warns_and_denies(isolatedOpenCodeDefaults):
+    builder = isolatedOpenCodeDefaults
+    with pytest.warns(Warning, match="(?i)(config|配置)"):
+        OpenCodeHarnessFactory.default(builder)
+    assert builder.harness.options()["permissions"] == "deny"
+    assert builder.model() is None
+
+
+def test_default_ask_permission_warns_and_denies(isolatedOpenCodeDefaults, tmp_path):
+    builder = isolatedOpenCodeDefaults
+    path = tmp_path / "opencode.json"
+    path.write_text(json.dumps({"permission": "ask"}), encoding="utf-8")
+    builder.env.env_vals({"OPENCODE_CONFIG": str(path)})
+    with pytest.warns(Warning) as recorded:
+        OpenCodeHarnessFactory.default(builder)
+    assert any("ask" in str(item.message).lower() for item in recorded)
+    assert builder.harness.options()["permissions"] == "deny"
+
+
+def test_default_invalid_explicit_config_fails(isolatedOpenCodeDefaults, tmp_path):
+    builder = isolatedOpenCodeDefaults
+    builder.env.env_vals({"OPENCODE_CONFIG": str(tmp_path / "missing.json")})
+    with pytest.raises((ValueError, OSError)):
+        OpenCodeHarnessFactory.default(builder)
+
+
+def test_default_uses_builder_xdg_and_clears_previous_model(isolatedOpenCodeDefaults, tmp_path):
+    builder = isolatedOpenCodeDefaults
+    xdg = tmp_path / "builder-config"
+    path = xdg / "opencode" / "opencode.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"agent": "review", "permission": "deny"}), encoding="utf-8")
+    builder.env.env_vals({"XDG_CONFIG_HOME": str(xdg)})
+    builder.model(ModelSpec("old", ApiFormat.OPENAI, "old-model"))
+    with pytest.warns(Warning, match="(?i)model"):
+        OpenCodeHarnessFactory.default(builder)
+    assert builder.harness.options() == {"agent": "review", "permissions": "deny"}
+    assert builder.model() is None
+
+
 def test_projection_rejects_unsupported_reasoning_and_missing_files(tmp_path):
     serializer = OpenCodeSerializer()
     with pytest.raises(NotImplementedError):
@@ -35,7 +110,6 @@ def test_projection_rejects_unsupported_reasoning_and_missing_files(tmp_path):
 
 def test_token_usage_accepts_a_completed_history(tmp_path):
     config = AgentConfig._create(
-        tmp_path,
         harness=HarnessConfig("opencode", {}),
         provider_config=ProviderConfig(),
         env=EnvConfig(tmp_path),
@@ -308,13 +382,33 @@ def test_multiline_edit_round_trips_with_a_valid_diff(tmp_path):
     assert replay["state"]["metadata"]["diff"] == state["metadata"]["diff"]
 
 
-def test_models_parse_metadata_and_reject_unsupported(monkeypatch):
+def test_models_parse_metadata_and_skip_unsupported(monkeypatch):
     data = {"id": "model", "providerID": "vendor", "api": {"npm": "@ai-sdk/openai"}, "limit": {"context": 8192, "output": 512}, "variants": {"high": {}}}
-    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="vendor/model\n" + json.dumps(data, indent=2) + "\n"))
+    calls = []
+    def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(returncode=0, stdout="vendor/model\n" + json.dumps(data, indent=2) + "\n")
+    monkeypatch.setattr("subprocess.run", run)
     model, = OpenCodeHarnessFactory.getProvidedModelList()
     assert (model.api_format, model.effects, model.context_window, model.max_tokens) == (ApiFormat.OPENAI, ("high",), 8192, 512)
-    data["api"]["npm"] = "unknown"
-    with pytest.raises(ValueError, match="Unsupported"):
+    assert calls[0][0][0][0] == "/opt/opencode"
+    assert calls[0][1]["env"] == dict(os.environ)
+    unsupported = {"id": "other", "providerID": "vendor", "api": {"npm": "unknown"}}
+    listing = "vendor/other\n" + json.dumps(unsupported) + "\nvendor/model\n" + json.dumps(data)
+    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=listing))
+    assert OpenCodeHarnessFactory.getProvidedModelList() == (model,)
+    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="vendor/other\n" + json.dumps(unsupported)))
+    assert OpenCodeHarnessFactory.getProvidedModelList() == ()
+
+
+@pytest.mark.parametrize("listing", [
+    'vendor/model\n{"id":"other","providerID":"vendor","api":{"npm":"unsupported"}}',
+    'vendor/model\n{"id":"model","id":"model","providerID":"vendor","api":{"npm":"unsupported"}}',
+    'vendor/model\n{"id":"model","providerID":"vendor","api":{"npm":"@ai-sdk/openai"},"limit":{"context":0,"output":1}}',
+])
+def test_models_reject_invalid_identity_json_and_supported_fields(monkeypatch, listing):
+    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=listing))
+    with pytest.raises(ValueError):
         OpenCodeHarnessFactory.getProvidedModelList()
 
 
@@ -383,7 +477,7 @@ class ScriptedExecution:
 @pytest.mark.parametrize("status,error_event,expected", [("exited", False, "succeeded"), ("exited", True, "failed"), ("cancelled", False, "cancelled")])
 def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_event, expected):
     model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("high",), "high", 8192, 512)
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig({"vendor": ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")}), env=EnvConfig(tmp_path), model=model)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")}), env=EnvConfig(tmp_path), model=model)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("question")])
     product = harness.serializer.serialize(context, tmp_path)
@@ -423,7 +517,7 @@ def test_permission_overlay_replaces_host_policy(tmp_path, permissions, expected
     options = {} if permissions is None else {"permissions": permissions}
     host = {"permission": "ask", "agent": {"build": {"permission": "ask"}}}
     config = AgentConfig._create(
-        tmp_path, harness=HarnessConfig("opencode", options), provider_config=ProviderConfig(),
+        harness=HarnessConfig("opencode", options), provider_config=ProviderConfig(),
         env=EnvConfig(tmp_path, env_vals={"OPENCODE_CONFIG_CONTENT": json.dumps(host)}), model=None,
     )
     harness = OpenCodeHarnessFactory.createHarness(config)
@@ -452,7 +546,7 @@ def test_events_reject_foreign_session_and_keep_prior_parts(tmp_path):
 
 @pytest.mark.parametrize("export_text,expected", [("answer", "succeeded"), ("changed", "failed")])
 def test_streamed_part_must_match_export(tmp_path, export_text, expected):
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
                                  provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
@@ -465,7 +559,7 @@ def test_streamed_part_must_match_export(tmp_path, export_text, expected):
 
 @pytest.mark.parametrize("omission", ["part", "message"])
 def test_export_must_include_consumed_streamed_part(tmp_path, omission):
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
                                  provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
@@ -498,7 +592,7 @@ def test_incomplete_streamed_part_is_completed_by_export(tmp_path):
 
 
 def test_valid_export_part_before_malformed_part_is_delivered_and_fails(tmp_path):
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
                                  provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
@@ -526,7 +620,7 @@ def test_bad_export_after_answer_preserves_prefix_through_harness_final_drain(tm
             export = json.loads(response.stdout)
             export["messages"][0]["parts"].append(bad_part)
             return ExecutionResult("exited", 0, json.dumps(export))
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = Execution(config)
@@ -553,7 +647,7 @@ def test_export_structure_error_drains_valid_prefix(tmp_path, bad_message):
             else:
                 export["messages"][0]["parts"].append({"type": "text", "text": "invalid"})
             return ExecutionResult("exited", 0, json.dumps(export))
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     product = harness.serializer.serialize(context, tmp_path)
@@ -584,7 +678,7 @@ def test_version_probe_reports_safe_failure(tmp_path, probe, expected):
         def execute(self, argv, **kwargs):
             assert argv[1] == "--version"
             return probe
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
     result = harness._run(FailedProbe(), product, AgentResult())
@@ -598,7 +692,6 @@ def test_export_failure_keeps_completed_run_events(
     tmp_path, export_status, expected,
 ):
     config = AgentConfig._create(
-        tmp_path,
         harness=HarnessConfig("opencode", {}),
         provider_config=ProviderConfig(),
         env=EnvConfig(tmp_path),
@@ -618,7 +711,7 @@ def test_export_failure_keeps_completed_run_events(
 
 
 def test_zero_exit_without_session_finish_fails(tmp_path):
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
                                  provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
@@ -628,7 +721,7 @@ def test_zero_exit_without_session_finish_fails(tmp_path):
 
 @pytest.mark.parametrize("finish,expected", [("tool-calls", "failed"), ("stop", "succeeded")])
 def test_failed_tool_depends_on_session_finish(tmp_path, finish, expected):
-    config = AgentConfig._create(tmp_path, harness=HarnessConfig("opencode", {}),
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
                                  provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)

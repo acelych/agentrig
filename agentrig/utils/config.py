@@ -1,7 +1,7 @@
 """Runtime configuration values and owned execution resources."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 import math
@@ -13,14 +13,6 @@ from threading import Lock
 from types import MappingProxyType
 from urllib.parse import urlsplit
 import warnings
-
-
-class AgentConfigConflict(ValueError):
-    """A configuration publication conflicts with another writer."""
-
-
-class AgentConfigRequestError(ValueError):
-    """A configuration management request is invalid."""
 
 
 class ApiFormat(str, Enum):
@@ -82,12 +74,14 @@ class ModelSpec:
 
 @dataclass(frozen=True)
 class ProviderSpec:
+    name: str
     api_format: ApiFormat
     gateway: str
     api_key: str = field(repr=False)
     models: tuple[ModelSpec, ...] = ()
 
     def __post_init__(self):
+        ProviderConfig.validateName(self.name)
         try:
             object.__setattr__(self, "api_format", ApiFormat(self.api_format))
         except (TypeError, ValueError) as error:
@@ -103,6 +97,8 @@ class ProviderSpec:
             raise ValueError("Provider models must contain ModelSpec values")
         if len({model.name for model in models}) != len(models):
             raise ValueError("Duplicate model name")
+        if any(model.provider != self.name for model in models):
+            raise ValueError("Provider and model provider differ")
         if any(model.api_format != self.api_format for model in models):
             raise ValueError("Provider and model api_format differ")
         object.__setattr__(self, "models", models)
@@ -112,15 +108,23 @@ class ProviderConfig:
     def __init__(self, providers=None):
         if providers is None:
             providers = {}
-        if not isinstance(providers, Mapping):
-            raise ValueError("ProviderConfig providers must be a mapping")
+        if isinstance(providers, Mapping):
+            entries = providers.items()
+        elif isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)):
+            entries = ((spec.name, spec) for spec in providers if isinstance(spec, ProviderSpec))
+            if any(not isinstance(spec, ProviderSpec) for spec in providers):
+                raise ValueError("ProviderConfig providers must contain ProviderSpec values")
+        else:
+            raise ValueError("ProviderConfig providers must be a mapping or sequence")
         copy = {}
-        for name, spec in providers.items():
+        for name, spec in entries:
             self.validateName(name)
             if not isinstance(spec, ProviderSpec):
                 raise ValueError("Provider must be a ProviderSpec")
-            if any(model.provider != name for model in spec.models):
-                raise ValueError("Provider and model provider differ")
+            if spec.name != name:
+                raise ValueError("Provider mapping key and spec name differ")
+            if name in copy:
+                raise ValueError("Duplicate provider name")
             copy[name] = spec
         self._providers = MappingProxyType(copy)
 
@@ -225,7 +229,9 @@ class HarnessConfig:
 class EnvConfig:
     MODES = frozenset({"host", "sandbox"})
 
-    def __init__(self, workspace=None, paths=(), env_vals=None, mode="host", *, runtime_paths=None):
+    def __init__(self, workspace=None, paths=(), env_vals=None, mode="host", *,
+                 runtime_paths=None, home=None):
+        self._home = self.defaultHome() if home is None else self._path(home, "home")
         self._workspace = None if workspace is None else self._path(workspace, "workspace")
         self._runtime_workspace = self._workspace
         self._owns_workspace = False
@@ -245,6 +251,10 @@ class EnvConfig:
         if isinstance(value, str) and not value.strip():
             raise ValueError(f"EnvConfig {name} must not be empty")
         return Path(value)
+
+    @staticmethod
+    def defaultHome():
+        return Path.home() / ".agents" / "agentrig"
 
     @classmethod
     def _normalizePaths(cls, values):
@@ -282,6 +292,10 @@ class EnvConfig:
         if not isinstance(value, str) or value not in cls.MODES:
             raise ValueError("EnvConfig mode must be host or sandbox")
         return value
+
+    @property
+    def home(self):
+        return self._home
 
     @property
     def workspace(self):
@@ -353,9 +367,8 @@ class AgentConfig:
         raise TypeError("Use AgentConfigBuilder")
 
     @classmethod
-    def _create(cls, adapter_home, *, harness, provider_config, env, model):
+    def _create(cls, *, harness, provider_config, env, model):
         instance = object.__new__(cls)
-        instance._adapter_home = Path(adapter_home)
         instance._harness = harness
         instance._provider_config = provider_config
         instance._env = env
@@ -376,9 +389,6 @@ class AgentConfig:
 
     def model(self):
         return self._model
-
-    def contextDirectory(self):
-        return self._adapter_home / "contexts"
 
     def toBuilder(self):
         from .configbuilder import AgentConfigBuilder

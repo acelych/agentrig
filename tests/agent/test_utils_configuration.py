@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 import pytest
 
 from agentrig.utils.config import (
-    AgentConfigConflict, ApiFormat, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec,
+    ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec,
 )
 from agentrig.utils.configbuilder import AgentConfigBuilder, ProviderConfigBuilder
 import agentrig.harness as harness
@@ -22,6 +22,10 @@ def factory(monkeypatch):
         @classmethod
         def validate(cls, builder):
             assert builder.harness.name() == "test"
+
+        @classmethod
+        def default(cls, builder):
+            pass
 
         @classmethod
         def getRequiredPaths(cls, env_vals):
@@ -68,16 +72,28 @@ def test_model_roundtrip_and_effect_validation():
 
 
 def test_provider_validation_and_frozen_values():
-    spec = ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret", (model(),))
+    spec = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret", (model(),))
     providers = ProviderConfig({"vendor": spec})
+    assert ProviderConfig([spec]).require("vendor") == spec
+    assert AgentConfigBuilder().provider.providers([spec]).provider.providers() == {"vendor": spec}
+    with pytest.raises(ValueError):
+        ProviderConfig([spec, spec])
+    with pytest.raises(ValueError):
+        ProviderSpec("", ApiFormat.OPENAI_COMPATIBLE, "https://example.test", "secret")
     with pytest.raises(TypeError):
         providers.providers["other"] = spec
     with pytest.raises(ValueError):
         ProviderConfig({"other": spec})
     with pytest.raises(ValueError):
-        ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://u:p@example.test", "secret")
+        AgentConfigBuilder().provider.providers({"other": spec})
     with pytest.raises(ValueError):
-        ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://example.test", "secret", (model(), model()))
+        AgentConfigBuilder().provider.providers([spec, spec])
+    with pytest.raises(ValueError):
+        ProviderSpec("other", ApiFormat.OPENAI_COMPATIBLE, "https://example.test", "secret", (model(),))
+    with pytest.raises(ValueError):
+        ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://u:p@example.test", "secret")
+    with pytest.raises(ValueError):
+        ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test", "secret", (model(), model()))
     options = {"nested": [1, {"enabled": True}]}
     frozen = HarnessConfig("test", options)
     options["nested"].append(2)
@@ -102,48 +118,8 @@ def test_harness_name_owns_product_options_and_validates_before_change():
     assert copied.harness.options() == {"new": True}
 
 
-@pytest.mark.parametrize("patch_options", ["omitted", None, {"new": [2]}])
-def test_switching_published_harness_replaces_only_explicit_options(tmp_path, patch_options):
-    created = AgentConfigBuilder.createFrom(tmp_path, {
-        "provider_config": {}, "default_harness": "old", "default_options": {"old": [1]},
-    })
-    patch = {"default_harness": "new"}
-    if patch_options != "omitted":
-        patch["default_options"] = patch_options
-    seen = []
-    updated = AgentConfigBuilder.updateFrom(
-        tmp_path, patch, expectedRevision=0,
-        validateCandidate=lambda candidate: seen.append(candidate.harness.options()),
-    )
-    document = updated.publishedDocument()
-    assert document["default_harness"] == "new"
-    assert document["revision"] == 1
-    if patch_options == "omitted":
-        assert "default_options" not in document
-    else:
-        assert document["default_options"] == patch_options
-    expected = patch_options if isinstance(patch_options, dict) else {}
-    assert seen == [expected]
-    assert updated.harness.options() == expected
-    assert AgentConfigBuilder.loadFrom(tmp_path).harness.options() == expected
-    assert created.publishedDocument()["default_options"] == {"old": [1]}
-
-
-@pytest.mark.parametrize("original,requested", [(None, "native"), ("native", None), (None, None), ("native", "native")])
-@pytest.mark.parametrize("omit_original", [False, True])
-def test_effective_native_noop_preserves_published_options(tmp_path, original, requested, omit_original):
-    sections = {"provider_config": {}, "default_options": {"native": True}}
-    if not omit_original:
-        sections["default_harness"] = original
-    AgentConfigBuilder.createFrom(tmp_path, sections)
-    updated = AgentConfigBuilder.updateFrom(tmp_path, {"default_harness": requested}, expectedRevision=0)
-    assert updated.publishedDocument()["default_harness"] == requested
-    assert updated.publishedDocument()["default_options"] == {"native": True}
-    assert updated.harness.options() == {"native": True}
-
-
-def test_factory_build_and_derivation(factory):
-    builder = AgentConfigBuilder().harness.name("test").env.paths((("caller", True),))
+def test_factory_build_and_derivation(factory, tmp_path):
+    builder = AgentConfigBuilder().harness.name("test").env.home(tmp_path).env.mode("sandbox").env.paths((("caller", True),))
     builder.env.env_vals({"A": "one"})
     cfg = builder.build()
     assert cfg.env.runtime_paths == ((Path("caller"), True), (Path("product"), False))
@@ -154,8 +130,10 @@ def test_factory_build_and_derivation(factory):
     assert derived.env.paths() == cfg.env.paths
     assert derived.env.workspace() is None
     assert derived.env.env_vals() == {"A": "one"}
-    assert derived.revision is None
-    assert derived.publishedDocument() is None
+    assert derived.env.home() == cfg.env.home == tmp_path
+    assert all(path != tmp_path for path, _ in cfg.env.runtime_paths)
+    assert derived.env.mode() == cfg.env.mode
+    assert not hasattr(derived, "revision")
     assert not hasattr(cfg.harness, "impl")
     cfg.close()
 
@@ -212,95 +190,172 @@ def test_factory_duplicate_and_conflicting_paths(factory, monkeypatch):
     monkeypatch.setattr(harness, "Alias", factory, raising=False)
     monkeypatch.setattr(harness, "__all__", ["TestFactory", "Alias"])
     with pytest.raises(ValueError, match="found 2"):
-        builder.harness.factory()
+        builder.validate()
     monkeypatch.setattr(harness, "__all__", [])
     with pytest.raises(ValueError, match="found 0"):
-        builder.harness.factory()
+        builder.validate()
 
 
-def test_publication_and_revision(tmp_path):
-    original = AgentConfigBuilder.createFrom(tmp_path, {"provider_config": provider_document()})
-    assert original.revision == 0
-    loaded = AgentConfigBuilder.loadFrom(tmp_path)
-    assert loaded.provider.providers()["vendor"].models == (model(),)
-    assert loaded.harness.name() == "native"
-    assert set(json.loads((tmp_path / "config.json").read_text())) == {"provider_config", "revision"}
-    saved = loaded.saveTo(expectedRevision=0)
-    assert saved.revision == 1 and loaded.revision == 0
-    with pytest.raises(AgentConfigConflict):
-        loaded.saveTo(expectedRevision=0)
-    updated = AgentConfigBuilder.updateFrom(tmp_path, {"provider_config": {"vendor": None}}, expectedRevision=1)
-    assert updated.revision == 2 and not updated.provider.providers()
-    assert not (tmp_path / "models.json").exists()
+def test_factory_class_target_rejects_duplicate_name(monkeypatch):
+    class DuplicateNative(harness.NativeHarnessFactory):
+        pass
+
+    monkeypatch.setattr(harness, "DuplicateNative", DuplicateNative, raising=False)
+    monkeypatch.setattr(harness, "__all__", [*harness.__all__, "DuplicateNative"])
+    builder = AgentConfigBuilder()
+    with pytest.raises(ValueError, match="found 2"):
+        builder.harness.name(harness.NativeHarnessFactory)
+    with pytest.raises(ValueError, match="found 2"):
+        builder.harness.default(harness.NativeHarnessFactory)
+    assert builder.harness.name() == "native" and builder.harness.options() == {}
 
 
-def test_published_document_is_detached_from_edits_copies_and_publication(tmp_path):
-    assert AgentConfigBuilder().publishedDocument() is None
-    created = AgentConfigBuilder.createFrom(tmp_path, {"provider_config": {}, "default_harness": None, "default_options": {"nested": [1]}})
-    loaded = AgentConfigBuilder.loadFrom(tmp_path)
-    assert loaded.publishedDocument() == created.publishedDocument()
-    assert loaded.publishedDocument()["revision"] == loaded.revision == 0
-    snapshot = created.publishedDocument()
-    snapshot["default_options"]["nested"].append(2)
-    derived = AgentConfigBuilder(created)
-    derived.harness.options({"different": True})
-    assert derived.revision is None
-    assert derived.publishedDocument() is None
-    assert AgentConfigBuilder(loaded).publishedDocument() is None
-    assert created.publishedDocument()["default_options"] == {"nested": [1]}
-    assert "default_model" not in created.publishedDocument()
-    updated = AgentConfigBuilder.updateFrom(tmp_path, {"default_model": None}, expectedRevision=0)
-    assert updated.publishedDocument()["default_model"] is None
-    assert updated.publishedDocument()["revision"] == updated.revision == 1
-    assert "default_model" not in created.publishedDocument()
-    saved = derived.saveTo(tmp_path, expectedRevision=1)
-    assert saved.publishedDocument()["default_options"] == {"different": True}
-    assert saved.publishedDocument()["revision"] == saved.revision == 2
-    assert derived.publishedDocument() is None
+def test_default_global_document_and_provider_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = tmp_path / ".agents" / "agentrig"
+    home.mkdir(parents=True)
+    (home / "config.json").write_text(json.dumps({"provider_config": provider_document(), "default_harness": "opencode", "default_options": {"option": True}}))
+    loaded = AgentConfigBuilder.default()
+    assert loaded.env.home() == home
+    assert loaded.harness.name() == "opencode" and loaded.harness.options() == {"option": True}
+    providers = AgentConfigBuilder.getProviderList(home)
+    assert isinstance(providers, list) and providers == [loaded.provider.providers()["vendor"]]
+    assert providers[0].name == "vendor" and providers[0].models == (model(),)
+    monkeypatch.setattr(AgentConfigBuilder, "load", classmethod(lambda cls, path: pytest.fail("provider lookup must not load a builder")))
+    assert AgentConfigBuilder.getProviderList(home) == providers
+    assert AgentConfigBuilder.getProviderList() == providers
 
 
-def test_candidate_is_read_only_and_publication_does_not_need_factory(tmp_path):
-    def mutate(candidate):
-        candidate.harness.name("changed")
-    with pytest.raises(ValueError, match="must not modify"):
-        AgentConfigBuilder.createFrom(tmp_path, {"provider_config": {}}, validateCandidate=mutate)
-    assert not (tmp_path / "config.json").exists()
-    AgentConfigBuilder.createFrom(tmp_path, {"provider_config": {}}, validateCandidate=lambda candidate: AgentConfigBuilder(candidate).harness.name("other"))
+def test_provider_list_ignores_invalid_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = tmp_path / ".agents" / "agentrig"
+    home.mkdir(parents=True)
+    document = {
+        "provider_config": provider_document(),
+        "default_model": {"invalid": True},
+    }
+    (home / "config.json").write_text(json.dumps(document))
+    providers = AgentConfigBuilder.getProviderList(home)
+    assert [provider.name for provider in providers] == ["vendor"]
+    with pytest.raises(ValueError):
+        AgentConfigBuilder.default()
 
 
-def test_publication_snapshots_defaults_before_callback(tmp_path):
-    sections = {"provider_config": {}, "default_harness": None, "default_options": {"nested": [1]}}
+def test_home_dynamic_default_and_builder(factory, tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setenv("HOME", str(first))
+    env = EnvConfig()
+    builder = AgentConfigBuilder()
+    monkeypatch.setenv("HOME", str(second))
+    assert env.home == builder.env.home() == first / ".agents" / "agentrig"
+    assert EnvConfig().home == AgentConfigBuilder().env.home() == second / ".agents" / "agentrig"
+    assert builder.env.home("relative") is builder
+    assert builder.env.home() == Path("relative")
+    for invalid in (None, ""):
+        with pytest.raises((TypeError, ValueError)):
+            builder.env.home(invalid)
 
-    def mutate_create_input(candidate):
-        sections["default_options"]["nested"].append(2)
-        sections["default_harness"] = ""
 
-    AgentConfigBuilder.createFrom(tmp_path, sections, validateCandidate=mutate_create_input)
-    document = json.loads((tmp_path / "config.json").read_text())
-    assert document["default_harness"] is None
-    assert document["default_options"] == {"nested": [1]}
-    assert "default_model" not in document
-    patch = {"default_options": {"nested": [3]}, "default_model": None}
+def test_factory_class_and_native_default(monkeypatch):
+    builder = AgentConfigBuilder()
+    assert builder.harness.name(harness.NativeHarnessFactory) is builder
+    assert builder.harness.name(harness.OpenCodeHarnessFactory).harness.name() == "opencode"
+    assert builder.harness.default("native") is builder
+    assert builder.harness.name() == "native"
+    assert builder.harness.options() == {"requestTimeout": 60, "allowedTools": []}
+    assert builder.model() is None and builder.provider.providers() == {}
+    calls = []
+    def configure(cls, root):
+        calls.append(root)
+        root.harness.name(cls.name)
+    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(configure))
+    assert builder.harness.default(harness.OpenCodeHarnessFactory) is builder
+    assert len(calls) == 1 and calls[0] is not builder
+    assert builder.harness.name() == calls[0].harness.name() == "opencode"
+    builder.harness.default("native")
+    class Unexported(harness.NativeHarnessFactory):
+        pass
+    for invalid in (Unexported, object, 123):
+        with pytest.raises((TypeError, ValueError)):
+            builder.harness.name(invalid)
+    for invalid in ("unknown", 123):
+        with pytest.raises((TypeError, ValueError)):
+            builder.harness.default(invalid)
+    assert builder.harness.name() == "native"
 
-    def mutate_update_input(candidate):
-        patch["default_options"]["nested"].append(4)
-        patch["default_model"] = {"invalid": True}
 
-    AgentConfigBuilder.updateFrom(tmp_path, patch, expectedRevision=0, validateCandidate=mutate_update_input)
-    document = json.loads((tmp_path / "config.json").read_text())
-    assert document["default_options"] == {"nested": [3]}
-    assert document["default_model"] is None and document["default_harness"] is None
-    assert AgentConfigBuilder.loadFrom(tmp_path).revision == 1
+def test_harness_default_failure_does_not_change_builder(monkeypatch):
+    builder = AgentConfigBuilder().harness.options({"requestTimeout": 1})
+    original = AgentConfigBuilder(builder)
+
+    def fail(cls, candidate):
+        candidate.harness.options({"permissions": "deny"})
+        candidate.model(ModelSpec("vendor", ApiFormat.OPENAI, "model"))
+        raise ValueError("invalid local config")
+
+    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(fail))
+    with pytest.raises(ValueError, match="invalid local config"):
+        builder.harness.default(harness.OpenCodeHarnessFactory)
+    assert builder.harness.name() == original.harness.name()
+    assert builder.harness.options() == original.harness.options()
+    assert builder.model() == original.model()
+
+
+@pytest.mark.parametrize("field", ["home", "workspace", "paths", "env_vals", "mode", "name"])
+def test_harness_default_rejects_changes_outside_its_scope(monkeypatch, tmp_path, field):
+    builder = AgentConfigBuilder().env.home(tmp_path).harness.options({"original": True})
+    original = AgentConfigBuilder(builder)
+
+    def change(cls, candidate):
+        candidate.harness.options({"changed": True}).model(model())
+        if field == "name":
+            candidate.harness.name("native")
+        else:
+            candidate.harness.name(cls.name)
+            values = {"home": tmp_path / "other", "workspace": tmp_path,
+                      "paths": ((tmp_path, False),), "env_vals": {"A": "B"}, "mode": "sandbox"}
+            getattr(candidate.env, field)(values[field])
+
+    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(change))
+    with pytest.raises(ValueError):
+        builder.harness.default(harness.OpenCodeHarnessFactory)
+    assert (builder.env.home(), builder.env.workspace(), builder.env.paths(), builder.env.env_vals(), builder.env.mode()) == (
+        original.env.home(), original.env.workspace(), original.env.paths(), original.env.env_vals(), original.env.mode())
+    assert builder.provider.providers() == original.provider.providers()
+    assert (builder.harness.name(), builder.harness.options(), builder.model()) == (
+        original.harness.name(), original.harness.options(), original.model())
+
+
+def test_harness_default_commits_overwrite_values(monkeypatch, tmp_path):
+    spec = ProviderSpec("p", ApiFormat.OPENAI, "https://example.test", "key")
+    builder = AgentConfigBuilder().env.home(tmp_path).env.env_vals({"A": "B"}).provider.providers([spec])
+
+    def configure(cls, candidate):
+        assert candidate.env.home() == tmp_path
+        assert candidate.provider.providers() == {"p": spec}
+        candidate.provider.providers({})
+        candidate.harness.name(cls.name).harness.options({"enabled": True}).model(model())
+
+    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(configure))
+    assert builder.harness.default(harness.OpenCodeHarnessFactory) is builder
+    assert (builder.harness.name(), builder.harness.options(), builder.model()) == ("opencode", {"enabled": True}, model())
+    assert builder.env.home() == tmp_path and builder.env.env_vals() == {"A": "B"}
+    assert builder.provider.providers() == {}
 
 
 def test_load_rejects_legacy_and_duplicate_json(tmp_path):
-    target = tmp_path / "config.json"
-    target.write_text('{"provider_config": {}, "revision": 0, "revision": 1}')
+    target = tmp_path / "blueprint.json"
+    target.write_text('{"env": {}, "env": {}}')
     with pytest.raises(ValueError, match="Duplicate"):
-        AgentConfigBuilder.loadFrom(tmp_path)
-    target.write_text(json.dumps({"provider_config": {"p": {"gateway": "https://example.test", "api_key": "x"}}, "revision": 0}))
+        AgentConfigBuilder.load(target)
+    target.write_text(json.dumps({
+        "env": {"home": str(tmp_path), "workspace": None, "paths": [], "env_vals": {}, "mode": "host"},
+        "harness": {"name": "native", "options": {}},
+        "provider_config": {"p": {"gateway": "https://example.test", "api_key": "x"}},
+        "model": None,
+    }))
     with pytest.raises(ValueError):
-        AgentConfigBuilder.loadFrom(tmp_path)
+        AgentConfigBuilder.load(target)
 
 
 def test_gateway_discovery_and_verification(monkeypatch):

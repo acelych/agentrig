@@ -1,5 +1,6 @@
 """Unit tests for OpenCode's construction boundary."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,106 @@ from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
 
 pytestmark = pytest.mark.unit
+
+
+def test_default_overwrites_previous_provider_and_model(monkeypatch, tmp_path):
+    path = tmp_path / "opencode.json"
+    path.write_text(json.dumps({"model": "other/local", "agent": "reviewer"}), encoding="utf-8")
+    provider = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")
+    previous = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "previous")
+    local = ModelSpec("other", ApiFormat.OPENAI, "local")
+    builder = AgentConfigBuilder().env.env_vals({"OPENCODE_CONFIG": str(path)})
+    builder.provider.providers([provider]).model(previous)
+    monkeypatch.setattr(OpenCodeHarnessFactory, "_providedModelList", classmethod(lambda cls, env: (local,)))
+
+    builder.harness.default(OpenCodeHarnessFactory)
+    assert builder.harness.name() == "opencode"
+    assert builder.harness.options() == {"permissions": "deny", "agent": "reviewer"}
+    assert builder.provider.providers() == {}
+    assert builder.model() == local
+    assert builder.env.env_vals() == {"OPENCODE_CONFIG": str(path)}
+
+    # Caller can chain custom provider and model afterwards via overwrite semantics.
+    builder.provider.providers([provider]).model(previous)
+    assert builder.provider.providers() == {"vendor": provider}
+    assert builder.model() == previous
+
+
+def test_sandbox_default_uses_only_explicit_environment(monkeypatch, tmp_path):
+    host = tmp_path / "host.json"
+    host.write_text(json.dumps({"model": "host/model"}), encoding="utf-8")
+    for key in ("OPENCODE_CONFIG", "HOME", "XDG_CONFIG_HOME", "PATH"):
+        monkeypatch.setenv(key, str(host))
+    path = tmp_path / "sandbox.json"
+    path.write_text(json.dumps({"agent": "sandbox", "model": "vendor/model"}), encoding="utf-8")
+    env = {"OPENCODE_CONFIG": str(path), "PATH": "/sandbox/bin"}
+    builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals(env)
+    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: pytest.fail("sandbox default must not start OpenCode"))
+    with pytest.warns(Warning, match="skipped during sandbox"):
+        OpenCodeHarnessFactory.default(builder)
+    assert builder.model() is None
+    assert builder.harness.options()["agent"] == "sandbox"
+    assert builder.env.env_vals() == env
+
+
+def test_sandbox_default_overwrites_provider_and_clears_model_without_discovery(monkeypatch, tmp_path):
+    path = tmp_path / "sandbox.json"
+    path.write_text(json.dumps({"model": "local/model"}), encoding="utf-8")
+    provider = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")
+    previous = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "previous")
+    builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals({"OPENCODE_CONFIG": str(path)})
+    builder.provider.providers([provider]).model(previous)
+    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: pytest.fail("sandbox default must not start OpenCode"))
+    with pytest.warns(Warning, match="skipped during sandbox"):
+        OpenCodeHarnessFactory.default(builder)
+    assert builder.provider.providers() == {}
+    assert builder.model() is None
+
+
+def test_sandbox_default_without_environment_does_not_use_host_paths(monkeypatch, tmp_path):
+    host = tmp_path / "host.json"
+    host.write_text(json.dumps({"model": "host/model"}), encoding="utf-8")
+    for key in ("OPENCODE_CONFIG", "HOME", "XDG_CONFIG_HOME", "PATH"):
+        monkeypatch.setenv(key, str(host))
+    builder = AgentConfigBuilder().env.mode("sandbox")
+    with pytest.warns(Warning, match="configuration was not found"):
+        OpenCodeHarnessFactory.default(builder)
+    assert builder.model() is None
+    assert builder.harness.name() == "opencode"
+    calls = []
+    monkeypatch.setattr("shutil.which", lambda name, path: calls.append(path))
+    assert OpenCodeHarnessFactory._executable({}) is None
+    assert calls == [""]
+
+
+def test_host_validation_uses_host_path(monkeypatch):
+    monkeypatch.setenv("PATH", "/host/bin")
+    seen = []
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "_executable",
+        staticmethod(lambda env: seen.append(dict(env)) or Path("/host/bin/opencode")),
+    )
+    monkeypatch.setattr(
+        "agentrig.harness.entry.opencode.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="1.19.4", stderr=""),
+    )
+    OpenCodeHarnessFactory.validate(AgentConfigBuilder().harness.name("opencode"))
+    assert seen[0]["PATH"] == "/host/bin"
+
+
+def test_sandbox_validation_defers_version_probe(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "_executable",
+        staticmethod(lambda env: seen.append(dict(env)) or Path("/sandbox/bin/opencode")),
+    )
+    monkeypatch.setattr(
+        "agentrig.harness.entry.opencode.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("sandbox validation must not start OpenCode"),
+    )
+    builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals({"PATH": "/sandbox/bin"})
+    OpenCodeHarnessFactory.validate(builder.harness.name("opencode"))
+    assert seen == [{"PATH": "/sandbox/bin"}]
 
 
 def test_options_are_independent():
@@ -38,7 +139,7 @@ def test_interactive_permissions_are_rejected(monkeypatch, permissions):
 def test_selected_unknown_effect_fails_closed(monkeypatch):
     model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("custom",), "custom")
     builder = AgentConfigBuilder().harness.name("opencode").model(model)
-    builder.provider.providers({"vendor": ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")})
+    builder.provider.providers({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")})
     monkeypatch.setattr("shutil.which", lambda *args, **kwargs: None)
     with pytest.raises(ValueError, match="model.effect"):
         OpenCodeHarnessFactory.validate(builder)

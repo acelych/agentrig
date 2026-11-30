@@ -12,7 +12,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
     print(result.text)
 ```
 
-默认静态配置文件位于 `~/.agents/agentrig/config.json`，用于存放 `provider_config`、可选全局默认（`default_harness` / `default_model` / `default_options`）与乐观锁 `revision`。未设置全局默认时，独立 `AgentConfigBuilder()` 默认选用 `native` 与 `host` 模式。
+默认静态配置文件位于 `~/.agents/agentrig/config.json`，用于存放全局 `provider_config` 与可选默认项（`default_harness` / `default_model` / `default_options`），供 `AgentConfigBuilder.default()` 与 `getProviderList()` 读取。未设置全局默认时，独立 `AgentConfigBuilder()` 默认选用 `native` 与 `host` 模式。单个 Builder 蓝图（含全部 `env`/`harness`/`provider`/`model`）可通过 `builder.save(path)` 与 `AgentConfigBuilder.load(path)` 存取到任意文件。
 
 ## 核心构成
 
@@ -53,7 +53,7 @@ cd agentrig
 ./scripts/config.py --root ./my-cfg     # 指定独立配置目录
 ```
 
-`scripts/setup.py` 与 `scripts/config.py` 共用纯标准库终端交互层 [scripts/_tui.py](scripts/_tui.py)，全部配置持久化均直接通过 `AgentConfigBuilder` / `ProviderConfigBuilder` 公开契约完成（自带目录锁、乐观锁 `revision`、`0700`/`0600` 权限与凭据脱敏）。
+`scripts/setup.py` 与 `scripts/config.py` 共用纯标准库终端交互层 [scripts/_tui.py](scripts/_tui.py)；`scripts/config.py` 负责 `~/.agents/agentrig/config.json` 的交互式 CRUD（`0700`/`0600` 原子写与凭据脱敏），并复用 `ProviderSpec`/`ModelSpec`/`ProviderConfigBuilder` 校验契约。
 
 ### 方式二：下游项目通过 Git URL 直接声明依赖
 

@@ -32,8 +32,8 @@ def completion(content=None, calls=None):
 
 def harness(tmp_path, allowed=(), timeout=60):
     model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high")
-    cfg = AgentConfig._create(tmp_path, harness=HarnessConfig("native", {"allowedTools": list(allowed), "requestTimeout": timeout}),
-        provider_config=ProviderConfig({"p": ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")}),
+    cfg = AgentConfig._create(harness=HarnessConfig("native", {"allowedTools": list(allowed), "requestTimeout": timeout}),
+        provider_config=ProviderConfig({"p": ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")}),
         env=EnvConfig(tmp_path), model=model)
     return NativeHarnessFactory.createHarness(cfg)
 

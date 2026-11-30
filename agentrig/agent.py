@@ -34,7 +34,7 @@ class Agent:
         self._execution = None
         self._cfg = None
         try:
-            factory = builder.harness.factory()
+            factory = builder.harness._resolveFactory()
             self._cfg = builder.build()
             self._harness = factory.createHarness(self._cfg)
             self._execution = Execution(self._cfg)
@@ -425,7 +425,7 @@ class Agent:
             pass
 
     def _contextDirectory(self) -> Path:
-        return self._cfg.contextDirectory()
+        return self._cfg.env.home / "contexts"
 
     def _validateContextId(self, identifier: str) -> str:
         if (not isinstance(identifier, str) or not identifier or identifier in {".", ".."}

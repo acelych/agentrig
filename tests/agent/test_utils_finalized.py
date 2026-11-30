@@ -6,7 +6,7 @@ import pytest
 
 from agentrig import (AgentResultStatus, GlobToolCall, ModelSpec, Prompt,
                           SubagentToolCall, TurnContext, WebFetchToolCall, WriteToolCall)
-from agentrig.utils.config import AgentConfigConflict, EnvConfig
+from agentrig.utils.config import EnvConfig
 from agentrig.utils.configbuilder import AgentConfigBuilder
 
 pytestmark = pytest.mark.unit
@@ -43,19 +43,17 @@ def test_prompt_and_tools_roundtrip():
         Prompt.fromInput(("work", [], [""]))
 
 
-def test_global_defaults_publication_and_overrides(tmp_path):
+def test_blueprint_serialization_and_overrides(tmp_path):
     model = ModelSpec("provider", "openai-compatible", "model")
-    builder = AgentConfigBuilder.createFrom(tmp_path, {"provider_config": {}, "default_harness": "opencode", "default_model": model.toJson(), "default_options": {"nested": [1]}})
-    loaded = AgentConfigBuilder.loadFrom(tmp_path)
-    assert (loaded.harness.name(), loaded.model(), loaded.harness.options()) == ("opencode", model, {"nested": [1]})
+    blueprint = tmp_path / "agent.json"
+    builder = AgentConfigBuilder().env.home(tmp_path).harness.name("opencode").model(model).harness.options({"nested": [1]})
+    assert builder.save(blueprint) is None
+    loaded = AgentConfigBuilder.load(blueprint)
+    assert (loaded.env.home(), loaded.harness.name(), loaded.model(), loaded.harness.options()) == (tmp_path, "opencode", model, {"nested": [1]})
     loaded.harness.name("native").model(None)
-    published = loaded.saveTo(expectedRevision=builder.revision)
-    assert published.revision == 1 and loaded.revision == 0
-    with pytest.raises(AgentConfigConflict):
-        loaded.saveTo(expectedRevision=0)
-    updated = AgentConfigBuilder.updateFrom(tmp_path, {"default_options": None}, expectedRevision=1)
-    assert updated.harness.options() == {}
-    document = json.loads((tmp_path / "config.json").read_text())
-    assert document["revision"] == 2 and document["default_options"] is None
-    with pytest.raises(ValueError):
-        AgentConfigBuilder.updateFrom(tmp_path, {"default_model": {"name": "bad"}}, expectedRevision=2)
+    assert loaded.save(blueprint) is None
+    reloaded = AgentConfigBuilder.load(blueprint)
+    assert reloaded.harness.name() == "native" and reloaded.model() is None and reloaded.harness.options() == {}
+    document = json.loads(blueprint.read_text(encoding="utf-8"))
+    assert set(document) == {"env", "harness", "provider_config", "model"}
+    assert document["harness"] == {"name": "native", "options": {}}

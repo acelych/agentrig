@@ -46,7 +46,7 @@ class ProductHarness(Harness):
 
 @pytest.fixture
 def setup(tmp_path):
-    cfg = AgentConfig._create(tmp_path, harness=HarnessConfig("test"),
+    cfg = AgentConfig._create(harness=HarnessConfig("test"),
                               provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
     return cfg, Execution(cfg), AgentContext()
 

@@ -31,7 +31,7 @@ def test_abstract_contracts_and_factory_defaults():
     assert isabstract(Harness)
     assert Harness.__abstractmethods__ == {"_run"}
     assert isabstract(HarnessFactory)
-    assert HarnessFactory.__abstractmethods__ == {"validate", "createHarness"}
+    assert HarnessFactory.__abstractmethods__ == {"validate", "default", "createHarness"}
     assert isabstract(HarnessSerializer)
     assert HarnessSerializer.__abstractmethods__ == {"serialize", "deserialize", "tokenUsage"}
     assert issubclass(HarnessContext, object)
@@ -41,6 +41,23 @@ def test_abstract_contracts_and_factory_defaults():
     assert {state.name for state in HarnessState} == {"READY", "RUNNING", "CLOSING", "CLOSED", "FAULTED"}
     for name in ("prepare", "default", "listModels", "complete", "fail", "cancel", "runner", "context", "status", "text", "error", "artifacts"):
         assert not hasattr(Harness, name)
+
+
+def test_removed_configuration_entry_points_are_absent():
+    import agentrig
+    import agentrig.utils as utils
+    from agentrig.utils.configbuilder import AgentConfigBuilder, HarnessConfigBuilder
+
+    for removed in ("AgentConfigRequestError", "AgentConfigConflict"):
+        assert removed not in agentrig.__all__
+        assert not hasattr(agentrig, removed)
+        assert removed not in utils.__all__
+        assert not hasattr(utils, removed)
+    assert not hasattr(HarnessConfigBuilder, "factory")
+    assert not hasattr(AgentConfigBuilder, "revision")
+    for name in ("adapterDirectory", "directory", "contextDirectory", "publishedDocument",
+                 "loadFrom", "createFrom", "updateFrom", "saveTo"):
+        assert not hasattr(AgentConfigBuilder, name)
 
 
 def module_imports(path, root):

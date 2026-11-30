@@ -102,8 +102,8 @@ classDiagram
             +get(name) Optional~ProviderSpec~
             +require(name) ProviderSpec
             +names() Tuple~String~
-            +validateName(value) String
-            +validateGateway(value) String
+            +validateName(value) String$
+            +validateGateway(value) String$
         }
         class ProviderSpec {
             +name : String
@@ -253,12 +253,11 @@ classDiagram
             +env : EnvConfigBuilder
             +harness : HarnessConfigBuilder
             +provider : ProviderConfigBuilder
-            +revision : Optional~int~
             -_model : Optional~ModelSpec~
             +default() AgentConfigBuilder$
-            +load(home) AgentConfigBuilder$
+            +load(path) AgentConfigBuilder$
             +getProviderList(home) List~ProviderSpec~$
-            +save(home, expectedRevision) AgentConfigBuilder
+            +save(path)
             +model(value)
             +validate()
             +build() AgentConfig

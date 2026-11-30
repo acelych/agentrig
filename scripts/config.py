@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -53,8 +54,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from agentrig import (  # noqa: E402
     AgentConfigBuilder,
-    AgentConfigConflict,
-    AgentConfigRequestError,
     ApiFormat,
     ModelSpec,
     ProviderConfigBuilder,
@@ -145,55 +144,105 @@ def parse_effects(raw: str) -> tuple[str, ...]:
 
 
 class ConfigManager:
-    """Thin interactive controller backed strictly by AgentConfigBuilder."""
+    """Interactive controller for AgentRig global config.json."""
 
     def __init__(self, root: Path | None) -> None:
         self.root = root
-        self.directory = AgentConfigBuilder.adapterDirectory(root)
+        self.directory = Path(root) if root is not None else AgentConfigBuilder().env.home()
         self.config_file = self.directory / AgentConfigBuilder.CONFIG_FILENAME
 
+    def _load_builder(self) -> AgentConfigBuilder:
+        if self.root is None:
+            return AgentConfigBuilder.default()
+        providers = AgentConfigBuilder.getProviderList(self.directory)
+        raw_doc = json.loads(self.config_file.read_bytes().decode("utf-8"))
+        builder = AgentConfigBuilder().env.home(self.directory).provider.providers(providers)
+        if "default_harness" in raw_doc:
+            value = raw_doc["default_harness"]
+            builder.harness.name("native" if value is None else value)
+        if "default_model" in raw_doc:
+            value = raw_doc["default_model"]
+            builder.model(None if value is None else ModelSpec.fromJson(value))
+        if "default_options" in raw_doc:
+            value = raw_doc["default_options"]
+            builder.harness.options({} if value is None else value)
+        return builder
+
+    def _write_document(self, document: dict) -> None:
+        if self.config_file.is_symlink() or self.config_file.is_dir():
+            raise ValueError(f"Configuration path must be a regular file: {self.config_file}")
+        data = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.directory, 0o700)
+        descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=self.directory)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.config_file)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
     def load(self) -> tuple[AgentConfigBuilder | None, dict | None, str | None]:
-        """Return (builder, published_document, load_error)."""
-        if not self.config_file.exists():
+        """Return (builder, display document, load_error)."""
+        if not self.config_file.exists() and not self.config_file.is_symlink():
             return None, None, None
         try:
-            builder = AgentConfigBuilder.loadFrom(self.root)
-            return builder, builder.publishedDocument(), None
+            builder = self._load_builder()
+            model = builder.model()
+            doc = {
+                "provider_config": {name: provider_spec_to_json(spec) for name, spec in builder.provider.providers().items()},
+                "default_harness": builder.harness.name(),
+                "default_model": None if model is None else model.toJson(),
+                "default_options": builder.harness.options(),
+            }
+            return builder, sanitize_document(doc), None
         except Exception as error:
             return None, None, str(error)
 
     def ensure_initialized(self, initial_sections: dict | None = None) -> AgentConfigBuilder | None:
-        sections = {"provider_config": {}}
-        if initial_sections:
-            sections.update(initial_sections)
-        try:
-            builder = AgentConfigBuilder.createFrom(self.root, sections)
-            status_ok(f"created {self.config_file} (rev {builder.revision})")
-            return builder
-        except (AgentConfigConflict, AgentConfigRequestError, ValueError, OSError) as error:
-            status_err(f"failed to initialize config: {error}")
-            return None
+        return self.apply_patch(None, initial_sections or {})
 
     def apply_patch(self, builder: AgentConfigBuilder | None, patch: dict) -> AgentConfigBuilder | None:
         try:
-            if builder is None:
-                sections = {"provider_config": {}}
-                if "provider_config" in patch:
-                    sections["provider_config"] = {
-                        k: v for k, v in patch["provider_config"].items() if v is not None
-                    }
-                for key in ("default_harness", "default_model", "default_options"):
-                    if key in patch:
-                        sections[key] = patch[key]
-                created = AgentConfigBuilder.createFrom(self.root, sections)
-                status_ok(f"created {self.config_file} (rev {created.revision})")
-                return created
-            updated = AgentConfigBuilder.updateFrom(
-                self.root, patch, expectedRevision=builder.revision,
-            )
-            status_ok(f"saved {self.config_file} (rev {updated.revision})")
-            return updated
-        except (AgentConfigConflict, AgentConfigRequestError, ValueError, OSError) as error:
+            candidate = AgentConfigBuilder(builder) if builder is not None else AgentConfigBuilder()
+            candidate.env.home(self.directory)
+            if "provider_config" in patch:
+                providers = candidate.provider.providers()
+                for name, entry in patch["provider_config"].items():
+                    if entry is None:
+                        providers.pop(name, None)
+                    else:
+                        providers[name] = ProviderSpec(
+                            name, entry["api_format"], entry["gateway"], entry["api_key"],
+                            tuple(ModelSpec.fromJson(model) for model in entry["models"]),
+                        )
+                candidate.provider.providers(providers)
+            if "default_harness" in patch:
+                candidate.harness.name(patch["default_harness"] or "native")
+            if "default_model" in patch:
+                value = patch["default_model"]
+                candidate.model(None if value is None else ModelSpec.fromJson(value))
+            if "default_options" in patch:
+                candidate.harness.options(patch["default_options"] or {})
+            model = candidate.model()
+            document = {
+                "provider_config": {
+                    name: provider_spec_to_json(spec)
+                    for name, spec in candidate.provider.providers().items()
+                },
+                "default_harness": candidate.harness.name(),
+                "default_model": None if model is None else model.toJson(),
+                "default_options": candidate.harness.options(),
+            }
+            self._write_document(document)
+            action = "created" if builder is None else "saved"
+            status_ok(f"{action} {self.config_file}")
+            return candidate
+        except (ValueError, TypeError, OSError) as error:
             status_err(f"failed to save config: {error}")
             return None
 
@@ -231,25 +280,17 @@ class ConfigManager:
             else THEME.muted("0")
         )
 
-        raw_harness = doc.get("default_harness")
-        if raw_harness is None:
-            harness_text = THEME.muted("unset -> native")
-        else:
-            harness_text = THEME.accent(str(raw_harness))
+        harness_text = THEME.accent(doc["default_harness"])
 
         model = builder.model()
         model_text = THEME.ok(model.format()) if model is not None else THEME.muted("none")
 
-        raw_options = doc.get("default_options")
-        if raw_options is None:
-            opts_text = THEME.muted("unset")
-        else:
-            opts_text = json.dumps(raw_options, ensure_ascii=False)
+        opts_text = json.dumps(doc["default_options"], ensure_ascii=False)
 
         render_panel(
             "AgentRig Config",
             [
-                ("File", f"{self.config_file}  {THEME.muted(f'(rev {builder.revision})')}"),
+                ("File", str(self.config_file)),
                 ("Providers", prov_summary),
                 ("Default Harness", harness_text),
                 ("Default Model", model_text),
@@ -339,7 +380,7 @@ class ConfigManager:
                     models = selected
 
         try:
-            spec = ProviderSpec(api_format, gateway, api_key, tuple(models))
+            spec = ProviderSpec(name, api_format, gateway, api_key, tuple(models))
         except ValueError as error:
             status_err(str(error))
             return
@@ -442,7 +483,7 @@ class ConfigManager:
             for m in spec.models
         )
         try:
-            new_spec = ProviderSpec(api_format, gateway, api_key, updated_models)
+            new_spec = ProviderSpec(name, api_format, gateway, api_key, updated_models)
         except ValueError as error:
             status_err(str(error))
             return
@@ -509,13 +550,13 @@ class ConfigManager:
                 if added == 0:
                     status_info("no new models selected")
                     continue
-                new_spec = ProviderSpec(spec.api_format, spec.gateway, spec.api_key, tuple(merged))
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, tuple(merged))
                 self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
             elif choice == "add":
                 model = self._prompt_model_spec(name, spec.api_format, existing_names={m.name for m in spec.models})
                 if model is None:
                     continue
-                new_spec = ProviderSpec(spec.api_format, spec.gateway, spec.api_key, (*spec.models, model))
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, (*spec.models, model))
                 self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
             elif choice == "edit":
                 picked = select_one(
@@ -529,7 +570,7 @@ class ConfigManager:
                 if edited is None:
                     continue
                 updated_models = tuple(edited if m.name == picked.name else m for m in spec.models)
-                new_spec = ProviderSpec(spec.api_format, spec.gateway, spec.api_key, updated_models)
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, updated_models)
                 self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
             elif choice == "remove":
                 to_remove = select_many(
@@ -540,7 +581,7 @@ class ConfigManager:
                     continue
                 remove_set = set(to_remove)
                 kept = tuple(m for m in spec.models if m.name not in remove_set)
-                new_spec = ProviderSpec(spec.api_format, spec.gateway, spec.api_key, kept)
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, kept)
                 self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
 
     def _prompt_model_spec(
@@ -687,17 +728,17 @@ class ConfigManager:
                 status_err(load_err)
                 return
 
-            raw_harness = doc.get("default_harness") if doc else None
             effective_harness = builder.harness.name() if builder else "native"
             model = builder.model() if builder else None
-            raw_options = doc.get("default_options") if doc else None
+            harness_text = effective_harness if builder else THEME.muted("null (native)")
+            options_text = json.dumps(doc["default_options"], ensure_ascii=False) if doc is not None else THEME.muted("null")
 
             render_panel(
                 "Global Defaults",
                 [
-                    ("default_harness", str(raw_harness) if raw_harness is not None else THEME.muted("null (native)")),
+                    ("default_harness", harness_text),
                     ("default_model", model.format() if model is not None else THEME.muted("null")),
-                    ("default_options", json.dumps(raw_options, ensure_ascii=False) if raw_options is not None else THEME.muted("null")),
+                    ("default_options", options_text),
                 ],
             )
 
@@ -730,7 +771,7 @@ class ConfigManager:
             )
             for f in factories
         ]
-        options.append(Option("__null__", "Clear (null -> native)", "omit explicit default_harness"))
+        options.append(Option("__null__", "Use native", "set the effective default harness to native"))
 
         picked = select_one("Select default_harness", options, allow_cancel=True)
         if picked is None:
@@ -794,7 +835,10 @@ class ConfigManager:
         elif source == "factory":
             active_builder = builder or AgentConfigBuilder()
             try:
-                factory = active_builder.harness.factory()
+                matches = [f for f in discover_harness_factories() if f.name == active_builder.harness.name()]
+                if len(matches) != 1:
+                    raise ValueError(f"Expected one exported HarnessFactory for {active_builder.harness.name()!r}; found {len(matches)}")
+                factory = matches[0]
                 status_info(f"querying {factory.name} catalog...")
                 catalog = factory.getProvidedModelList()
             except Exception as error:
@@ -844,7 +888,10 @@ class ConfigManager:
     def _set_default_options(self, builder: AgentConfigBuilder | None, doc: dict | None) -> None:
         active = builder or AgentConfigBuilder()
         try:
-            factory = active.harness.factory()
+            matches = [f for f in discover_harness_factories() if f.name == active.harness.name()]
+            if len(matches) != 1:
+                raise ValueError(f"Expected one exported HarnessFactory for {active.harness.name()!r}; found {len(matches)}")
+            factory = matches[0]
             if factory.validate.__doc__:
                 print()
                 print(THEME.bold(f"Harness '{factory.name}' configuration notes:"))
@@ -893,7 +940,7 @@ class ConfigManager:
             return 1
         if doc is not None:
             print()
-            print(json.dumps(sanitize_document(doc), ensure_ascii=False, indent=2))
+            print(json.dumps(doc, ensure_ascii=False, indent=2))
         return 0
 
     def run_interactive(self) -> int:
@@ -907,7 +954,7 @@ class ConfigManager:
                 options.append(Option("quit", "Quit", "", shortcut="q"))
             else:
                 if builder is None:
-                    options.append(Option("init", "Initialize config.json", "create an empty config.json (rev 0)", shortcut="0"))
+                    options.append(Option("init", "Initialize config.json", "create an empty config.json", shortcut="0"))
                 options.extend([
                     Option("providers", "Providers", "create / edit / verify / delete providers & models", shortcut="1"),
                     Option("defaults", "Defaults", "set or clear default_harness, default_model, default_options", shortcut="2"),
@@ -936,7 +983,7 @@ class ConfigManager:
                     status_warn("config.json has not been created yet")
                 else:
                     print()
-                    print(json.dumps(sanitize_document(doc), ensure_ascii=False, indent=2))
+                    print(json.dumps(doc, ensure_ascii=False, indent=2))
                 pause()
 
 
@@ -957,7 +1004,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    manager = ConfigManager(Path(args.root) if args.root else None)
+    if args.root is not None and not args.root.strip():
+        parser.error("--root must not be empty or whitespace")
+    manager = ConfigManager(Path(args.root) if args.root is not None else None)
 
     try:
         if args.show:

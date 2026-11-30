@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import warnings
 from uuid import uuid4
 
 from ..base import Harness, HarnessFactory
@@ -836,9 +837,106 @@ class OpenCodeHarnessFactory(HarnessFactory):
     name = "opencode"
     _version = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
+    @classmethod
+    def default(cls, builder):
+        env = dict(os.environ) if builder.env.mode() == "host" else {}
+        env.update(builder.env.env_vals())
+        has_explicit = "OPENCODE_CONFIG" in env
+        explicit = env.get("OPENCODE_CONFIG")
+        if has_explicit:
+            if not isinstance(explicit, str) or not explicit.strip():
+                raise ValueError("OpenCode explicit configuration path is invalid")
+            path = Path(explicit)
+        else:
+            xdg = env.get("XDG_CONFIG_HOME")
+            candidates = ([Path(xdg) / "opencode" / "opencode.json"] if xdg else [])
+            home = env.get("HOME")
+            if home:
+                candidates.append(Path(home) / ".config" / "opencode" / "opencode.json")
+            path = next((candidate for candidate in candidates if candidate.exists()), None)
+
+        options = {"permissions": "deny"}
+        if path is None:
+            warnings.warn("OpenCode configuration was not found; permissions default to deny", stacklevel=2)
+
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
+
+        def invalidConstant(value):
+            raise ValueError("invalid JSON constant")
+
+        document = {}
+        if path is not None:
+            try:
+                if not path.is_file():
+                    raise ValueError("not a regular file")
+                document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=pairs,
+                                      parse_constant=invalidConstant)
+                if not isinstance(document, dict):
+                    raise ValueError("not an object")
+            except (OSError, UnicodeError, ValueError):
+                raise ValueError("OpenCode configuration is not a readable valid JSON object") from None
+
+        agent = document.get("agent")
+        if isinstance(agent, str) and agent.strip():
+            options["agent"] = agent
+
+        def safePermissions(value):
+            if isinstance(value, dict):
+                if any(not isinstance(key, str) or not key for key in value):
+                    raise ValueError("invalid permission key")
+                return {key: safePermissions(item) for key, item in value.items()}
+            if value == "ask":
+                warnings.warn("OpenCode ask permission was changed to deny", stacklevel=2)
+                return "deny"
+            if value in ("allow", "deny"):
+                return value
+            raise ValueError("invalid permission")
+
+        if "permission" in document:
+            try:
+                options["permissions"] = safePermissions(document["permission"])
+            except ValueError:
+                warnings.warn("Invalid OpenCode permission; permissions default to deny", stacklevel=2)
+
+        model = document.get("model")
+        selected = None
+        if model is None and path is not None:
+            warnings.warn("OpenCode configuration does not declare a default model", stacklevel=2)
+        elif model is not None:
+            if builder.env.mode() == "sandbox":
+                warnings.warn(
+                    "OpenCode model discovery is skipped during sandbox configuration",
+                    stacklevel=2,
+                )
+            else:
+                variant = document.get("variant")
+                if isinstance(model, str) and "/" in model and (variant is None or isinstance(variant, str)):
+                    provider, name = model.split("/", 1)
+                    try:
+                        discovery_env = dict(env)
+                        discovery_env["OPENCODE_CONFIG"] = str(path)
+                        selected = next((item for item in cls._providedModelList(discovery_env)
+                                         if item.provider == provider and item.name == name), None)
+                        if selected is not None and variant is not None:
+                            selected = selected.selectEffect(variant)
+                    except (ValueError, TypeError, RuntimeError, OSError):
+                        selected = None
+                if selected is None:
+                    warnings.warn("OpenCode default model or variant could not be matched", stacklevel=2)
+        builder.provider.providers({})
+        builder.harness.name(cls.name)
+        builder.model(selected)
+        builder.harness.options(options)
+
     @staticmethod
     def _executable(env_vals):
-        found = shutil.which("opencode", path=env_vals.get("PATH"))
+        found = shutil.which("opencode", path=env_vals.get("PATH", ""))
         if found is None:
             return None
         path = Path(found)
@@ -846,7 +944,11 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
     @classmethod
     def validate(cls, builder):
-        """Require an executable OpenCode >= 1.19.4 on PATH and a valid version probe.
+        """Require an executable OpenCode on PATH and valid static configuration.
+
+        Host mode verifies OpenCode >= 1.19.4 with a bounded probe during
+        validation. Sandbox mode defers that probe to each Harness run, where
+        it executes through the configured Execution boundary.
 
         A provider map requires a selected model with matching provider and API
         format; without providers OpenCode may use its native configuration.
@@ -888,37 +990,56 @@ class OpenCodeHarnessFactory(HarnessFactory):
             if model.effect not in {"none", "minimal", "low", "medium", "high", "xhigh"}:
                 invalid.append("model.effect")
         env = builder.env.env_vals()
-        executable = cls._executable(env)
+        environment = dict(os.environ) if builder.env.mode() == "host" else {}
+        environment.update(env)
+        executable = cls._executable(environment)
         if executable is None:
             invalid.append("opencode executable")
         else:
             provided.append("opencode executable")
-            environment = dict(os.environ) if builder.env.mode() == "host" else {}
-            environment.update(env)
-            try:
-                probe = subprocess.run([str(executable), "--version"], capture_output=True, text=True,
-                                       timeout=10, env=environment, check=False)
-                match = cls._version.fullmatch((probe.stdout or probe.stderr).strip())
-                if probe.returncode or match is None or tuple(map(int, match.groups())) < (1, 19, 4):
+            if builder.env.mode() == "host":
+                try:
+                    probe = subprocess.run([str(executable), "--version"], capture_output=True, text=True,
+                                           timeout=10, env=environment, check=False)
+                    match = cls._version.fullmatch((probe.stdout or probe.stderr).strip())
+                    if probe.returncode or match is None or tuple(map(int, match.groups())) < (1, 19, 4):
+                        invalid.append("opencode version")
+                    else:
+                        provided.append("opencode version")
+                except (OSError, subprocess.SubprocessError):
                     invalid.append("opencode version")
-                else:
-                    provided.append("opencode version")
-            except (OSError, subprocess.SubprocessError):
-                invalid.append("opencode version")
         if invalid:
             raise ValueError(f"OpenCode configuration: provided fields {sorted(provided)}; missing or invalid fields {sorted(set(invalid))}")
 
     @classmethod
     def getProvidedModelList(cls):
+        return cls._providedModelList(dict(os.environ))
+
+    @classmethod
+    def _providedModelList(cls, env_vals):
+        executable = cls._executable(env_vals)
+        if executable is None:
+            raise RuntimeError("OpenCode model discovery failed")
         try:
-            process = subprocess.run(["opencode", "models", "--verbose"], capture_output=True,
-                                     text=True, timeout=30, check=False)
+            process = subprocess.run([str(executable), "models", "--verbose"], capture_output=True,
+                                     text=True, timeout=30, check=False, env=dict(env_vals))
         except (OSError, subprocess.SubprocessError):
             raise RuntimeError("OpenCode model discovery failed") from None
         if process.returncode:
             raise RuntimeError("OpenCode model discovery failed")
         text = process.stdout
-        decoder = json.JSONDecoder()
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
+
+        def invalidConstant(value):
+            raise ValueError("invalid JSON constant")
+
+        decoder = json.JSONDecoder(object_pairs_hook=pairs, parse_constant=invalidConstant)
         models = []
         seen = set()
         index = 0
@@ -946,8 +1067,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
                 raise ValueError("Invalid OpenCode model listing metadata") from None
             if not isinstance(value, dict) or value.get("providerID") != provider or value.get("id") != name:
                 raise ValueError("Invalid OpenCode model metadata")
-            api, limits, variants = value.get("api"), value.get("limit"), value.get("variants", {})
-            if not isinstance(api, dict) or not isinstance(limits, dict) or not isinstance(variants, dict):
+            api = value.get("api")
+            if not isinstance(api, dict) or not isinstance(api.get("npm"), str) or not api["npm"]:
                 raise ValueError("Invalid OpenCode model metadata")
             npm = api.get("npm")
             if npm == "@ai-sdk/openai":
@@ -955,7 +1076,10 @@ class OpenCodeHarnessFactory(HarnessFactory):
             elif npm == "@ai-sdk/openai-compatible":
                 api_format = ApiFormat.OPENAI_COMPATIBLE
             else:
-                raise ValueError("Unsupported OpenCode npm adapter")
+                continue
+            limits, variants = value.get("limit"), value.get("variants", {})
+            if not isinstance(limits, dict) or not isinstance(variants, dict):
+                raise ValueError("Invalid OpenCode model metadata")
             if any(type(limits.get(key)) is not int or limits[key] <= 0 for key in ("context", "output")) or any(not isinstance(key, str) or not key or not isinstance(item, dict) for key, item in variants.items()):
                 raise ValueError("Invalid OpenCode model limits or variants")
             models.append(ModelSpec(provider, api_format, name, tuple(variants), None, limits["context"], limits["output"]))
@@ -967,7 +1091,9 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
     @classmethod
     def getRequiredPaths(cls, env_vals):
-        found = cls._executable(env_vals)
+        environment = dict(os.environ)
+        environment.update(env_vals)
+        found = cls._executable(environment)
         if found is None:
             raise FileNotFoundError("OpenCode executable is unavailable")
         paths = [(found, False)]

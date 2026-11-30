@@ -59,6 +59,10 @@ class Factory(HarnessFactory):
         pass
 
     @classmethod
+    def default(cls, builder):
+        pass
+
+    @classmethod
     def createHarness(cls, config):
         return Product(config, Serializer())
 
@@ -67,7 +71,7 @@ class Factory(HarnessFactory):
 def agent(tmp_path, monkeypatch):
     monkeypatch.setattr(products, "TestFactory", Factory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "TestFactory"])
-    builder = AgentConfigBuilder.createFrom(tmp_path, {"provider_config": {}})
+    builder = AgentConfigBuilder().env.home(tmp_path)
     builder.harness.name(Factory.name)
     instance = Agent(builder)
     yield instance
@@ -147,7 +151,7 @@ def test_context_repository_and_revision(agent):
         agent.saveContext(stale)
     assert agent.listContexts() == [context.id]
     assert agent.loadContext(context.id).turns[0].content == "saved"
-    path = agent.cfg.contextDirectory() / (context.id + ".json")
+    path = agent.cfg.env.home / "contexts" / (context.id + ".json")
     agent.close()
     assert path.is_file() and context.turns[0].content == "saved"
 

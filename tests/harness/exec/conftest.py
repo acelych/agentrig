@@ -33,6 +33,6 @@ class TargetEnvConfig:
 @pytest.fixture
 def config():
     def create(workspace, *, mode="host", paths=(), env_vals=None):
-        return AgentConfig._create(workspace, harness=None, provider_config=None,
+        return AgentConfig._create(harness=None, provider_config=None,
             env=TargetEnvConfig(workspace, paths, env_vals, mode), model=None)
     return create

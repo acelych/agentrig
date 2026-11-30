@@ -34,8 +34,8 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    cfg = AgentConfig._create(tmp_path, harness=HarnessConfig("native"),
-        provider_config=ProviderConfig({"p": ProviderSpec(ApiFormat.OPENAI_COMPATIBLE,
+    cfg = AgentConfig._create(harness=HarnessConfig("native"),
+        provider_config=ProviderConfig({"p": ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE,
             f"http://127.0.0.1:{server.server_port}/v1", "secret")}),
         env=EnvConfig(tmp_path), model=ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high"))
     execution = Execution(cfg)

@@ -30,6 +30,11 @@ class HarnessFactory(ABC):
         raise NotImplementedError
 
     @classmethod
+    @abstractmethod
+    def default(cls, builder: AgentConfigBuilder) -> None:
+        raise NotImplementedError
+
+    @classmethod
     def getProvidedModelList(cls) -> tuple[ModelSpec, ...]:
         return ()
 

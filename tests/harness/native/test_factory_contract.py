@@ -13,7 +13,7 @@ pytestmark = pytest.mark.unit
 
 def test_factory_accepts_selected_provider_and_returns_independent_options():
     builder = AgentConfigBuilder()
-    builder.provider.providers({"example": ProviderSpec(ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")})
+    builder.provider.providers({"example": ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")})
     builder.model(ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model"))
     NativeHarnessFactory.validate(builder)
     first = NativeHarnessFactory.getHarnessOptions()
@@ -24,7 +24,7 @@ def test_factory_accepts_selected_provider_and_returns_independent_options():
 
 def test_factory_reports_fields_without_provider_values():
     builder = AgentConfigBuilder()
-    builder.provider.providers({"example": ProviderSpec(ApiFormat.OPENAI, "https://example.org/v1", "private-secret")})
+    builder.provider.providers({"example": ProviderSpec("example", ApiFormat.OPENAI, "https://example.org/v1", "private-secret")})
     builder.model(ModelSpec("example", ApiFormat.OPENAI, "model"))
     with pytest.raises(ValueError) as error:
         NativeHarnessFactory.validate(builder)
@@ -32,6 +32,31 @@ def test_factory_reports_fields_without_provider_values():
     assert "model.api_format" in str(error.value)
     assert "private-secret" not in str(error.value)
     assert "example.org" not in str(error.value)
+
+
+def test_factory_default_sets_exact_options_without_inventing_provider_or_model():
+    builder = AgentConfigBuilder()
+    builder.harness.options({"allowedTools": ["run_command"], "requestTimeout": 1})
+
+    assert NativeHarnessFactory.default(builder) is None
+    assert builder.harness.options() == {"requestTimeout": 60, "allowedTools": []}
+    assert builder.provider.providers() == {}
+    assert builder.model() is None
+    with pytest.raises(ValueError):
+        NativeHarnessFactory.validate(builder)
+
+
+def test_factory_default_preserves_explicit_provider_and_model():
+    builder = AgentConfigBuilder()
+    builder.harness.name("opencode")
+    provider = ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")
+    model = ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model")
+    builder.provider.providers([provider])
+    builder.model(model)
+    NativeHarnessFactory.default(builder)
+    assert builder.harness.name() == "native"
+    assert builder.provider.providers() == {"example": provider}
+    assert builder.model() == model
 
 
 def test_stop_cannot_contain_tool_calls():

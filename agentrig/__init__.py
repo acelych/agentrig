@@ -1,7 +1,7 @@
 """Public interface for configured Agent execution."""
 from .agent import Agent
 from .utils.configbuilder import AgentConfigBuilder, ProviderConfigBuilder
-from .utils import (AgentConfig, AgentConfigConflict, AgentConfigRequestError,
+from .utils import (AgentConfig,
                     AgentContext, AgentResult, AgentResultStatus, ApiFormat, ModelSpec, ProviderSpec,
                     PersistContext, SystemContext, ProjectContext, TurnContext,
                     Prompt, Reasoning, ReasoningState, Answer, ToolCall, ToolStatus,
@@ -9,7 +9,7 @@ from .utils import (AgentConfig, AgentConfigConflict, AgentConfigRequestError,
                     BashToolCall, WebFetchToolCall, SubagentToolCall, CustomToolCall)
 
 __all__ = ["Agent", "AgentConfig", "AgentConfigBuilder", "ProviderConfigBuilder",
-           "AgentConfigConflict", "AgentConfigRequestError", "AgentContext", "AgentResult",
+           "AgentContext", "AgentResult",
            "ApiFormat", "ModelSpec", "ProviderSpec", "PersistContext", "SystemContext",
            "ProjectContext", "TurnContext", "Prompt", "Reasoning", "ReasoningState",
            "Answer", "ToolCall", "ToolStatus", "ReadToolCall", "EditToolCall",

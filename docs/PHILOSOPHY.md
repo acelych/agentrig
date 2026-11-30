@@ -26,7 +26,7 @@
 把这一层本体关系立住，整条配置链的核心性质就全部自然推演出来了：
 
 - **为什么 `toBuilder()` 严格成立**：不是因为我们顺手写了一个复制函数，而是因为每一个动态的 `AgentConfig` 在结构上都永远受制于一套静态的 `ConfigBuilder` 字段组合——`EnvConfig` 上干净的无前缀字段（`home`、`workspace`、`paths`、`env_vals`、`mode`）与 `EnvConfigBuilder` 严格 1:1 同名同义，忠实保存人的原始意图；运行期物化与变更后的实存则统一落在 `runtime_workspace`、`runtime_paths`、`runtime_env_vals()` 上。因此 `toBuilder()` 是确定的投影还原——剥离活资源句柄、运行期动态环境变量与产品自动附加路径后，干净地退回静态蓝图，重新获得自由拼接与派生切换产品的能力。一旦允许运行期往 `Config` 里塞入 Builder 无法表达的隐式状态（如 Factory 实例、暗中扩大的白名单、文件发布快照），这一对称性立刻破坏。
-- **为什么静态文件读写绝不能经过动态 `Config`**：读写与版本化发布 `config.json` 是“人与静态蓝图”的交互，和启动一个活 Agent 无关。项目早期曾让 `AgentConfig` 兼任文件编解码（原 OpenLibr 历史基线 `f165504`），导致还没有任何 Agent 时，调用方却必须先构造出一个运行时 `AgentConfig` 再 `toBuilder()` 退回静态输入——这是典型的范畴倒置。
+- **为什么静态文件读写绝不能经过动态 `Config`**：读写静态蓝图文件（`save(path)` / `load(path)`）或加载全局默认配置（`default()` / `getProviderList()`）是“人与静态蓝图”的交互，和启动一个活 Agent 无关。项目早期曾让 `AgentConfig` 兼任文件编解码（原 OpenLibr 历史基线 `f165504`），导致还没有任何 Agent 时，调用方却必须先构造出一个运行时 `AgentConfig` 再 `toBuilder()` 退回静态输入——这是典型的范畴倒置。
 - **这条二分横向贯穿整个系统**：
   - 上下文层：`AgentContext` 对人（直观的 `persist` + 可直接编辑的 `list[TurnContext]`，`Prompt` 支持直接传字符串、`(文本, 文件列表)` 或 `(文本, 文件列表, 技能名列表)`）；`HarnessSerializer` / `HarnessContext` 对事（把各产品千奇百怪的原生协议、CLI 导入导出、NDJSON 流式格式拦在产品边界内部）。
 
@@ -95,7 +95,7 @@
 - **结构落点**：`HarnessFactory` 收拢构造期全部 7 项静态契约：
   - `name$`（产品匹配键）
   - `validate(builder)$`（完整静态核实；docstring 即权威配置说明书，缺项报错列出字段名但不泄露值）
-  - `default(builder)$`（显式读取该产品在本机安装的真实默认配置并注入 Builder，确保所见即所得）
+  - `default(builder)$`（显式读取该产品在本机安装的真实默认配置并同步自身 name；HarnessConfigBuilder 在候选 Builder 上执行，遵循统一覆盖语义，允许覆盖 name/options/model/provider、禁止改写 env，仅在成功后一次性提交，确保所见即所得且失败或越权修改不污染原配置）
   - `getProvidedModelList()$`（产品或安装配置自有模型）
   - `getHarnessOptions()$`（是否支持下游命令工具及所需选项）
   - `getRequiredPaths(env_vals)$`（产品自身运行所需的原路径白名单，由 `build()` 自动合并进 `EnvConfig.runtime_paths`）
@@ -112,11 +112,13 @@
 - **ConfigBuilder 统一规范**：目标 Config 所需的每一个静态字段，对应 Builder 都提供同名 callable 方法（无参读取、传参写入并返回根 Builder）以及对应的私有存储成员，保证整套静态配置面具备同一套直觉：
   - `env.home(value)` / `env.workspace(value)` / `env.paths(value)` / `env.env_vals(value)` / `env.mode(value)` ↔ `-_home` / `-_workspace` / `-_paths` / `-_env_vals` / `-_mode`
   - `provider.providers(value)` ↔ `-_providers`
-  - `harness.name(value)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 支持产品名或导出 Factory 类；`harness.default(target)` 显式读取本机产品默认配置注入 Builder）
+  - `harness.name(value)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 支持产品名或导出 Factory 类；`harness.default(target)` 通过候选 Builder 原子导入本机产品默认配置）
   - 根 `model(value)` ↔ `-_model`
 - **构建瞬间定界**：子 Builder 不各自提供 `build()`；纯值校验、Factory 解析、`Factory.validate(builder)`、`Factory.getRequiredPaths(env_vals)` 自动合并与不可变冻结，全部在根 `AgentConfigBuilder.build()` 一次完成。
-- **精确回程（`toBuilder()`）**：依靠 `EnvConfig` 上干净的用户配置字段（`home` / `workspace` / `paths` / `env_vals` / `mode`）与运行期生效状态（`runtime_workspace` / `runtime_paths` / `runtime_env_vals()`）严格分离，`AgentConfig.toBuilder()` 直接 1:1 还原这五个干净字段，自然剥离活目录句柄、文件 `revision`、已解析 Factory、运行期动态环境变量及上一个产品的自动附加路径。
+- **精确回程（`toBuilder()`）**：依靠 `EnvConfig` 上干净的用户配置字段（`home` / `workspace` / `paths` / `env_vals` / `mode`）与运行期生效状态（`runtime_workspace` / `runtime_paths` / `runtime_env_vals()`）严格分离，`AgentConfig.toBuilder()` 直接 1:1 还原这五个干净字段，自然剥离活目录句柄、已解析 Factory、运行期动态环境变量及上一个产品的自动附加路径。
+- **全局默认库与蓝图文件解耦**：`AgentConfigBuilder.default()` / `getProviderList(home=None)` 只读 `~/.agents/agentrig/config.json` 中的全局静态资源；而 `builder.save(path)` / `AgentConfigBuilder.load(path)` 面向任意指定文件路径，完整序列化与还原整棵 Builder 蓝图（含 `env`、`harness`、`provider`、`model` 全部静态字段），互不缠绕。
 - **无状态静态探测**：`ProviderConfigBuilder.getProvidedModelList(provider, api_format, gateway, api_key)` 与 `verified(...)` 为静态方法，无需已绑定或已保存的 Builder 实例即可直接测网关与拉候选，消除按 `gateway` 反查实例的歧义。
+- **探测服从执行边界**：host 配置阶段可以执行有界产品探测；sandbox Builder 不在构建期直接启动产品进程，无法静态确认的版本与产品目录信息延后到 `Execution` 隔离内核实，或由调用方显式提供，不能用“清空环境变量”冒充文件系统隔离。
 
 ---
 

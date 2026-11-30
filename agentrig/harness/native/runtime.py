@@ -23,6 +23,11 @@ class NativeHarnessFactory(HarnessFactory):
     name = "native"
 
     @classmethod
+    def default(cls, builder):
+        builder.harness.name(cls.name)
+        builder.harness.options({"requestTimeout": 60, "allowedTools": []})
+
+    @classmethod
     def validate(cls, builder):
         """Require a selected model and its openai-compatible provider.
 

@@ -85,8 +85,7 @@ with Agent(builder) as agent:
 from agentrig import AgentConfigBuilder, ApiFormat, ProviderConfigBuilder
 from agentrig.harness import OpenCodeHarnessFactory
 
-# 从默认目录 (~/.agents/agentrig) 读取默认静态配置（含 provider、全局默认与 revision）
-# 如需从自定义目录加载，使用 AgentConfigBuilder.load("./my-agent-dir")
+# 从默认目录 (~/.agents/agentrig/config.json) 读取全局默认静态配置
 base = AgentConfigBuilder.default()
 
 # 若只想取某个已保存的 provider 资源而不加载全局默认，可调用静态方法：
@@ -135,34 +134,39 @@ opencode_local_default = AgentConfigBuilder().harness.default(OpenCodeHarnessFac
 此例要求 `spec.models[0]` 已自述支持 `high`。标准 `/models` 候选只有身份，`verified` 只核对 provider／API 格式／模型名，不证明推理能力或传输支持；选定 effect 必须属于 ModelSpec 自述的 effects，具体 Factory 还会校验能否传输该 effect。`harness.name(value)` 在有效产品变化时自动清空旧 options，同名保留，非法名称或未导出类不改变状态。
 
 > [!TIP]
-> `AgentConfigBuilder(base)` 会复制所有静态构建输入（含 `env.home`），但不会修改原 `base`，也不会复制文件发布版本（`revision`）。你可以放心地以一份公共基线派生任意多个不同角色的配置。
+> `AgentConfigBuilder(base)` 会复制所有静态构建输入（含 `env.home`），不会修改原 `base`。你可以放心地以一份公共基线派生任意多个不同角色的配置。
 
-#### 持久化维护 `config.json`
+#### 保存与加载完整 Builder 蓝图（`save(path)` / `load(path)`）
 
-`~/.agents/agentrig/config.json`（或通过 `builder.env.home(path)` 指定的自定义目录）保存 `provider_config`、全局默认项（`default_harness`、`default_model`、`default_options`）与整数 `revision`；运行期环境（`home`、`workspace`、`paths`、`env_vals`、`mode`）绝不写入该文件。持久化统一通过 `builder.save(home=None, *, expectedRevision=None)` 完成，共用目录锁和同目录原子替换，版本或锁冲突时抛出 `AgentConfigConflict`：
+`builder.save(path)` 与 `AgentConfigBuilder.load(path)` 用于把**一整份 Builder 蓝图**（包含 `env`、`harness`、`provider`、`model` 全部静态字段）存取到任意指定文件路径，与 `~/.agents/agentrig/config.json`（全局默认配置库）相互独立：
 
 ```python
+from pathlib import Path
 from agentrig import AgentConfigBuilder, ApiFormat, ProviderSpec
 
-# 首次创建并写入默认目录 (~/.agents/agentrig/config.json)
 provider = ProviderSpec(
     name="my-provider",
     api_format=ApiFormat.OPENAI_COMPATIBLE,
     gateway="https://gateway.example/v1",
     api_key="sk-...",
 )
-created = (
+blueprint = (
     AgentConfigBuilder()
     .provider.providers([provider])
     .harness.name("native")
-    .save()
+    .harness.options({"allowedTools": ["run_command"]})
+    .env.workspace(Path("./workspace"))
+    .env.mode("sandbox")
 )
 
-# 加载 -> 编辑 Builder -> 乐观锁保存（省略 home 时写回 builder.env.home()）
-loaded = AgentConfigBuilder.default()
-loaded.harness.options({"allowedTools": ["run_command"]})
-published = loaded.save(expectedRevision=loaded.revision)
+# 将完整蓝图原子保存到指定文件（权限 0600，不改动 ~/.agents/agentrig/config.json）
+blueprint.save("./presets/reviewer.json")
+
+# 从指定文件完整还原 Builder（含 env/harness/provider/model 全部字段）
+restored = AgentConfigBuilder.load("./presets/reviewer.json")
 ```
+
+如需维护全局默认的 `~/.agents/agentrig/config.json`（供 `AgentConfigBuilder.default()` 与 `getProviderList()` 读取），可使用仓库自带的交互式配置工具 `./scripts/config.py`。
 
 ---
 

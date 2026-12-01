@@ -81,11 +81,13 @@ with Agent(builder) as agent:
 
 | 你想做什么 | 调用入口 | 读写位置 / 说明 |
 | --- | --- | --- |
-| 读取全局默认配置 | `AgentConfigBuilder.default()` | 只读 `~/.agents/agentrig/config.json`（由 `./scripts/config.py` 维护） |
-| 只读取已保存的 provider | `AgentConfigBuilder.getProviderList(home=None)` | 只读 `(home 或 ~/.agents/agentrig)/config.json` 的 `provider_config` |
-| 保存／恢复整份 Builder 蓝图 | `builder.save(path)` / `AgentConfigBuilder.load(path)` | 读写你指定的任意 JSON 文件，含 `env`/`harness`/`provider`/`model` 全部静态字段 |
+| 读取全局默认配置 | `AgentConfigBuilder.default()` | 只读 `EnvConfigBuilder.HOME / "config.json"`（初值为 `~/.agents/agentrig/config.json`） |
+| 只读取已保存的 provider | `AgentConfigBuilder.getProviderList()` | 从同一全局默认文件只读 `provider_config` |
+| 保存／恢复整份 Builder 蓝图 | `builder.save(path)` / `AgentConfigBuilder.load(path)` | 读写指定 JSON；env 只含 workspace/paths/env_vals/mode，不含 HOME 系列类常量 |
 | 导入某产品本机安装默认配置 | `builder.harness.default(target)` | 读取该产品本机真实配置并按覆盖语义写入 Builder（`OpenCode` 会清空自定义 `provider`） |
-| 保存／列举／加载历史对话 | `ctx.save(dir)` / `AgentContext.listContexts(dir)` / `AgentContext.load(id, dir)` | 直接按你传入的目录（如 `agent.cfg.env.home / "contexts"`）存取，无需先构造 `Agent` |
+| 保存／列举／加载历史对话 | `ctx.save()` / `AgentContext.listContexts()` / `AgentContext.load(id)` | 省略目录时使用 `EnvConfigBuilder.HOME_CONTEXTS`；也可显式传任意 contexts 目录 |
+
+`EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 是公开类常量（均以 `Path` 存储），不是单个 Builder 的输入。需要在测试或独立配置进程切换根目录时，应在构造 Builder 前调用 `EnvConfigBuilder.home(path)`（自动同步更新 `HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 为 `Path`）；生产 AgentConfig 会在 build 时冻结当时的值。
 
 #### 加载、校验与派生配置
 
@@ -138,11 +140,11 @@ opencode_local_default = AgentConfigBuilder().harness.default(OpenCodeHarnessFac
 此例要求 `spec.models[0]` 已自述支持 `high`。标准 `/models` 候选只有身份，`verified` 只核对 provider／API 格式／模型名，不证明推理能力或传输支持；选定 effect 必须属于 ModelSpec 自述的 effects，具体 Factory 还会校验能否传输该 effect。`harness.name(value)` 在有效产品变化时自动清空旧 options，同名保留，非法名称或未导出类不改变状态。
 
 > [!TIP]
-> `AgentConfigBuilder(base)` 会复制所有静态构建输入（含 `env.home`），不会修改原 `base`。你可以放心地以一份公共基线派生任意多个不同角色的配置。
+> `AgentConfigBuilder(base)` 会复制所有实例蓝图输入，但不会复制 HOME 系列类常量或修改原 `base`。你可以以一份公共基线派生多个角色配置。
 
 #### 保存与加载完整 Builder 蓝图（`save(path)` / `load(path)`）
 
-`builder.save(path)` 与 `AgentConfigBuilder.load(path)` 用于把**一整份 Builder 蓝图**（包含 `env`、`harness`、`provider`、`model` 全部静态字段）存取到任意指定文件路径，与 `~/.agents/agentrig/config.json`（全局默认配置库）相互独立：
+`builder.save(path)` 与 `AgentConfigBuilder.load(path)` 用于把 Builder 实例蓝图存取到任意指定文件，与全局默认配置库相互独立。`EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 是进程级类常量，不写入蓝图：
 
 ```python
 from pathlib import Path
@@ -183,6 +185,8 @@ restored = AgentConfigBuilder.load("./presets/reviewer.json")
 ```python
 # 用户配置（与 Builder 严格 1:1 同名同义）
 print("AgentRig 数据目录 home:", agent.cfg.env.home)
+print("默认上下文目录:", agent.cfg.env.home_contexts)
+print("可丢弃缓存目录:", agent.cfg.env.home_cache)
 print("用户配置的 workspace:", agent.cfg.env.workspace)      # 未指定时为 None
 print("用户声明的白名单 paths:", agent.cfg.env.paths)
 print("用户声明的初始 env_vals:", agent.cfg.env.env_vals)
@@ -207,7 +211,7 @@ with Agent(next_builder) as next_agent:
     ...
 ```
 
-`toBuilder()` 直接 1:1 还原 `home`、`workspace`、`paths`、`env_vals`、`mode` 等干净用户配置，自动剥离上一个 `Agent` 的临时目录句柄、产品自动附加路径（`runtime_paths`）和运行期动态环境变量（`runtime_env_vals()`），跨产品派生干净无残留。
+`toBuilder()` 还原 workspace、paths、env_vals、mode 等实例蓝图字段，自动剥离临时目录、产品路径和运行期动态环境变量；新 Builder 的 HOME 系列继续取当前 `EnvConfigBuilder` 类常量，不从旧 Config 回填。
 
 ---
 
@@ -289,7 +293,7 @@ async def run_async(agent, ctx):
                 return item
 ```
 
-调用方负责消费或关闭流。正常迭代至末尾会产出 `AgentResult` 并释放运行锁；有意放弃结果而提前 `break`、`return` 或因异常离开时，使用上面的 `closing`／`aclosing`，或显式调用 `stream.close()`／`await stream.aclose()`。单独的 `break` 不保证关闭仍被引用的迭代器。关闭已开始但尚未完成的流会请求取消、等待收尾、保留已产生的轮次并释放运行锁，但不产出末尾的 `AgentResult`。需要权威的取消／失败结果时，调用 `agent.cancel()` 后继续消费流直至终态 `AgentResult`，不要关闭流。等待异步流的 Task 被取消时也会请求取消并等待收尾；若 Task 在循环体中被取消，使用 `aclosing` 确保流同样被关闭。
+调用方负责消费或关闭流。正常迭代至末尾会产出 AgentResult 并释放锁；提前离开时使用 closing/aclosing。异步取消把进程终止和 worker 回收卸载到工作线程，事件循环仍可调度；重复取消不会打断资源回收。已产生轮次保留，清理完成后传播 CancelledError。
 
 #### 中断取消与安全关闭
 
@@ -303,7 +307,7 @@ async def run_async(agent, ctx):
 
 ### 2.4 上下文管理与运行结果审计
 
-`AgentContext` 是由调用方通过 `AgentContext()` 创建并完全自主掌控的独立对象，与 `Agent` 生命周期解耦——关闭 `Agent` 不会删除、修改或作废你的 `AgentContext` 及其持久化文件；目录存取（`save(directory)` / `AgentContext.load(id, directory)` / `AgentContext.listContexts(directory)`）直接挂在 `AgentContext` 上，按显式目录路径读写，**无需先启动一个活 `Agent` 就能列举或加载历史会话**。
+`AgentContext` 是调用方持有的独立对象，与 Agent 生命周期解耦。目录存取直接挂在 AgentContext 上；省略目录时使用 `EnvConfigBuilder.HOME_CONTEXTS`，显式目录可覆盖，无需启动 Agent。
 
 #### 常驻设定与单轮输入
 
@@ -363,11 +367,10 @@ if tokens is not None and tokens > 60_000:
         if not (isinstance(t, ReadToolCall) and len(t.content) > 10_000)
     ]
 
-# 5. 显式持久化与跨进程恢复（显式传入上下文目录，如 agent.cfg.env.home / "contexts"，无需依赖活体 Agent）
-ctx_dir = agent.cfg.env.home / "contexts"
-ctx.save(ctx_dir)
-all_ids = AgentContext.listContexts(ctx_dir)
-restored = AgentContext.load(ctx.id, ctx_dir)
+# 5. 默认目录持久化；自定义目录可显式传 agent.cfg.env.home_contexts
+ctx.save()
+all_ids = AgentContext.listContexts()
+restored = AgentContext.load(ctx.id)
 ```
 
 > [!IMPORTANT]
@@ -398,11 +401,14 @@ tool_options = OpenCodeHarnessFactory.getHarnessOptions()
 `AgentConfigBuilder.build()` 只检查 `agentrig.harness.__all__` 中导出的具体 `HarnessFactory` 子类并按 `name` 精确匹配。接入新产品须在该包内成套实现产品类并从包 `__all__` 导出其 Factory；本轮没有外部插件、entry point 或动态挂载契约：
 
 ```python
+from uuid import uuid4
+
 from agentrig.harness import (
     Harness,
     HarnessContext,
     HarnessFactory,
     HarnessSerializer,
+    RequiredPath,
 )
 
 class CustomContext(HarnessContext): ...
@@ -444,9 +450,10 @@ class CustomHarnessFactory(HarnessFactory):
         return {}
 
     @classmethod
-    def getRequiredPaths(cls, env_vals):
-        # 声明产品运行所需的解释器、可执行文件或资源原路径，build() 时自动并入 runtime_paths
-        return ()
+    def getRequiredPaths(cls, env_vals, home_cache):
+        # 仅 sandbox build 调用；owned 目录由 EnvConfig 独占创建和回收
+        root = home_cache.absolute() / "custom-product"
+        return (RequiredPath(root / f"agent-{uuid4().hex}", True, True),)
 
     @classmethod
     def createHarness(cls, config):

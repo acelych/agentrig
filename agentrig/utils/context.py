@@ -556,6 +556,11 @@ class AgentContext:
             raise ValueError(f"Context directory must be a directory: {directory}")
         return directory
 
+    @classmethod
+    def defaultDirectory(cls):
+        from .configbuilder import EnvConfigBuilder
+        return cls._directory(EnvConfigBuilder.HOME_CONTEXTS)
+
     @staticmethod
     def _validateContextId(identifier):
         if (not isinstance(identifier, str) or not identifier or identifier in {".", ".."}
@@ -612,8 +617,8 @@ class AgentContext:
                 pass
             raise
 
-    def save(self, directory):
-        target_dir = self._directory(directory)
+    def save(self, directory=None):
+        target_dir = self.defaultDirectory() if directory is None else self._directory(directory)
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Cannot save context while it is in use")
         try:
@@ -644,8 +649,8 @@ class AgentContext:
             self._run_lock.release()
 
     @classmethod
-    def load(cls, id, directory):
-        target_dir = cls._directory(directory)
+    def load(cls, id, directory=None):
+        target_dir = cls.defaultDirectory() if directory is None else cls._directory(directory)
         path = cls._contextPath(target_dir, id)
         cls._requireRegularFile(path, id)
         document = cls._readDocument(path, id)
@@ -664,8 +669,8 @@ class AgentContext:
             return False
 
     @classmethod
-    def listContexts(cls, directory):
-        target_dir = cls._directory(directory)
+    def listContexts(cls, directory=None):
+        target_dir = cls.defaultDirectory() if directory is None else cls._directory(directory)
         if not target_dir.exists():
             return []
         return sorted(

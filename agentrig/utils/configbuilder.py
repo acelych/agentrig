@@ -6,6 +6,8 @@ from copy import deepcopy
 import inspect
 import json
 import os
+from pathlib import Path
+import shutil
 import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -18,19 +20,26 @@ _UNSET = object()
 
 
 class EnvConfigBuilder:
+    HOME: Path = Path.home() / ".agents" / "agentrig"
+    HOME_CONTEXTS: Path = HOME / "contexts"
+    HOME_CACHE: Path = HOME / "cache"
+
     def __init__(self, root):
         self._root = root
-        self._home = EnvConfig.defaultHome()
         self._workspace = None
         self._paths = ()
         self._env_vals = {}
         self._mode = "host"
 
-    def home(self, value=_UNSET):
+    @classmethod
+    def home(cls, value=_UNSET):
         if value is _UNSET:
-            return self._home
-        self._home = EnvConfig._path(value, "home")
-        return self._root
+            return EnvConfig._path(cls.HOME, "home")
+        home = EnvConfig._path(value, "home")
+        cls.HOME = home
+        cls.HOME_CONTEXTS = home / "contexts"
+        cls.HOME_CACHE = home / "cache"
+        return home
 
     def workspace(self, value=_UNSET):
         if value is _UNSET:
@@ -147,10 +156,10 @@ class HarnessConfigBuilder:
     def default(self, target=None):
         factory = self._resolveFactory(target)
         candidate = AgentConfigBuilder(self._root)
-        env = (candidate.env.home(), candidate.env.workspace(), candidate.env.paths(),
+        env = (candidate.env.workspace(), candidate.env.paths(),
                candidate.env.env_vals(), candidate.env.mode())
         factory.default(candidate)
-        if env != (candidate.env.home(), candidate.env.workspace(), candidate.env.paths(),
+        if env != (candidate.env.workspace(), candidate.env.paths(),
                    candidate.env.env_vals(), candidate.env.mode()):
             raise ValueError("Harness default cannot modify environment")
         if candidate.harness.name() != factory.name:
@@ -203,12 +212,12 @@ class AgentConfigBuilder:
         self.provider = ProviderConfigBuilder(self)
         self.harness = HarnessConfigBuilder(self)
         if isinstance(source, AgentConfigBuilder):
-            self.env.home(source.env.home()).env.workspace(source.env.workspace()).env.paths(source.env.paths()).env.env_vals(source.env.env_vals()).env.mode(source.env.mode())
+            self.env.workspace(source.env.workspace()).env.paths(source.env.paths()).env.env_vals(source.env.env_vals()).env.mode(source.env.mode())
             self.harness.name(source.harness.name()).harness.options(source.harness.options())
             self.provider.providers(source.provider.providers())
             self.model(source.model())
         elif isinstance(source, AgentConfig):
-            self.env.home(source.env.home).env.workspace(source.env.workspace).env.paths(source.env.paths).env.env_vals(source.env.env_vals).env.mode(source.env.mode)
+            self.env.workspace(source.env.workspace).env.paths(source.env.paths).env.env_vals(source.env.env_vals).env.mode(source.env.mode)
             self.harness.name(source.harness.name).harness.options(source.harness.options)
             self.provider.providers(source.provider_config.providers)
             self.model(source.model())
@@ -226,7 +235,11 @@ class AgentConfigBuilder:
     def validate(self):
         HarnessConfig(self.harness.name(), self.harness.options())
         ProviderConfig(self.provider.providers())
-        EnvConfig._path(self.env.home(), "home")
+        home = EnvConfig._path(EnvConfigBuilder.HOME, "home")
+        contexts = EnvConfig._path(EnvConfigBuilder.HOME_CONTEXTS, "home_contexts")
+        cache = EnvConfig._path(EnvConfigBuilder.HOME_CACHE, "home_cache")
+        if contexts != home / "contexts" or cache != home / "cache":
+            raise ValueError("EnvConfig home directories must be children of home")
         if self.env.workspace() is not None:
             EnvConfig._path(self.env.workspace(), "workspace")
         EnvConfig._normalizePaths(self.env.paths())
@@ -240,15 +253,48 @@ class AgentConfigBuilder:
         self.validate()
         factory = self.harness._resolveFactory()
         requested = EnvConfig._normalizePaths(self.env.paths())
-        required = EnvConfig._normalizePaths(factory.getRequiredPaths(self.env.env_vals()))
+        home = EnvConfig._path(EnvConfigBuilder.HOME, "home")
+        contexts = EnvConfig._path(EnvConfigBuilder.HOME_CONTEXTS, "home_contexts")
+        cache = EnvConfig._path(EnvConfigBuilder.HOME_CACHE, "home_cache")
+        if self.env.mode() == "sandbox":
+            from ..harness import RequiredPath
+            declarations = factory.getRequiredPaths(self.env.env_vals(), cache)
+            if not isinstance(declarations, (tuple, list)) or any(not isinstance(item, RequiredPath) for item in declarations):
+                raise ValueError("HarnessFactory required paths must contain RequiredPath values")
+            declarations = tuple(dict.fromkeys(declarations))
+        else:
+            declarations = ()
+        required = tuple((item.path, item.writable) for item in declarations)
+        ownership = {}
+        for item in declarations:
+            if item.path in ownership and ownership[item.path] != item.owned:
+                raise ValueError(f"Conflicting path ownership: {item.path}")
+            ownership[item.path] = item.owned
         grants = {}
         for path, writable in requested + required:
             if path in grants and grants[path] != writable:
                 raise ValueError(f"Conflicting path permissions: {path}")
             grants[path] = writable
-        env = EnvConfig(self.env.workspace(), requested, self.env.env_vals(), self.env.mode(),
-                        runtime_paths=tuple(grants.items()), home=self.env.home())
+        owned = []
+        env = None
         try:
+            cache_root = cache.absolute().resolve(strict=False)
+            for declaration in declarations:
+                if not declaration.owned:
+                    continue
+                path = declaration.path
+                actual = path.resolve(strict=False)
+                if (path.exists() or path.is_symlink() or actual == cache_root
+                        or not actual.is_relative_to(cache_root)
+                        or any(item.is_symlink() for item in (path, *path.parents))):
+                    raise ValueError("Product cache requires a non-symlink child directory")
+                path.mkdir(parents=True, mode=0o700, exist_ok=False)
+                owned.append(path)
+                if path.is_symlink() or not path.is_dir():
+                    raise ValueError("Product cache requires a directory")
+            env = EnvConfig(self.env.workspace(), requested, self.env.env_vals(), self.env.mode(),
+                            runtime_paths=tuple(grants.items()), owned_paths=owned, home=home,
+                            home_contexts=contexts, home_cache=cache)
             env.runtime_workspace
             return AgentConfig._create(
                 harness=HarnessConfig(self.harness.name(), self.harness.options()),
@@ -256,7 +302,11 @@ class AgentConfigBuilder:
                 model=self.model(),
             )
         except BaseException:
-            env._releaseResources()
+            if env is not None:
+                env._releaseResources()
+            else:
+                for path in reversed(owned):
+                    shutil.rmtree(path)
             raise
 
     @staticmethod
@@ -317,29 +367,24 @@ class AgentConfigBuilder:
 
     @classmethod
     def default(cls):
-        directory = EnvConfig.defaultHome()
+        directory = EnvConfig._path(EnvConfigBuilder.HOME, "home")
         providers, document = cls._readDefaultDocument(directory)
         builder = cls()
-        builder.env.home(directory)
         builder.provider.providers(providers.providers)
         builder._applyDefaults(document)
         return builder
 
     @classmethod
-    def getProviderList(cls, home=None):
-        directory = EnvConfig.defaultHome() if home is None else EnvConfig._path(home, "home")
+    def getProviderList(cls):
+        directory = EnvConfig._path(EnvConfigBuilder.HOME, "home")
         providers, _ = cls._readDefaultDocument(directory)
         return list(providers.providers.values())
 
     @classmethod
     def _parseBlueprintEnv(cls, value):
-        fields = {"home", "workspace", "paths", "env_vals", "mode"}
+        fields = {"workspace", "paths", "env_vals", "mode"}
         if not isinstance(value, Mapping) or set(value) != fields:
-            raise ValueError("Configuration env requires home, workspace, paths, env_vals and mode")
-        home_raw = value["home"]
-        if not isinstance(home_raw, str):
-            raise ValueError("Configuration env.home must be a string")
-        home = EnvConfig._path(home_raw, "home")
+            raise ValueError("Configuration env requires workspace, paths, env_vals and mode")
         workspace_raw = value["workspace"]
         if workspace_raw is not None and not isinstance(workspace_raw, str):
             raise ValueError("Configuration env.workspace must be a string or null")
@@ -357,7 +402,7 @@ class AgentConfigBuilder:
             raise ValueError("Configuration env.env_vals must be an object")
         env_vals = EnvConfig._normalizeEnvVals(env_vals_raw)
         mode = EnvConfig._modeValue(value["mode"])
-        return home, workspace, tuple(paths), env_vals, mode
+        return workspace, tuple(paths), env_vals, mode
 
     @classmethod
     def load(cls, path):
@@ -365,7 +410,7 @@ class AgentConfigBuilder:
         document = cls._readJsonFile(target)
         if not isinstance(document, dict) or set(document) != {"env", "harness", "provider_config", "model"}:
             raise ValueError("Invalid configuration fields")
-        home, workspace, paths, env_vals, mode = cls._parseBlueprintEnv(document["env"])
+        workspace, paths, env_vals, mode = cls._parseBlueprintEnv(document["env"])
         harness_doc = document["harness"]
         if not isinstance(harness_doc, Mapping) or set(harness_doc) != {"name", "options"}:
             raise ValueError("Configuration harness requires name and options")
@@ -374,7 +419,7 @@ class AgentConfigBuilder:
         model_raw = document["model"]
         model = None if model_raw is None else ModelSpec.fromJson(model_raw)
         builder = cls()
-        builder.env.home(home).env.workspace(workspace).env.paths(paths).env.env_vals(env_vals).env.mode(mode)
+        builder.env.workspace(workspace).env.paths(paths).env.env_vals(env_vals).env.mode(mode)
         builder.harness.name(harness.name).harness.options(harness_doc["options"])
         builder.provider.providers(providers.providers)
         builder.model(model)
@@ -411,7 +456,6 @@ class AgentConfigBuilder:
         target = EnvConfig._path(path, "path")
         if target.is_symlink() or target.is_dir():
             raise ValueError(f"Configuration path must be a regular file: {target}")
-        home = EnvConfig._path(self.env.home(), "home")
         workspace = None if self.env.workspace() is None else EnvConfig._path(self.env.workspace(), "workspace")
         paths = EnvConfig._normalizePaths(self.env.paths())
         env_vals = EnvConfig._normalizeEnvVals(self.env.env_vals())
@@ -423,7 +467,6 @@ class AgentConfigBuilder:
             raise ValueError("Agent model must be a ModelSpec or None")
         document = {
             "env": {
-                "home": str(home),
                 "workspace": None if workspace is None else str(workspace),
                 "paths": [[str(entry_path), writable] for entry_path, writable in paths],
                 "env_vals": env_vals,

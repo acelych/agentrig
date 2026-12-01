@@ -12,11 +12,11 @@ with Agent(AgentConfigBuilder.default()) as agent:
     print(result.text)
 ```
 
-默认静态配置文件位于 `~/.agents/agentrig/config.json`，用于存放全局 `provider_config` 与可选默认项（`default_harness` / `default_model` / `default_options`），供 `AgentConfigBuilder.default()` 与 `getProviderList()` 读取。未设置全局默认时，独立 `AgentConfigBuilder()` 默认选用 `native` 与 `host` 模式。单个 Builder 蓝图（含全部 `env`/`harness`/`provider`/`model`）可通过 `builder.save(path)` 与 `AgentConfigBuilder.load(path)` 存取到任意文件。
+`EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 定义进程级目录基线（均以 `Path` 存储，初值分别为 `~/.agents/agentrig` 及其 `contexts`、`cache` 子目录），可通过类方法 `EnvConfigBuilder.home(path)` 一键切换并自动联动更新三个常量。`HOME/config.json` 存放全局 provider 与可选默认项，供无参数 `AgentConfigBuilder.default()` / `getProviderList()` 读取；上下文持久化省略目录时使用 `HOME_CONTEXTS`。Builder 蓝图通过 `save(path)` / `load(path)` 存取，但不序列化这三个类常量。
 
 ## 核心构成
 
-- **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult` / `AgentResultStatus`。支持 `with` 上下文管理与 `run` / `stream` / `arun` / `astream`。
+- **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult` / `AgentResultStatus`。支持 `with` 上下文管理与 `run` / `stream` / `arun` / `astream`。
 - **`agentrig.harness`**（扩展契约与内置产品族）：定义 `HarnessFactory` / `Harness` / `HarnessSerializer` / `HarnessContext`，通过 `__all__` 显式导出具体工厂。当前内置两个产品：
   - `native`：基于独立 `python -I` 子进程的最小 OpenAI-compatible 模型循环与显式授权的 `run_command` 工具。
   - `opencode`：对接本机外部 `opencode` CLI，支持其原生工具集与逐行 NDJSON 增量输出。

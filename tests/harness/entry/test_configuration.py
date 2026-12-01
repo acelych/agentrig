@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agentrig.harness import RequiredPath
 from agentrig.harness.entry import OpenCodeHarnessFactory
 from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
@@ -111,6 +112,39 @@ def test_sandbox_validation_defers_version_probe(monkeypatch):
     builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals({"PATH": "/sandbox/bin"})
     OpenCodeHarnessFactory.validate(builder.harness.name("opencode"))
     assert seen == [{"PATH": "/sandbox/bin"}]
+
+
+def test_required_paths_use_explicit_path_and_precise_cache(monkeypatch, tmp_path):
+    host = tmp_path / "host"
+    host.mkdir()
+    binary = host / "opencode"
+    binary.write_text("binary")
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(host))
+    with pytest.raises(FileNotFoundError):
+        OpenCodeHarnessFactory.getRequiredPaths({}, tmp_path / "cache")
+    paths = OpenCodeHarnessFactory.getRequiredPaths({"PATH": str(host)}, tmp_path / "cache")
+    assert RequiredPath(binary) in paths
+    writable = [item.path for item in paths if item.writable]
+    assert len(writable) == 1
+    assert writable[0].parent == (tmp_path / "cache" / "opencode").absolute()
+    assert writable[0].name.startswith("agent-")
+    second = OpenCodeHarnessFactory.getRequiredPaths({"PATH": str(host)}, tmp_path / "cache")
+    assert [item.path for item in second if item.writable] != writable
+    assert RequiredPath((tmp_path / "cache" / "opencode").absolute(), True) not in paths
+    assert not (tmp_path / "cache").exists()
+
+
+def test_required_paths_include_explicit_config_link_target(tmp_path):
+    binary = tmp_path / "opencode"
+    binary.write_text("binary")
+    binary.chmod(0o755)
+    target = tmp_path / "actual.json"
+    target.write_text("{}")
+    link = tmp_path / "config.json"
+    link.symlink_to(target)
+    paths = OpenCodeHarnessFactory.getRequiredPaths({"PATH": str(tmp_path), "OPENCODE_CONFIG": str(link)}, tmp_path / "cache")
+    assert {RequiredPath(link), RequiredPath(target)} <= set(paths)
 
 
 def test_options_are_independent():

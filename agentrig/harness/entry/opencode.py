@@ -16,7 +16,7 @@ import time
 import warnings
 from uuid import uuid4
 
-from ..base import Harness, HarnessFactory
+from ..base import Harness, HarnessFactory, RequiredPath
 from ..serializer import HarnessContext, HarnessSerializer
 from ...utils.config import ApiFormat, ModelSpec
 from ...utils.context import (
@@ -730,23 +730,51 @@ class OpenCodeHarness(Harness):
             if options.get("promptMode", "append") == "replace":
                 overlay.setdefault("agent", {}).setdefault(agent, {}).update({"mode": "primary", "prompt": context.system})
             else:
-                # The system value is delivered through a workspace file below.
+                # The system value is delivered through a temporary file below.
                 pass
         except (ValueError, TypeError, AttributeError):
             return result.markFailed("Invalid OpenCode configuration overlay")
-        filename = None
-        guidance_file = None
+        cache_root = (self._cfg.env.home_cache / "opencode").absolute()
+        private_cache = self._cfg.env.mode == "sandbox"
+        if private_cache:
+            caches = [path for path in self._cfg.env.owned_paths
+                      if path.parent.name == "opencode" and path.name.startswith("agent-")]
+            if len(caches) != 1:
+                return result.markFailed("OpenCode sandbox requires one private cache grant")
+            cache = caches[0]
+        else:
+            cache = cache_root
+        run_dir = None
         try:
+            if any(path.is_symlink() for path in (cache, *cache.parents)):
+                return result.markFailed("OpenCode cache requires a non-symlink directory")
+            if private_cache and not cache.exists():
+                cache.mkdir(parents=True, mode=0o700)
+            elif not private_cache:
+                cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if any(path.is_symlink() for path in (cache, *cache.parents)) or not cache.is_dir():
+                return result.markFailed("OpenCode cache requires a non-symlink directory")
+            if private_cache and any(cache.iterdir()):
+                return result.markFailed("OpenCode private cache contains stale run data")
+            run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=cache))
+            env = {}
+            if private_cache:
+                for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                                  ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
+                                  ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp")):
+                    directory = run_dir / name
+                    directory.mkdir(mode=0o700)
+                    env[key] = str(directory)
             if options.get("promptMode", "append") == "append":
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=context.workspace, prefix="opencode-guidance-", delete=False) as stream:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, prefix="opencode-guidance-", delete=False) as stream:
                     guidance_file = Path(stream.name)
                     stream.write(context.system)
                 instructions = overlay.setdefault("instructions", [])
                 if not isinstance(instructions, list) or any(not isinstance(item, str) for item in instructions):
                     return result.markFailed("Invalid OpenCode instructions")
                 instructions.append(str(guidance_file))
-            env = {"OPENCODE_CONFIG_CONTENT": json.dumps(overlay, ensure_ascii=False)}
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=context.workspace, prefix="opencode-context-", suffix=".json", delete=False) as stream:
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay, ensure_ascii=False)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, prefix="opencode-context-", suffix=".json", delete=False) as stream:
                 filename = Path(stream.name)
                 json.dump(context.document, stream, ensure_ascii=False)
             probe = execution.execute([program, "--version"], timeout=10, env=env)
@@ -814,10 +842,14 @@ class OpenCodeHarness(Harness):
                 return result.markFailed("OpenCode run or session did not finish successfully")
             return result.markSucceeded()
         finally:
-            if filename is not None:
-                filename.unlink(missing_ok=True)
-            if guidance_file is not None:
-                guidance_file.unlink(missing_ok=True)
+            if run_dir is not None:
+                try:
+                    shutil.rmtree(run_dir)
+                except OSError as error:
+                    try:
+                        warnings.warn(f"Failed to remove OpenCode run directory: {error}", ResourceWarning)
+                    except Warning:
+                        pass
         return result
 
     @classmethod
@@ -1090,18 +1122,17 @@ class OpenCodeHarnessFactory(HarnessFactory):
         return {"permissions": {"bash": "allow"}}
 
     @classmethod
-    def getRequiredPaths(cls, env_vals):
-        environment = dict(os.environ)
-        environment.update(env_vals)
-        found = cls._executable(environment)
+    def getRequiredPaths(cls, env_vals, home_cache):
+        found = cls._executable(env_vals)
         if found is None:
             raise FileNotFoundError("OpenCode executable is unavailable")
-        paths = [(found, False)]
+        paths = list(cls._getPosixRuntimePaths(found))
         if env_vals.get("OPENCODE_CONFIG"):
             path = Path(env_vals["OPENCODE_CONFIG"])
             if not path.is_file():
                 raise ValueError("OPENCODE_CONFIG must identify a regular file")
-            paths.append((path, False))
+            paths.append(RequiredPath(path))
+            paths.append(RequiredPath(path.resolve()))
         db = env_vals.get("OPENCODE_DB")
         if db and db != ":memory:":
             path = Path(db)
@@ -1112,8 +1143,13 @@ class OpenCodeHarnessFactory(HarnessFactory):
             for entry in parent.iterdir():
                 if entry.name not in allowed or entry.is_symlink() or not stat.S_ISREG(entry.lstat().st_mode):
                     raise ValueError("OPENCODE_DB state directory contains an undeclared resource")
-            paths.append((parent, True))
-        return tuple(paths)
+            paths.append(RequiredPath(parent, True))
+        root = Path(home_cache).absolute() / "opencode"
+        cache = root / f"agent-{uuid4().hex}"
+        while cache.exists() or cache.is_symlink():
+            cache = root / f"agent-{uuid4().hex}"
+        paths.append(RequiredPath(cache, True, True))
+        return tuple(dict.fromkeys(paths))
 
     @classmethod
     def createHarness(cls, config):

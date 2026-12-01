@@ -3,7 +3,9 @@
 import json
 import os
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
+import warnings
 
 import pytest
 
@@ -17,6 +19,16 @@ from agentrig.utils.result import AgentResult
 from agentrig.exec import Execution, ExecutionResult
 
 pytestmark = pytest.mark.unit
+
+
+def envConfig(workspace, **kwargs):
+    home = workspace.parent / (workspace.name + "-agentrig")
+    if kwargs.get("mode") == "sandbox" and "runtime_paths" not in kwargs:
+        cache = (home / "cache" / "opencode" / "agent-test").absolute()
+        cache.mkdir(parents=True)
+        kwargs["runtime_paths"] = ((cache, True),)
+        kwargs["owned_paths"] = (cache,)
+    return EnvConfig(workspace, home=home, home_contexts=home / "contexts", home_cache=home / "cache", **kwargs)
 
 
 @pytest.fixture(autouse=True)
@@ -112,7 +124,7 @@ def test_token_usage_accepts_a_completed_history(tmp_path):
     config = AgentConfig._create(
         harness=HarnessConfig("opencode", {}),
         provider_config=ProviderConfig(),
-        env=EnvConfig(tmp_path),
+        env=envConfig(tmp_path),
         model=None,
     )
     harness = OpenCodeHarnessFactory.createHarness(config)
@@ -477,7 +489,7 @@ class ScriptedExecution:
 @pytest.mark.parametrize("status,error_event,expected", [("exited", False, "succeeded"), ("exited", True, "failed"), ("cancelled", False, "cancelled")])
 def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_event, expected):
     model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("high",), "high", 8192, 512)
-    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")}), env=EnvConfig(tmp_path), model=model)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")}), env=envConfig(tmp_path), model=model)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("question")])
     product = harness.serializer.serialize(context, tmp_path)
@@ -508,6 +520,172 @@ def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_ev
     assert not list(tmp_path.glob("opencode-*-*"))
 
 
+@pytest.mark.parametrize("status,error_event", [("exited", False), ("exited", True), ("cancelled", False)])
+def test_run_cache_is_isolated_and_cleaned(tmp_path, status, error_event):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path, mode="sandbox", env_vals={"HOME": "/explicit", "OPENCODE_DB": ":memory:"}), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    class InspectExecution(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            env = kwargs["env"]
+            if argv[1] == "import":
+                document = Path(argv[2])
+                run_dir = document.parent
+                assert run_dir.parent.parent == (config.env.home_cache / "opencode").absolute()
+                assert run_dir.parent.name.startswith("agent-")
+                guidance = Path(json.loads(env["OPENCODE_CONFIG_CONTENT"])["instructions"][-1])
+                assert guidance.is_file() and guidance.parent == run_dir
+                assert not list(tmp_path.iterdir())
+                for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"):
+                    assert Path(env[key]).parent == run_dir and Path(env[key]).is_dir()
+            return super().execute(argv, **kwargs)
+    execution = InspectExecution(status, error_event)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    harness._run(execution, product, AgentResult())
+    cache = [path for path, writable in config.env.runtime_paths if writable][0]
+    assert cache.is_dir() and not list(cache.iterdir())
+    assert all(call[1]["env"] == execution.calls[0][1]["env"] for call in execution.calls)
+
+
+def test_cleanup_failure_does_not_replace_run_result(tmp_path, monkeypatch):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+
+    def fail(_path):
+        raise OSError("cleanup unavailable")
+
+    monkeypatch.setattr("agentrig.harness.entry.opencode.shutil.rmtree", fail)
+    with pytest.warns(ResourceWarning, match="Failed to remove OpenCode run directory"):
+        result = harness._run(ScriptedExecution(), product, AgentResult())
+    assert result.status == "succeeded"
+
+
+def test_cleanup_warning_filter_cannot_replace_run_result(tmp_path, monkeypatch):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+
+    def fail(_path):
+        raise OSError("cleanup unavailable")
+
+    monkeypatch.setattr("agentrig.harness.entry.opencode.shutil.rmtree", fail)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        result = harness._run(ScriptedExecution(), product, AgentResult())
+    assert result.status == "succeeded"
+
+
+def test_sandbox_recreates_deleted_owned_cache(tmp_path):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path, mode="sandbox"), model=None)
+    cache = config.env.owned_paths[0]
+    shutil.rmtree(cache)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    assert harness._run(ScriptedExecution(), product, AgentResult()).status == "succeeded"
+    assert cache.is_dir() and not list(cache.iterdir())
+
+
+def test_sandbox_owned_cache_survives_process_chdir(tmp_path, monkeypatch):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path, mode="sandbox"), model=None)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    assert harness._run(ScriptedExecution(), product, AgentResult()).status == "succeeded"
+
+
+def test_sandbox_rejects_stale_private_cache_data(tmp_path):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path, mode="sandbox"), model=None)
+    (config.env.owned_paths[0] / "stale").write_text("private", encoding="utf-8")
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    execution = ScriptedExecution()
+    result = harness._run(execution, product, AgentResult())
+    assert result.status == "failed"
+    assert not execution.calls
+
+
+def test_sandbox_uses_owned_cache_when_caller_grant_has_same_shape(tmp_path):
+    home = tmp_path.parent / (tmp_path.name + "-agentrig")
+    owned = (home / "cache" / "opencode" / "agent-owned").absolute()
+    caller = owned.with_name("agent-caller")
+    owned.mkdir(parents=True)
+    caller.mkdir()
+    env = EnvConfig(tmp_path, mode="sandbox", runtime_paths=((owned, True), (caller, True)),
+                    owned_paths=(owned,), home=home, home_contexts=home / "contexts", home_cache=home / "cache")
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=env, model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    assert harness._run(ScriptedExecution(), product, AgentResult()).status == "succeeded"
+    assert not list(owned.iterdir())
+
+
+def test_sandbox_requires_one_private_cache_grant(tmp_path):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path, mode="sandbox", runtime_paths=()), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    execution = ScriptedExecution()
+    result = harness._run(execution, product, AgentResult())
+    assert result.status == "failed"
+    assert not execution.calls
+
+
+def test_repeated_runs_probe_each_time_and_fail_before_import(tmp_path):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    class Probes(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            if argv[1] == "--version" and self.calls:
+                self.calls.append((argv, kwargs))
+                return ExecutionResult("exited", 0, "1.0.0")
+            return super().execute(argv, **kwargs)
+    execution = Probes()
+    for expected in ("succeeded", "failed"):
+        product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+        assert harness._run(execution, product, AgentResult()).status == expected
+    assert [item[0][1] for item in execution.calls] == ["--version", "import", "run", "export", "--version"]
+
+
+def test_sandbox_home_defaults_and_explicit_overrides(tmp_path):
+    overrides = {"XDG_DATA_HOME": "/custom/data", "TMPDIR": "/custom/tmp", "OPENCODE_CONFIG": "/custom/config", "OPENCODE_DB": "/custom/db"}
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(),
+                                 env=envConfig(tmp_path, mode="sandbox", env_vals=overrides), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    class InspectExecution(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            env = kwargs["env"]
+            if argv[1] == "import":
+                run_dir = Path(argv[2]).parent
+                for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"):
+                    assert Path(env[key]).parent == run_dir and Path(env[key]).is_dir()
+                assert all(env[key] != value for key, value in overrides.items() if key in env)
+                assert dict(config.env.runtime_env_vals()) == overrides
+            return super().execute(argv, **kwargs)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    assert harness._run(InspectExecution(), product, AgentResult()).status == "succeeded"
+
+
+def test_symlink_cache_is_rejected_before_creating_run(tmp_path):
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
+    config.env.home_cache.mkdir(parents=True)
+    target = tmp_path / "target"
+    target.mkdir()
+    (config.env.home_cache / "opencode").symlink_to(target, target_is_directory=True)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    execution = ScriptedExecution()
+    assert harness._run(execution, product, AgentResult()).status == "failed"
+    assert not execution.calls and not list(target.iterdir())
+
+
 @pytest.mark.parametrize("permissions,expected", [
     (None, "deny"),
     ({"bash": "allow"}, {"*": "deny", "bash": "allow"}),
@@ -518,7 +696,7 @@ def test_permission_overlay_replaces_host_policy(tmp_path, permissions, expected
     host = {"permission": "ask", "agent": {"build": {"permission": "ask"}}}
     config = AgentConfig._create(
         harness=HarnessConfig("opencode", options), provider_config=ProviderConfig(),
-        env=EnvConfig(tmp_path, env_vals={"OPENCODE_CONFIG_CONTENT": json.dumps(host)}), model=None,
+        env=envConfig(tmp_path, env_vals={"OPENCODE_CONFIG_CONTENT": json.dumps(host)}), model=None,
     )
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
@@ -547,7 +725,7 @@ def test_events_reject_foreign_session_and_keep_prior_parts(tmp_path):
 @pytest.mark.parametrize("export_text,expected", [("answer", "succeeded"), ("changed", "failed")])
 def test_streamed_part_must_match_export(tmp_path, export_text, expected):
     config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
-                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+                                 provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     product = harness.serializer.serialize(context, tmp_path)
@@ -560,7 +738,7 @@ def test_streamed_part_must_match_export(tmp_path, export_text, expected):
 @pytest.mark.parametrize("omission", ["part", "message"])
 def test_export_must_include_consumed_streamed_part(tmp_path, omission):
     config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
-                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+                                 provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     product = harness.serializer.serialize(context, tmp_path)
@@ -593,7 +771,7 @@ def test_incomplete_streamed_part_is_completed_by_export(tmp_path):
 
 def test_valid_export_part_before_malformed_part_is_delivered_and_fails(tmp_path):
     config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
-                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+                                 provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     product = harness.serializer.serialize(context, tmp_path)
@@ -620,7 +798,7 @@ def test_bad_export_after_answer_preserves_prefix_through_harness_final_drain(tm
             export = json.loads(response.stdout)
             export["messages"][0]["parts"].append(bad_part)
             return ExecutionResult("exited", 0, json.dumps(export))
-    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = Execution(config)
@@ -647,7 +825,7 @@ def test_export_structure_error_drains_valid_prefix(tmp_path, bad_message):
             else:
                 export["messages"][0]["parts"].append({"type": "text", "text": "invalid"})
             return ExecutionResult("exited", 0, json.dumps(export))
-    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     product = harness.serializer.serialize(context, tmp_path)
@@ -678,11 +856,25 @@ def test_version_probe_reports_safe_failure(tmp_path, probe, expected):
         def execute(self, argv, **kwargs):
             assert argv[1] == "--version"
             return probe
-    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
     result = harness._run(FailedProbe(), product, AgentResult())
     assert result.status == "failed" and result.error == expected
+
+
+def test_cancelled_probe_stops_before_import_and_cleans(tmp_path):
+    class CancelledProbe(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            self.calls.append((argv, kwargs))
+            return ExecutionResult("cancelled", None)
+    config = AgentConfig._create(harness=HarnessConfig("opencode", {}), provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    execution = CancelledProbe()
+    assert harness._run(execution, product, AgentResult()).status == "cancelled"
+    assert [call[0][1] for call in execution.calls] == ["--version"]
+    assert not list((config.env.home_cache / "opencode").iterdir())
 
 
 @pytest.mark.parametrize(
@@ -694,7 +886,7 @@ def test_export_failure_keeps_completed_run_events(
     config = AgentConfig._create(
         harness=HarnessConfig("opencode", {}),
         provider_config=ProviderConfig(),
-        env=EnvConfig(tmp_path),
+        env=envConfig(tmp_path),
         model=None,
     )
     harness = OpenCodeHarnessFactory.createHarness(config)
@@ -712,7 +904,7 @@ def test_export_failure_keeps_completed_run_events(
 
 def test_zero_exit_without_session_finish_fails(tmp_path):
     config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
-                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+                                 provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
     result = harness._run(ScriptedExecution(finish="tool-calls"), product, AgentResult(), on_turn=lambda turn: None)
@@ -722,7 +914,7 @@ def test_zero_exit_without_session_finish_fails(tmp_path):
 @pytest.mark.parametrize("finish,expected", [("tool-calls", "failed"), ("stop", "succeeded")])
 def test_failed_tool_depends_on_session_finish(tmp_path, finish, expected):
     config = AgentConfig._create(harness=HarnessConfig("opencode", {}),
-                                 provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+                                 provider_config=ProviderConfig(), env=envConfig(tmp_path), model=None)
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
     result = harness._run(ScriptedExecution(finish=finish, failed_tool=True), product, AgentResult(), on_turn=lambda turn: None)

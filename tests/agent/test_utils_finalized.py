@@ -12,9 +12,10 @@ from agentrig.utils.configbuilder import AgentConfigBuilder
 pytestmark = pytest.mark.unit
 
 
-def test_runtime_environment_is_independent(monkeypatch):
+def test_runtime_environment_is_independent(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_TEST_HOST", "host")
-    host = EnvConfig(env_vals={"AGENT_TEST_HOST": "initial"})
+    directories = dict(home=tmp_path, home_contexts=tmp_path / "contexts", home_cache=tmp_path / "cache")
+    host = EnvConfig(env_vals={"AGENT_TEST_HOST": "initial"}, **directories)
     snapshot = host.runtime_env_vals()
     host.setEnv("AGENT_TEST_HOST", "changed")
     host.updateEnv({"OTHER": "value"})
@@ -25,7 +26,7 @@ def test_runtime_environment_is_independent(monkeypatch):
     assert "OTHER" not in host.runtime_env_vals()
     with pytest.raises(TypeError):
         snapshot["x"] = "y"
-    sandbox = EnvConfig(mode="sandbox")
+    sandbox = EnvConfig(mode="sandbox", **directories)
     assert "AGENT_TEST_HOST" not in sandbox.runtime_env_vals()
     assert AgentResultStatus.SUCCEEDED.value == "succeeded"
 
@@ -46,10 +47,10 @@ def test_prompt_and_tools_roundtrip():
 def test_blueprint_serialization_and_overrides(tmp_path):
     model = ModelSpec("provider", "openai-compatible", "model")
     blueprint = tmp_path / "agent.json"
-    builder = AgentConfigBuilder().env.home(tmp_path).harness.name("opencode").model(model).harness.options({"nested": [1]})
+    builder = AgentConfigBuilder().harness.name("opencode").model(model).harness.options({"nested": [1]})
     assert builder.save(blueprint) is None
     loaded = AgentConfigBuilder.load(blueprint)
-    assert (loaded.env.home(), loaded.harness.name(), loaded.model(), loaded.harness.options()) == (tmp_path, "opencode", model, {"nested": [1]})
+    assert (loaded.harness.name(), loaded.model(), loaded.harness.options()) == ("opencode", model, {"nested": [1]})
     loaded.harness.name("native").model(None)
     assert loaded.save(blueprint) is None
     reloaded = AgentConfigBuilder.load(blueprint)

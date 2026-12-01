@@ -37,7 +37,10 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
     cfg = AgentConfig._create(harness=HarnessConfig("native"),
         provider_config=ProviderConfig({"p": ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE,
             f"http://127.0.0.1:{server.server_port}/v1", "secret")}),
-        env=EnvConfig(tmp_path), model=ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high"))
+        env=EnvConfig(tmp_path, home=tmp_path / "home",
+                      home_contexts=tmp_path / "home" / "contexts",
+                      home_cache=tmp_path / "home" / "cache"),
+        model=ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high"))
     execution = Execution(cfg)
     try:
         context = AgentContext(turns=[Prompt("work")])

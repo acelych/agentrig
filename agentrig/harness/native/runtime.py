@@ -3,14 +3,12 @@
 import json
 import math
 import os
-import platform
-import ssl
 import sys
 import sysconfig
 from decimal import Decimal
 from pathlib import Path
 
-from ..base import Harness, HarnessFactory
+from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
 from ...utils.context import ToolStatus
 from ...utils.result import AgentResultStatus
@@ -86,9 +84,9 @@ class NativeHarnessFactory(HarnessFactory):
         return {"allowedTools": ["run_command"]}
 
     @classmethod
-    def getRequiredPaths(cls, env_vals):
+    def getRequiredPaths(cls, env_vals, home_cache):
         executable = Path(sys.executable)
-        candidates = [executable, executable.resolve(), Path(__file__).with_name("transport.py")]
+        candidates = [Path(__file__).with_name("transport.py")]
         for name in ("stdlib", "platstdlib", "purelib", "platlib"):
             value = sysconfig.get_path(name)
             if value:
@@ -97,24 +95,13 @@ class NativeHarnessFactory(HarnessFactory):
             value = sysconfig.get_config_var(name)
             if isinstance(value, str) and value:
                 candidates.append(Path(value))
-        multiarch = sysconfig.get_config_var("MULTIARCH")
-        if isinstance(multiarch, str) and multiarch:
-            candidates.append(Path("/lib") / multiarch)
-        loader = {"x86_64": "ld-linux-x86-64.so.2", "aarch64": "ld-linux-aarch64.so.1",
-                  "armv7l": "ld-linux-armhf.so.3", "i686": "ld-linux.so.2",
-                  "ppc64le": "ld64.so.2", "s390x": "ld64.so.2",
-                  "riscv64": "ld-linux-riscv64-lp64d.so.1"}.get(platform.machine())
-        if loader:
-            candidates.extend((Path("/lib64") / loader, Path("/lib") / loader))
-            if isinstance(multiarch, str) and multiarch:
-                candidates.append(Path("/lib") / multiarch / loader)
-        verify = ssl.get_default_verify_paths()
-        candidates.extend(Path(value) for value in (verify.cafile, verify.capath,
-                          "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf") if value)
-        result = []
+        result = list(cls._getPosixRuntimePaths(executable))
         for path in candidates:
-            if path.exists() and (path, False) not in result:
-                result.append((path, False))
+            if path.exists():
+                for actual in (path, path.resolve()):
+                    item = RequiredPath(actual)
+                    if item not in result:
+                        result.append(item)
         return tuple(result)
 
     @classmethod

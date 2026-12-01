@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from agentrig.harness.base import Harness, HarnessFactory, HarnessState
+from agentrig.harness.base import Harness, HarnessFactory, HarnessState, RequiredPath
 from agentrig.harness.serializer import HarnessContext, HarnessSerializer
 
 pytestmark = pytest.mark.unit
@@ -36,11 +36,63 @@ def test_abstract_contracts_and_factory_defaults():
     assert HarnessSerializer.__abstractmethods__ == {"serialize", "deserialize", "tokenUsage"}
     assert issubclass(HarnessContext, object)
     assert HarnessFactory.getProvidedModelList() == ()
-    assert HarnessFactory.getRequiredPaths({}) == ()
+    assert HarnessFactory.getRequiredPaths({}, Path("/cache")) == ()
     assert HarnessFactory.getHarnessOptions() is None
     assert {state.name for state in HarnessState} == {"READY", "RUNNING", "CLOSING", "CLOSED", "FAULTED"}
     for name in ("prepare", "default", "listModels", "complete", "fail", "cancel", "runner", "context", "status", "text", "error", "artifacts"):
         assert not hasattr(Harness, name)
+
+
+def test_shared_posix_paths_resolve_links_and_include_system_dependencies(tmp_path):
+    target_dir = tmp_path / "product"
+    target_dir.mkdir()
+    target = target_dir / "binary"
+    target.touch()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    paths = HarnessFactory._getPosixRuntimePaths(link)
+    assert all(not item.writable and not item.owned for item in paths)
+    assert {RequiredPath(link), RequiredPath(target)} <= set(paths)
+    assert RequiredPath(target_dir) not in paths
+    assert len(paths) == len(set(paths))
+    assert RequiredPath(Path("/")) not in paths
+    for name in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf"):
+        if Path(name).exists():
+            assert RequiredPath(Path(name)) in paths
+    system_ca = Path("/etc/ssl/certs")
+    if system_ca.exists():
+        assert RequiredPath(system_ca) in paths
+
+
+def test_shared_posix_paths_ignore_host_tls_environment(tmp_path, monkeypatch):
+    executable = tmp_path / "binary"
+    executable.touch()
+    contexts = tmp_path / "contexts"
+    contexts.mkdir()
+    certificate = contexts / "secret.pem"
+    certificate.write_text("secret", encoding="utf-8")
+    monkeypatch.setenv("SSL_CERT_DIR", str(contexts))
+    monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
+    paths = HarnessFactory._getPosixRuntimePaths(executable)
+    assert RequiredPath(contexts) not in paths
+    assert RequiredPath(certificate) not in paths
+
+
+def test_native_uses_shared_posix_paths_and_python_resources(tmp_path):
+    from agentrig.harness.native.runtime import NativeHarnessFactory
+    paths = NativeHarnessFactory.getRequiredPaths({}, tmp_path)
+    assert set(HarnessFactory._getPosixRuntimePaths(Path(sys.executable))) <= set(paths)
+    assert any(item.path.name == "transport.py" and not item.writable for item in paths)
+    assert len(paths) == len(set(paths))
+
+
+def test_required_path_validates_explicit_ownership(tmp_path):
+    path = (tmp_path / "cache").absolute()
+    assert RequiredPath(path, True, True).owned
+    with pytest.raises(ValueError, match="writable absolute"):
+        RequiredPath(Path("relative"), True, True)
+    with pytest.raises(ValueError, match="writable absolute"):
+        RequiredPath(path, False, True)
 
 
 def test_removed_configuration_entry_points_are_absent():

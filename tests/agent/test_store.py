@@ -2,10 +2,12 @@
 import json
 from pathlib import Path
 import stat
+import subprocess
+import sys
 
 import pytest
 
-from agentrig import AgentConfigBuilder, ApiFormat, ModelSpec, ProviderSpec
+from agentrig import AgentConfigBuilder, EnvConfigBuilder, ApiFormat, ModelSpec, ProviderSpec
 
 pytestmark = pytest.mark.integration
 
@@ -37,13 +39,14 @@ def _global_provider_document():
 
 
 def test_save_and_load_roundtrip_all_static_fields(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home-root"))
     custom_home = tmp_path / "custom-home"
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", custom_home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", custom_home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", custom_home / "cache")
     workspace = tmp_path / "workspace"
     blueprint = tmp_path / "nested" / "agent-blueprint.json"
     builder = (
         AgentConfigBuilder()
-        .env.home(custom_home)
         .env.workspace(workspace)
         .env.paths(((Path("materials"), False), (tmp_path / "out", True)))
         .env.env_vals({"FOO": "bar", "EMPTY": ""})
@@ -63,7 +66,6 @@ def test_save_and_load_roundtrip_all_static_fields(tmp_path, monkeypatch):
     document = json.loads(blueprint.read_text(encoding="utf-8"))
     assert set(document) == {"env", "harness", "provider_config", "model"}
     assert document["env"] == {
-        "home": str(custom_home),
         "workspace": str(workspace),
         "paths": [["materials", False], [str(tmp_path / "out"), True]],
         "env_vals": {"FOO": "bar", "EMPTY": ""},
@@ -72,7 +74,6 @@ def test_save_and_load_roundtrip_all_static_fields(tmp_path, monkeypatch):
 
     loaded = AgentConfigBuilder.load(blueprint)
     assert loaded is not builder
-    assert loaded.env.home() == custom_home
     assert loaded.env.workspace() == workspace
     assert loaded.env.paths() == ((Path("materials"), False), (tmp_path / "out", True))
     assert loaded.env.env_vals() == {"FOO": "bar", "EMPTY": ""}
@@ -133,7 +134,7 @@ def test_save_and_load_reject_invalid_targets_and_documents(tmp_path):
         AgentConfigBuilder.load(corrupt)
 
     corrupt.write_text(json.dumps({
-        "env": {"home": "h", "workspace": None, "paths": [["a", "yes"]], "env_vals": {}, "mode": "host"},
+        "env": {"workspace": None, "paths": [["a", "yes"]], "env_vals": {}, "mode": "host"},
         "harness": {"name": "native", "options": {}},
         "provider_config": {},
         "model": None,
@@ -141,10 +142,19 @@ def test_save_and_load_reject_invalid_targets_and_documents(tmp_path):
     with pytest.raises(ValueError, match="paths"):
         AgentConfigBuilder.load(corrupt)
 
+    legacy = json.loads(corrupt.read_text(encoding="utf-8"))
+    legacy["env"]["paths"] = []
+    legacy["env"]["home"] = "old"
+    corrupt.write_text(json.dumps(legacy), encoding="utf-8")
+    with pytest.raises(ValueError, match="Configuration env"):
+        AgentConfigBuilder.load(corrupt)
+
 
 def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
     home = tmp_path / ".agents" / "agentrig"
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
     with pytest.raises(FileNotFoundError):
         AgentConfigBuilder.default()
     assert not home.exists()
@@ -159,7 +169,6 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch)
     }), encoding="utf-8")
 
     loaded = AgentConfigBuilder.default()
-    assert loaded.env.home() == home
     assert loaded.env.workspace() is None
     assert loaded.env.mode() == "host"
     assert loaded.harness.name() == "opencode"
@@ -200,3 +209,20 @@ def test_failed_atomic_replace_preserves_blueprint(tmp_path, monkeypatch):
         builder.harness.options({"version": 2}).save(target)
     assert target.read_bytes() == previous
     assert list(tmp_path.glob(".agentrig-*")) == []
+
+
+def test_config_script_reads_root_with_shared_default_parser(tmp_path):
+    root = tmp_path / "config"
+    root.mkdir()
+    config = root / "config.json"
+    config.write_text(json.dumps({"provider_config": {}, "default_harness": "opencode"}), encoding="utf-8")
+    script = Path(__file__).parents[2] / "scripts" / "config.py"
+    result = subprocess.run([sys.executable, str(script), "--root", str(root), "--show"],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0
+    assert '"default_harness": "opencode"' in result.stdout
+    config.write_text(json.dumps({"provider_config": {}, "unknown": 1}), encoding="utf-8")
+    result = subprocess.run([sys.executable, str(script), "--root", str(root), "--show"],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "Invalid configuration fields" in result.stdout

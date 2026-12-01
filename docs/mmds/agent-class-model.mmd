@@ -78,16 +78,18 @@ classDiagram
         }
         class EnvConfig {
             +home : Path
+            +home_contexts : Path
+            +home_cache : Path
             +workspace : Optional~Path~
             +runtime_workspace : Path
             +owns_workspace : bool
             +paths : Tuple~Tuple~
             +runtime_paths : Tuple~Tuple~
+            +owned_paths : Tuple~Path~
             +env_vals : Mapping~String,String~
             +mode : String
             -_runtime_env_vals : Dict~String,String~
             -_env_lock : Lock
-            +defaultHome() Path$
             +runtime_env_vals() Mapping~String,String~
             +setEnv(key, value)
             +updateEnv(values)
@@ -121,9 +123,10 @@ classDiagram
             +AgentContext()
             +setRevision(value)
             +validate()
-            +save(directory)
-            +load(id, directory) AgentContext$
-            +listContexts(directory) List~String~$
+            +defaultDirectory() Path$
+            +save(directory=None)
+            +load(id, directory=None) AgentContext$
+            +listContexts(directory=None) List~String~$
             +toJson() Mapping
             +fromJson(value) AgentContext$
         }
@@ -255,7 +258,7 @@ classDiagram
             -_model : Optional~ModelSpec~
             +default() AgentConfigBuilder$
             +load(path) AgentConfigBuilder$
-            +getProviderList(home) List~ProviderSpec~$
+            +getProviderList() List~ProviderSpec~$
             +save(path)
             +model(value)
             +validate()
@@ -270,12 +273,14 @@ classDiagram
         }
         class EnvConfigBuilder {
             -root : AgentConfigBuilder
-            -_home : Path
+            +HOME : Path$
+            +HOME_CONTEXTS : Path$
+            +HOME_CACHE : Path$
             -_workspace : Optional~Path~
             -_paths : Tuple~Tuple~
             -_env_vals : Dict~String,String~
             -_mode : String
-            +home(value)
+            +home(value) Path$
             +workspace(value)
             +paths(value)
             +env_vals(value)
@@ -291,6 +296,12 @@ classDiagram
         }
     }
     namespace HarnessContracts {
+        class RequiredPath {
+            <<value object>>
+            +path : Path
+            +writable : bool
+            +owned : bool
+        }
         class HarnessFactory {
             <<abstract factory>>
             +name : String$
@@ -298,7 +309,8 @@ classDiagram
             +default(builder)$
             +getProvidedModelList() Tuple~ModelSpec~$
             +getHarnessOptions() Optional~Mapping~$
-            +getRequiredPaths(env_vals) Tuple~Tuple~$
+            #_getPosixRuntimePaths(executable) Tuple~RequiredPath~$
+            +getRequiredPaths(env_vals, home_cache) Tuple~RequiredPath~$
             +createHarness(config) Harness$
         }
         class Harness {
@@ -354,6 +366,8 @@ classDiagram
             +execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None) ExecutionResult
             +cancel()
             +resetCancellation()
+            +cancellationRequested() bool
+            +waitForCancellation(timeout=None) bool
             +close()
         }
         class ExecutionResult {
@@ -390,9 +404,11 @@ classDiagram
     AgentConfigBuilder ..> HarnessFactory : 从 harness.__all__ 解析／校验
     ProviderConfigBuilder ..> ModelSpec : provider 发现／验证
     HarnessFactory ..> AgentConfig : createHarness(config)
+    HarnessFactory ..> RequiredPath : declares
     HarnessFactory ..> ModelSpec : 构建期类方法返回
     AgentContext *-- PersistContext : persist
     AgentContext o-- "0..*" TurnContext : turns／可编辑有序列表
+    AgentContext ..> EnvConfigBuilder : 默认 contexts 目录
     PersistContext *-- SystemContext : system
     PersistContext *-- ProjectContext : project
     Prompt --|> TurnContext
@@ -425,6 +441,7 @@ classDiagram
     HarnessSerializer ..> TurnContext : deserialize 增量译出
     HarnessSerializer ..> HarnessContext : creates／consumes
     OpenCodeHarnessFactory --|> HarnessFactory
+    note for OpenCodeHarnessFactory "sandbox 为每个 Agent 声明唯一 cache 精确授权"
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates
     OpenCodeHarnessFactory ..> OpenCodeSerializer : creates
     OpenCodeSerializer ..> OpenCodeContext : creates

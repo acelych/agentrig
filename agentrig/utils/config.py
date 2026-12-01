@@ -230,14 +230,22 @@ class EnvConfig:
     MODES = frozenset({"host", "sandbox"})
 
     def __init__(self, workspace=None, paths=(), env_vals=None, mode="host", *,
-                 runtime_paths=None, home=None):
-        self._home = self.defaultHome() if home is None else self._path(home, "home")
+                 runtime_paths=None, owned_paths=(), home, home_contexts, home_cache):
+        self._home = self._path(home, "home")
+        self._home_contexts = self._path(home_contexts, "home_contexts")
+        self._home_cache = self._path(home_cache, "home_cache")
+        if self._home_contexts != self._home / "contexts" or self._home_cache != self._home / "cache":
+            raise ValueError("EnvConfig home directories must be children of home")
         self._workspace = None if workspace is None else self._path(workspace, "workspace")
         self._runtime_workspace = self._workspace
         self._owns_workspace = False
         self._closed = False
         self._paths = self._normalizePaths(paths)
         self._runtime_paths = self._normalizePaths(paths if runtime_paths is None else runtime_paths)
+        self._owned_paths = [self._path(path, "owned_paths entry") for path in owned_paths]
+        grants = dict(self._runtime_paths)
+        if len(set(self._owned_paths)) != len(self._owned_paths) or any(grants.get(path) is not True for path in self._owned_paths):
+            raise ValueError("EnvConfig owned paths must be unique writable runtime paths")
         self._env_vals = MappingProxyType(self._normalizeEnvVals(env_vals))
         self._mode = self._modeValue(mode)
         self._env_lock = Lock()
@@ -251,10 +259,6 @@ class EnvConfig:
         if isinstance(value, str) and not value.strip():
             raise ValueError(f"EnvConfig {name} must not be empty")
         return Path(value)
-
-    @staticmethod
-    def defaultHome():
-        return Path.home() / ".agents" / "agentrig"
 
     @classmethod
     def _normalizePaths(cls, values):
@@ -298,6 +302,14 @@ class EnvConfig:
         return self._home
 
     @property
+    def home_contexts(self):
+        return self._home_contexts
+
+    @property
+    def home_cache(self):
+        return self._home_cache
+
+    @property
     def workspace(self):
         return self._workspace
 
@@ -321,6 +333,10 @@ class EnvConfig:
     @property
     def runtime_paths(self):
         return self._runtime_paths
+
+    @property
+    def owned_paths(self):
+        return tuple(self._owned_paths)
 
     @property
     def env_vals(self):
@@ -348,6 +364,11 @@ class EnvConfig:
             self._runtime_env_vals.pop(key, None)
 
     def _releaseResources(self):
+        while self._owned_paths:
+            path = self._owned_paths[-1]
+            if path.exists() or path.is_symlink():
+                shutil.rmtree(path)
+            self._owned_paths.pop()
         if self._owns_workspace:
             shutil.rmtree(self._runtime_workspace)
             self._runtime_workspace = None
@@ -355,11 +376,11 @@ class EnvConfig:
         self._closed = True
 
     def __del__(self):
-        if getattr(self, "_owns_workspace", False):
+        if getattr(self, "_owns_workspace", False) or getattr(self, "_owned_paths", ()):
             try:
                 self._releaseResources()
             except Exception as error:
-                warnings.warn(f"Failed to release Agent workspace: {error}", ResourceWarning)
+                warnings.warn(f"Failed to release Agent resources: {error}", ResourceWarning)
 
 
 class AgentConfig:

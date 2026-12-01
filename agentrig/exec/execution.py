@@ -236,6 +236,15 @@ class Execution:
                 raise RuntimeError("Cannot reset cancellation while a process is active")
             self._cancel_requested.clear()
 
+    def cancellationRequested(self):
+        return self._cancel_requested.is_set()
+
+    def waitForCancellation(self, timeout=None):
+        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                                    or not math.isfinite(timeout) or timeout < 0):
+            raise ValueError("timeout must be finite and nonnegative")
+        return self._cancel_requested.wait(timeout)
+
     def close(self):
         with self._process_lock:
             if self._closed and self._active_process is None:

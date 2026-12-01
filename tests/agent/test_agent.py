@@ -6,7 +6,7 @@ from threading import Event, Thread, get_ident
 
 import pytest
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt, EnvConfigBuilder
 from agentrig.harness import Harness, HarnessFactory, HarnessContext, HarnessSerializer
 import agentrig.harness as products
 
@@ -71,7 +71,10 @@ class Factory(HarnessFactory):
 def agent(tmp_path, monkeypatch):
     monkeypatch.setattr(products, "TestFactory", Factory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "TestFactory"])
-    builder = AgentConfigBuilder().env.home(tmp_path)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", tmp_path)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", tmp_path / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", tmp_path / "cache")
+    builder = AgentConfigBuilder()
     builder.harness.name(Factory.name)
     instance = Agent(builder)
     yield instance
@@ -156,7 +159,8 @@ def test_context_repository_and_revision(tmp_path, agent):
     path = ctx_dir / (context.id + ".json")
     agent.close()
     assert path.is_file() and context.turns[0].content == "saved"
-    for invalid in (None, 123):
+    assert AgentContext.listContexts(None) == [context.id]
+    for invalid in (123,):
         with pytest.raises(TypeError):
             context.save(invalid)
         with pytest.raises(TypeError):

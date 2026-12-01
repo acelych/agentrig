@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from enum import Enum
+import platform
 from pathlib import Path
+import ssl
+import sysconfig
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -17,6 +21,25 @@ from .serializer import HarnessContext, HarnessSerializer
 
 if TYPE_CHECKING:
     from ..utils.configbuilder import AgentConfigBuilder
+
+
+@dataclass(frozen=True)
+class RequiredPath:
+    """A product path grant with explicit configuration ownership."""
+
+    path: Path
+    writable: bool = False
+    owned: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.path, (str, Path)) or isinstance(self.path, str) and not self.path.strip():
+            raise ValueError("RequiredPath path must be a path")
+        if type(self.writable) is not bool or type(self.owned) is not bool:
+            raise ValueError("RequiredPath flags must be bool values")
+        path = Path(self.path)
+        if self.owned and (not self.writable or not path.is_absolute() or ".." in path.parts):
+            raise ValueError("Owned RequiredPath must be a writable absolute path without '..'")
+        object.__setattr__(self, "path", path)
 
 
 class HarnessFactory(ABC):
@@ -43,8 +66,45 @@ class HarnessFactory(ABC):
         return None
 
     @classmethod
-    def getRequiredPaths(cls, env_vals: Mapping[str, str]) -> tuple[tuple[Path, bool], ...]:
+    def getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[RequiredPath, ...]:
         return ()
+
+    @classmethod
+    def _getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]:
+        executable = Path(executable)
+        candidates = [executable]
+        if executable.exists():
+            target = executable.resolve()
+            candidates.append(target)
+        multiarch = sysconfig.get_config_var("MULTIARCH")
+        if isinstance(multiarch, str) and multiarch:
+            candidates.extend(Path(root) / multiarch for root in ("/lib", "/usr/lib"))
+        loader = {"x86_64": "ld-linux-x86-64.so.2", "aarch64": "ld-linux-aarch64.so.1",
+                  "armv7l": "ld-linux-armhf.so.3", "i686": "ld-linux.so.2",
+                  "ppc64le": "ld64.so.2", "s390x": "ld64.so.2",
+                  "riscv64": "ld-linux-riscv64-lp64d.so.1"}.get(platform.machine())
+        if loader:
+            candidates.extend(Path(root) / loader for root in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"))
+            if isinstance(multiarch, str) and multiarch:
+                candidates.append(Path("/lib") / multiarch / loader)
+        verify = ssl.get_default_verify_paths()
+        candidates.extend(Path(value) for value in (verify.openssl_cafile, verify.openssl_capath,
+                          "/etc/ssl/certs", "/etc/ssl/cert.pem",
+                          "/etc/pki/tls/certs/ca-bundle.crt",
+                          "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                          "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf") if value)
+        paths = []
+        forbidden = (Path("/"), Path("/proc"), Path("/dev"), Path.home())
+        for candidate in candidates:
+            if not candidate.exists():
+                continue
+            for path in (candidate, candidate.resolve()):
+                if path in forbidden or path.is_relative_to("/proc") or path.is_relative_to("/dev"):
+                    continue
+                item = RequiredPath(path)
+                if item not in paths:
+                    paths.append(item)
+        return tuple(paths)
 
     @classmethod
     @abstractmethod

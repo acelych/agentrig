@@ -20,12 +20,12 @@
 这一二分在 `ConfigBuilder` 与 `AgentConfig` 的关系中体现得最尖锐，也隐藏着一个容易被看反的张力：
 
 - **表面上看，`ConfigBuilder` 在不断被修改（像“动”），`AgentConfig` 被冻结了（像“静”）；但在本体上，二者的动静恰恰相反。**
-- **`ConfigBuilder` 面向的是“人”（调用方、配置维护者）**。它不对混乱的底层实现负责，不创建临时目录，不起进程，不持锁，只存在于无副作用的符号域中。正因为面对的是人，它自身的字段结构必须是**纯静态、规整、一眼可理解的**——Config 需要什么静态字段，Builder 就提供同名方法（无参读、传参写）；也正因为它与现实世界的副作用隔着一道门，人才能放心地对它自由复制、随意拼接、以高层配置覆盖低层默认值，在内存中零成本地搭建与试错。
+- **`ConfigBuilder` 面向的是“人”（调用方、配置维护者）**。它不对混乱的底层实现负责，不创建临时目录，不起进程，不持锁，只存在于无副作用的符号域中。正因为面对的是人，它自身的字段结构必须是**纯静态、规整、一眼可理解的**——可配置实例字段使用同名 callable；进程级目录基线由 `EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 三个公开类常量表达，不伪装成实例输入。也正因为它与现实世界的副作用隔着一道门，人才能放心地复制、拼接和覆盖实例配置。
 - **`AgentConfig` 面向的是“事”（运行期、文件系统、沙箱、真实进程）**。跨过 `build()` 的那一刻，对象就真正进入了混乱、运动且充满偶然性的现实世界——要按需物化专属临时工作区、合并当前产品的必需白名单路径、承载资源占用与释放的真实生命周期。**正因为它身处混乱与运动之中，才必须在进入运行世界的那一瞬间把它的结构骨架和变化范围严严实实地约束起来**：它可以在运行期管理活资源，但它的可能性空间被永久封闭在当初那套 `ConfigBuilder` 的字段组合之内，绝不会在运行中凭空长出新字段、偷偷换模型或暗中扩大白名单。
 
 把这一层本体关系立住，整条配置链的核心性质就全部自然推演出来了：
 
-- **为什么 `toBuilder()` 严格成立**：不是因为我们顺手写了一个复制函数，而是因为每一个动态的 `AgentConfig` 在结构上都永远受制于一套静态的 `ConfigBuilder` 字段组合——`EnvConfig` 上干净的无前缀字段（`home`、`workspace`、`paths`、`env_vals`、`mode`）与 `EnvConfigBuilder` 严格 1:1 同名同义，忠实保存人的原始意图；运行期物化与变更后的实存则统一落在 `runtime_workspace`、`runtime_paths`、`runtime_env_vals()` 上。因此 `toBuilder()` 是确定的投影还原——剥离活资源句柄、运行期动态环境变量与产品自动附加路径后，干净地退回静态蓝图，重新获得自由拼接与派生切换产品的能力。一旦允许运行期往 `Config` 里塞入 Builder 无法表达的隐式状态（如 Factory 实例、暗中扩大的白名单、文件发布快照），这一对称性立刻破坏。
+- **为什么 `toBuilder()` 严格成立**：不是因为我们顺手写了一个复制函数，而是因为每一个动态的 `AgentConfig` 在结构上都永远受制于一套静态的 `ConfigBuilder` 字段组合——`EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 是不进入蓝图的进程级类常量，其余环境字段继续由同名 callable 与私有存储表达；`EnvConfig` 冻结 build 当时取得的三个目录值和其他配置值。运行期物化与变更后的实存统一落在 `runtime_workspace`、`runtime_paths`、`runtime_env_vals()` 上。因此 `toBuilder()` 只还原 workspace／paths／env_vals／mode 等独立蓝图输入，目录基线继续取当前 Builder 类常量；活资源句柄、运行期动态环境变量与产品自动附加路径自然被剥离。
 - **为什么静态文件读写绝不能经过动态 `Config`**：读写静态蓝图文件（`save(path)` / `load(path)`）或加载全局默认配置（`default()` / `getProviderList()`）是“人与静态蓝图”的交互，和启动一个活 Agent 无关。项目早期曾让 `AgentConfig` 兼任文件编解码（原 OpenLibr 历史基线 `f165504`），导致还没有任何 Agent 时，调用方却必须先构造出一个运行时 `AgentConfig` 再 `toBuilder()` 退回静态输入——这是典型的范畴倒置。
 - **这条二分横向贯穿整个系统**：
   - 上下文层：`AgentContext` 对人（直观的 `persist` + 可直接编辑的 `list[TurnContext]`，`Prompt` 支持直接传字符串、`(文本, 文件列表)` 或 `(文本, 文件列表, 技能名列表)`）；`HarnessSerializer` / `HarnessContext` 对事（把各产品千奇百怪的原生协议、CLI 导入导出、NDJSON 流式格式拦在产品边界内部）。
@@ -38,7 +38,7 @@
 
 | 本体范畴 | 存在方式（它本质上是什么） | 项目中的具象 | 核心不变量 |
 | --- | --- | --- | --- |
-| **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、操作自由无副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；统一同名 callable + 私有存储；单向经 `build()` 跨越到运行实存 |
+| **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、操作自由无副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；实例输入使用同名 callable + 私有存储，目录基线使用公开类常量；单向经 `build()` 跨越到运行实存 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（含 `EnvConfig` / `HarnessConfig` / `ProviderConfig` / 选定 `ModelSpec`） | 唯一运行配置管理者；`EnvConfig` 区分干净用户配置字段与 `runtime_*` 运行态（含运行期动态环境变量）以保证 `toBuilder()` 1:1 还原；不受后续静态文件变更追改 |
 | **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其不可分割的执行肢体 | `Agent` + `Harness` + `Execution`（`agent.exe`） | 三者生命周期严格同构（同生共死，支持 `with` 上下文管理）；**主体的连续产品体验优先于底层机制的离散实现** |
 | **④ 独立记录与事实载体（Independent Record）** | 脱离单次执行主体而独立存续的对话与运行结果 | `AgentContext`、`AgentResult`（`AgentResultStatus`） | 归属调用方，**不随 `Agent` 消亡**；追求绝对保真，不留影子副本 |
@@ -51,7 +51,7 @@
    以执行环境为例：Linux 下 `bwrap` 每次执行命令都会起一个短命子进程，跑完即销毁，但这只是**操作系统层面的实现策略**；对使用者而言，一个存活的 `Agent` 必须拥有连贯的、可跨 `run` 维护动态环境变量的执行环境（由 `agent.cfg.env` 统一维护），以及随主体常驻的无配置进程门面 `agent.exe`（负责流式管道、取消与回收），这是**产品体验层面的本体连续性**。不能因为 `bwrap` 不常驻，就把 `Execution` 削成按单次 `run` 反复新建销毁的临时对象，也不能让 `Execution` 私藏一份平行于 `EnvConfig` 的环境变量副本。
 
 2. **跨范畴对象坚决不硬绑组合关系**：
-   - `AgentContext` 属于范畴 ④（归调用方通过 `AgentContext()` 直接创建并所有），与 `Agent` 只是依赖与运行期临时借用关系，`Agent.close()` 绝不删除或作废上下文及其磁盘文件；目录存取（`save(directory)` / `load(id, directory)` / `listContexts(directory)`）直接归 `AgentContext` 自身提供且显式传入目录路径，调用方无需先构造活体 `Agent` 即可列出或加载历史对话。
+   - `AgentContext` 属于范畴 ④（归调用方通过 `AgentContext()` 直接创建并所有），与 `Agent` 只是依赖与运行期临时借用关系，`Agent.close()` 绝不删除或作废上下文及其磁盘文件；目录存取直接归 `AgentContext` 自身提供。省略目录时直接读取 `EnvConfigBuilder.HOME_CONTEXTS`，不实例化 Builder、不保存目录状态；显式目录仍可覆盖。
    - `HarnessFactory` 属于范畴 ⑤（构造期媒介），完成校验与产品族创建后即退场，既不写入 `AgentConfig`，也不挂在 `Agent` 上。
    - `HarnessSerializer` 同样属于范畴 ⑤（无状态双向翻译器），不持有文件句柄或连接，因此不存在“关闭 Serializer”这种伪生命周期。
 
@@ -65,7 +65,7 @@
 一个事实在系统里只能有一份真相源；在别处造出第二份影子状态或缓存，必然引发失步与补丁循环。
 - **运行配置只认 `AgentConfig`**：`Agent`、`Harness`、`Execution` 全部通过同一份 `cfg` 访问配置，连运行期动态环境变量也统一归口 `cfg.env`（`runtime_env_vals()` / `setEnv` / `updateEnv` / `unsetEnv`），`Execution` 不持有任何配置状态，谁也不越级私藏 `EnvConfig`、`ProviderConfig` 或 `ModelSpec`。
 - **单次运行结果只认一份 `AgentResult`，流式观测直出 `TurnContext`**：`Agent.run` / `stream` / `arun` / `astream` 一开头创建唯一的 `AgentResult`（状态为闭合枚举 `AgentResultStatus`，取消空壳 `error_kind`）传给 `Harness.run` 与 `_run` 就地写入，彻底消除过去 `Harness` 自持 `_status/_text/_error` 再拷贝构造结果的平行状态；流式观测直接借由增量 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 以 Turn 完成级实时产出 `TurnContext` 并在末尾交付权威 `AgentResult`，拒绝引入平行于 `TurnContext` 的第二套 `AgentEvent` 体系。`Harness` 只保留自身的生命周期状态 `HarnessState`（`READY / RUNNING / CLOSING / CLOSED / FAULTED`）。
-- **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理（任何可选磁盘 `cache/` 仅作可丢弃加速提示，绝不参与 `validate()` / `build()`），一整套缓存同步复杂度瞬间归零。
+- **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理。`HOME_CACHE`／`cfg.env.home_cache` 只承载可重建的加速提示或产品临时材料；删除内容不改变配置裁决，产品在运行前重建所需目录，运行后尽力清理本次临时材料。沙箱中的产品临时材料按 Agent 使用不同的精确授权目录，不能让一个产品根目录成为多个 Agent 互相可读写的共享授权。
 - **调用方进度不进入执行状态**：AgentRig 记录调用和上下文，不替调用方保存或推进应用进度。
 
 #### 2. 诚实的边界：程序掌确定性，模型掌语义判断
@@ -98,7 +98,7 @@
   - `default(builder)$`（显式读取该产品在本机安装的真实默认配置并同步自身 name；HarnessConfigBuilder 在候选 Builder 上执行，遵循统一覆盖语义，允许覆盖 name/options/model/provider、禁止改写 env，仅在成功后一次性提交，确保所见即所得且失败或越权修改不污染原配置）
   - `getProvidedModelList()$`（产品或安装配置自有模型）
   - `getHarnessOptions()$`（是否支持下游命令工具及所需选项）
-  - `getRequiredPaths(env_vals)$`（产品自身运行所需的原路径白名单，由 `build()` 自动合并进 `EnvConfig.runtime_paths`）
+  - `getRequiredPaths(env_vals, home_cache)$`（sandbox 产品以不可变 `RequiredPath(path, writable, owned)` 声明运行所需的原路径白名单；`owned=True` 显式表示由 `EnvConfig` 独占创建并在关闭时回收，显式环境与 Builder 派生 cache 是全部输入）
   - `createHarness(config)$`（原子创建匹配的 `Harness` 与无状态 `HarnessSerializer`）
 - **显式导出发现**：`AgentConfigBuilder.build()` 不查硬编码映射表，也不扫描私有子模块，而是直接检查 `agentrig.harness.__all__` 中明确导出的 `HarnessFactory` 具体子类并按 `name` 精确匹配，缺失或重名直接失败。
 - **红线**：`HarnessConfig` 只存 `(name, options)` 纯值；Factory 不写入 `AgentConfig`，也不由 `Agent` 长期持有。
@@ -109,14 +109,15 @@
 
 - **守卫的边界**：范畴 ①（`AgentConfigBuilder` 族）与范畴 ②（`AgentConfig`）之间的转换与精确回程。
 - **解决的张力**：同时兑现“对人（静态清晰、随便拼、高级覆盖低级、管文件发版）”与“对事（`build()` 瞬间锁定边界、管理真实资源）”。
-- **ConfigBuilder 统一规范**：目标 Config 所需的每一个静态字段，对应 Builder 都提供同名 callable 方法（无参读取、传参写入并返回根 Builder）以及对应的私有存储成员，保证整套静态配置面具备同一套直觉：
-  - `env.home(value)` / `env.workspace(value)` / `env.paths(value)` / `env.env_vals(value)` / `env.mode(value)` ↔ `-_home` / `-_workspace` / `-_paths` / `-_env_vals` / `-_mode`
+- **ConfigBuilder 统一规范**：实例配置字段对应同名 callable（无参读取、传参写入并返回根 Builder）和私有存储。目录基线是受控例外，不属于蓝图输入：
+  - `EnvConfigBuilder.HOME` / `HOME_CONTEXTS` / `HOME_CACHE`（公开类常量，统一决定构建和默认持久化目录）
+  - `env.workspace(value)` / `env.paths(value)` / `env.env_vals(value)` / `env.mode(value)` ↔ `-_workspace` / `-_paths` / `-_env_vals` / `-_mode`
   - `provider.providers(value)` ↔ `-_providers`
   - `harness.name(value)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 支持产品名或导出 Factory 类；`harness.default(target)` 通过候选 Builder 原子导入本机产品默认配置）
   - 根 `model(value)` ↔ `-_model`
-- **构建瞬间定界**：子 Builder 不各自提供 `build()`；纯值校验、Factory 解析、`Factory.validate(builder)`、`Factory.getRequiredPaths(env_vals)` 自动合并与不可变冻结，全部在根 `AgentConfigBuilder.build()` 一次完成。
-- **精确回程（`toBuilder()`）**：依靠 `EnvConfig` 上干净的用户配置字段（`home` / `workspace` / `paths` / `env_vals` / `mode`）与运行期生效状态（`runtime_workspace` / `runtime_paths` / `runtime_env_vals()`）严格分离，`AgentConfig.toBuilder()` 直接 1:1 还原这五个干净字段，自然剥离活目录句柄、已解析 Factory、运行期动态环境变量及上一个产品的自动附加路径。
-- **全局默认库与蓝图文件解耦**：`AgentConfigBuilder.default()` / `getProviderList(home=None)` 只读 `~/.agents/agentrig/config.json` 中的全局静态资源；而 `builder.save(path)` / `AgentConfigBuilder.load(path)` 面向任意指定文件路径，完整序列化与还原整棵 Builder 蓝图（含 `env`、`harness`、`provider`、`model` 全部静态字段），互不缠绕。
+- **构建瞬间定界**：子 Builder 不各自提供 `build()`；纯值校验、Factory 解析、`Factory.validate(builder)`、sandbox 下 `Factory.getRequiredPaths(env_vals, home_cache)` 的 `RequiredPath` 资源声明、owned 资源物化、授权合并与不可变冻结，全部在根 `AgentConfigBuilder.build()` 一次完成；host 不运行沙箱专用路径发现。
+- **精确回程（`toBuilder()`）**：依靠 `EnvConfig` 上冻结的三个目录值、其余用户配置与 `runtime_*` 生效状态严格分离，`AgentConfig.toBuilder()` 还原独立输入 `workspace` / `paths` / `env_vals` / `mode`，新配置的三个目录继续取当前 Builder 类常量，自然剥离活目录句柄、已解析 Factory、运行期动态环境变量及上一个产品的自动附加路径。
+- **全局默认库与蓝图文件解耦**：`AgentConfigBuilder.default()` / `getProviderList()` 只从 `EnvConfigBuilder.HOME` 读取全局静态资源；而 `builder.save(path)` / `AgentConfigBuilder.load(path)` 面向任意指定文件路径，完整序列化与还原整棵 Builder 蓝图（`env` 只含 workspace／paths／env_vals／mode），互不缠绕。
 - **无状态静态探测**：`ProviderConfigBuilder.getProvidedModelList(spec)` 与 `verified(spec, model=None)` 为静态方法，直接接收已校验的 `ProviderSpec` 值对象，无需拆包凭据，也无需已绑定或已保存的 Builder 实例即可测网关与拉候选。
 - **探测服从执行边界**：host 配置阶段可以执行有界产品探测；sandbox Builder 不在构建期直接启动产品进程，无法静态确认的版本与产品目录信息延后到 `Execution` 隔离内核实，或由调用方显式提供，不能用“清空环境变量”冒充文件系统隔离。
 
@@ -144,7 +145,7 @@
 - **守卫的边界**：范畴 ③ 的常驻行动肢体（`agent.exe`），向上兑现连贯的进程控制与流式管道能力，向下封装离散的 OS 子进程与 `bwrap` 隔离细节，且严格不持有配置状态。
 - **结构落点**：`Exec` 层收口为与 `Agent` 生命周期同构的 `Execution(cfg)` 和不可变值对象 `ExecutionResult`：
   - 不持有任何环境变量或路径副本，每次 `execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None)` 实时读取 `cfg.env.runtime_workspace`、`cfg.env.runtime_paths` 与 `cfg.env.runtime_env_vals()`，并支持单条命令局部 `env` 覆盖（如 OpenCode 含 `apiKey` 的 `OPENCODE_CONFIG_CONTENT`）与边读管道边回调；
-  - `cancel()` 终止当前活动进程组并置位取消标记，每次新调用开始前由 `resetCancellation()` 复位，`Agent.close()` 时统一回收。
+  - `cancel()` 终止当前活动进程组并置位取消标记，扩展 Harness 通过 `cancellationRequested()`／`waitForCancellation(timeout=None)` 协作结束自身阻塞；每次新调用开始前由 `resetCancellation()` 复位，`Agent.close()` 时统一回收。
 
 ---
 

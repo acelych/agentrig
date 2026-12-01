@@ -35,6 +35,7 @@ CONTRACT_METHODS: dict[str, frozenset[str]] = {
 CLASS_NAME = re.compile(r"^_?[A-Z][A-Za-z0-9]*$")
 METHOD_NAME = re.compile(r"^_?[a-z][A-Za-z0-9]*$")
 FIELD_NAME = re.compile(r"^_?[a-z][a-z0-9_]*$")
+CONSTANT_NAME = re.compile(r"^_?[A-Z][A-Z0-9_]*$")
 
 
 def is_dunder(name: str) -> bool:
@@ -112,6 +113,43 @@ def is_dataclass(node: ast.ClassDef) -> bool:
 
 def has_behavior(node: ast.ClassDef) -> bool:
     return bool(class_methods(node))
+
+
+def enclosing_class(
+    node: ast.AST, parents: dict[ast.AST, ast.AST],
+) -> ast.ClassDef | None:
+    current = parents.get(node)
+    while current is not None:
+        if isinstance(current, ast.ClassDef):
+            return current
+        current = parents.get(current)
+    return None
+
+
+def declared_class_constants(node: ast.ClassDef) -> set[str]:
+    constants: set[str] = set()
+    for child in node.body:
+        if isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+            if CONSTANT_NAME.match(child.target.id):
+                constants.add(child.target.id)
+        elif isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name) and CONSTANT_NAME.match(target.id):
+                    constants.add(target.id)
+    return constants
+
+
+def is_declared_class_constant_target(
+    target: ast.AST, parents: dict[ast.AST, ast.AST],
+) -> bool:
+    if not (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "cls"
+    ):
+        return False
+    owner = enclosing_class(target, parents)
+    return owner is not None and target.attr in declared_class_constants(owner)
 
 
 def enclosing_function(
@@ -307,6 +345,8 @@ def collect_violations(
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     if is_declared_method_replacement(node, target, parents):
+                        continue
+                    if is_declared_class_constant_target(target, parents):
                         continue
                     for name in field_targets(target):
                         if not is_dunder(name) and not FIELD_NAME.match(name):

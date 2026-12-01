@@ -54,6 +54,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from agentrig import (  # noqa: E402
     AgentConfigBuilder,
+    EnvConfigBuilder,
     ApiFormat,
     ModelSpec,
     ProviderConfigBuilder,
@@ -147,26 +148,11 @@ class ConfigManager:
     """Interactive controller for AgentRig global config.json."""
 
     def __init__(self, root: Path | None) -> None:
-        self.root = root
-        self.directory = Path(root) if root is not None else AgentConfigBuilder().env.home()
+        self.directory = EnvConfigBuilder.home(root) if root is not None else EnvConfigBuilder.home()
         self.config_file = self.directory / AgentConfigBuilder.CONFIG_FILENAME
 
     def _load_builder(self) -> AgentConfigBuilder:
-        if self.root is None:
-            return AgentConfigBuilder.default()
-        providers = AgentConfigBuilder.getProviderList(self.directory)
-        raw_doc = json.loads(self.config_file.read_bytes().decode("utf-8"))
-        builder = AgentConfigBuilder().env.home(self.directory).provider.providers(providers)
-        if "default_harness" in raw_doc:
-            value = raw_doc["default_harness"]
-            builder.harness.name("native" if value is None else value)
-        if "default_model" in raw_doc:
-            value = raw_doc["default_model"]
-            builder.model(None if value is None else ModelSpec.fromJson(value))
-        if "default_options" in raw_doc:
-            value = raw_doc["default_options"]
-            builder.harness.options({} if value is None else value)
-        return builder
+        return AgentConfigBuilder.default()
 
     def _write_document(self, document: dict) -> None:
         if self.config_file.is_symlink() or self.config_file.is_dir():
@@ -209,7 +195,6 @@ class ConfigManager:
     def apply_patch(self, builder: AgentConfigBuilder | None, patch: dict) -> AgentConfigBuilder | None:
         try:
             candidate = AgentConfigBuilder(builder) if builder is not None else AgentConfigBuilder()
-            candidate.env.home(self.directory)
             if "provider_config" in patch:
                 providers = candidate.provider.providers()
                 for name, entry in patch["provider_config"].items():

@@ -46,8 +46,11 @@ class ProductHarness(Harness):
 
 @pytest.fixture
 def setup(tmp_path):
+    home = tmp_path / "home"
+    env = EnvConfig(tmp_path, home=home, home_contexts=home / "contexts",
+                    home_cache=home / "cache")
     cfg = AgentConfig._create(harness=HarnessConfig("test"),
-                              provider_config=ProviderConfig(), env=EnvConfig(tmp_path), model=None)
+                              provider_config=ProviderConfig(), env=env, model=None)
     return cfg, Execution(cfg), AgentContext()
 
 
@@ -100,6 +103,19 @@ def test_missing_terminal_status_is_failure(setup):
     cfg, execution, context = setup
     result = ProductHarness(cfg, lambda *args: None).run(execution, context, AgentResult())
     assert result.status == "failed" and "terminal" in result.error
+
+
+def test_execution_exposes_cancellation_signal(setup):
+    _, execution, _ = setup
+    assert not execution.cancellationRequested()
+    assert not execution.waitForCancellation(0)
+    execution.cancel()
+    assert execution.cancellationRequested()
+    assert execution.waitForCancellation(0)
+    execution.resetCancellation()
+    assert not execution.cancellationRequested()
+    with pytest.raises(ValueError, match="nonnegative"):
+        execution.waitForCancellation(-1)
 
 
 def test_unsupported_projection_and_token_usage(setup):

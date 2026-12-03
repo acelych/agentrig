@@ -298,7 +298,7 @@ async def run_async(agent, ctx):
 #### 中断取消与安全关闭
 
 - **中断运行**：在另一个线程调用 `agent.cancel()`（或在异步任务中取消 `arun`/`astream`），常驻 `agent.exe` 请求终止当前活动进程；已产生的部分轮次保留在 `ctx.turns` 中。需要结果时继续消费流并检查实际 `AgentResult.status`；下一次调用会复位取消标记。
-- **互斥保护**：同一个 `Agent` 实例或同一个 `AgentContext` 都不允许重叠运行；`Agent` 运行中再次调用 `run`/`stream`/`arun`/`astream`、`close()` 或 `tokenUsage()` 会立即抛出 `RuntimeError`；上下文正在被任意 `Agent` 运行时调用 `ctx.save(directory)` 同样抛出 `RuntimeError`。
+- **互斥保护**：同一个 `Agent` 实例不允许重叠运行；`Agent` 运行中再次调用 `run`/`stream`/`arun`/`astream`、`close()` 或 `tokenUsage()` 会立即抛出 `RuntimeError`。`AgentContext` 不内置运行锁，同一实例的并发编辑、运行或保存由调用方协调。
 - **前置校验不污染上下文**：`run`/`stream`/`arun`/`astream` 会在追加新 `Prompt` 之前先完成结构校验与 `Serializer.serialize` 投影检查；若文件缺失、技能未注册或当前产品不支持上下文结构（`UNSUPPORTED`），`ctx.turns` 保持原样不变（`result.added_turn_ids == ()`），你可以直接修正输入或切换产品重试。
 - **隔离边界**：沙箱仅执行**原路径白名单隔离，不做虚拟路径映射**，因此沙箱内看到的路径与宿主机原路径完全一致。
 - **可重试关闭**：`with` 退出或显式 `agent.close()` 依次关闭 `Harness`、常驻 `agent.exe` 并清理自有临时工作区；如果中途释放失败，异常向外传播并保留剩余句柄（`__exit__` 不吞异常），禁止新调用但允许再次 `agent.close()` 重试，全部释放成功后幂等。

@@ -25,9 +25,7 @@ INITIALIZING_METHODS = frozenset({"__init__", "__post_init__"})
 # classes and cannot follow the project's lowerCamel rule.  Keep the allowlist
 # explicit and scoped to the owning class so a new internal snake_case method
 # is still reported.
-EXTERNAL_OVERRIDE_METHODS: dict[str, frozenset[str]] = {
-    "_NoRedirect": frozenset({"redirect_request"}),
-}
+EXTERNAL_OVERRIDE_METHODS: dict[str, frozenset[str]] = {}
 CONTRACT_METHODS: dict[str, frozenset[str]] = {
     "EnvConfig": frozenset({"runtime_env_vals"}),
 }
@@ -327,8 +325,13 @@ def collect_violations(
                 continue
 
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if isinstance(parents.get(node), ast.ClassDef):
-                    owner = parents[node].name
+                owner_node = parents.get(node)
+                if isinstance(owner_node, ast.Module):
+                    violations.add(
+                        (file_name, "<module>", "module-function", node.name)
+                    )
+                elif isinstance(owner_node, ast.ClassDef):
+                    owner = owner_node.name
                     if is_dunder(node.name) or has_property_decorator(node):
                         continue
                     if node.name in EXTERNAL_OVERRIDE_METHODS.get(owner, frozenset()):
@@ -391,6 +394,19 @@ def test_new_naming_violation_fails(tmp_path: Path) -> None:
         "    pass\n",
     )
     assert ("src/package/module.py", "<module>", "class-name", "bad_name") in violations
+
+
+def test_module_function_fails(tmp_path: Path) -> None:
+    violations = scan_fixture(
+        tmp_path,
+        "def helper():\n"
+        "    pass\n\n"
+        "class Worker:\n"
+        "    def run(self): pass\n",
+    )
+    assert violations == {
+        ("src/package/module.py", "<module>", "module-function", "helper"),
+    }
 
 
 def test_runtime_env_contract_allowance_is_narrow(tmp_path: Path) -> None:

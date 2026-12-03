@@ -4,11 +4,11 @@ classDiagram
         +Agent(builder)
         +cfg : AgentConfig
         +exe : Execution
-        -harness : Harness
-        -run_lock : Lock
-        -cancel_lock : Lock
-        -closed : bool
-        -closing : bool
+        -_harness : Harness
+        -_run_lock : Lock
+        -_cancel_lock : Lock
+        -_closed : bool
+        -_closing : bool
         +__enter__() Agent
         +__exit__(exc_type, exc_val, exc_tb) bool
         +run(context, prompt) AgentResult
@@ -39,6 +39,7 @@ classDiagram
             +context_id : String
             +added_turn_ids : Tuple~String~
             +turns : int
+            +started : bool
             +markRunning() AgentResult
             +appendText(text) AgentResult
             +addArtifact(name, path) AgentResult
@@ -90,6 +91,7 @@ classDiagram
             +mode : String
             -_runtime_env_vals : Dict~String,String~
             -_env_lock : Lock
+            -_closed : bool
             +runtime_env_vals() Mapping~String,String~
             +setEnv(key, value)
             +updateEnv(values)
@@ -119,9 +121,7 @@ classDiagram
             +revision : int
             +persist : PersistContext
             +turns : List~TurnContext~
-            -run_lock : Lock
-            +AgentContext()
-            +setRevision(value)
+            +AgentContext(*, persist=None, turns=None)
             +validate()
             +defaultDirectory() Path$
             +save(directory=None)
@@ -133,6 +133,7 @@ classDiagram
         class PersistContext {
             +system : SystemContext
             +project : ProjectContext
+            +validate()
             +toJson() Mapping
             +fromJson(value) PersistContext$
         }
@@ -140,20 +141,25 @@ classDiagram
             +meta : String
             +tools : String
             +skills : Mapping&lt;String, Tuple&lt;String, Path&gt;&gt;
+            +path(value) Path$
+            +validateKeys(value, keys)$
+            +validate()
             +toJson() Mapping
             +fromJson(value) SystemContext$
         }
         class ProjectContext {
             +texts : List~String~
             +files : List~Path~
-            +ProjectContext()
+            +ProjectContext(texts=None, files=None)
+            +validate()
             +toJson() Mapping
             +fromJson(value) ProjectContext$
         }
         class TurnContext {
             <<abstract>>
             +id : String
-            +toJson() Mapping
+            +validate()*
+            +toJson() Mapping*
             +fromJson(value) TurnContext$
         }
         class Prompt {
@@ -247,6 +253,7 @@ classDiagram
             +name : String
             +request : Mapping
             +response : Mapping
+            +validateJsonValue(value)$
         }
     }
     namespace Construction {
@@ -265,14 +272,14 @@ classDiagram
             +build() AgentConfig
         }
         class ProviderConfigBuilder {
-            -root : AgentConfigBuilder
+            +root : AgentConfigBuilder
             -_providers : Dict~String,ProviderSpec~
             +providers(value)
             +getProvidedModelList(spec) Tuple~ModelSpec~$
             +verified(spec, model=None) bool$
         }
         class EnvConfigBuilder {
-            -root : AgentConfigBuilder
+            +root : AgentConfigBuilder
             +HOME : Path$
             +HOME_CONTEXTS : Path$
             +HOME_CACHE : Path$
@@ -287,7 +294,7 @@ classDiagram
             +mode(value)
         }
         class HarnessConfigBuilder {
-            -root : AgentConfigBuilder
+            +root : AgentConfigBuilder
             -_name : String
             -_options : Dict~String,Object~
             +name(value)
@@ -298,6 +305,7 @@ classDiagram
     namespace HarnessContracts {
         class RequiredPath {
             <<value object>>
+            +RequiredPath(path, writable=False, owned=False)
             +path : Path
             +writable : bool
             +owned : bool
@@ -305,17 +313,18 @@ classDiagram
         class HarnessFactory {
             <<abstract factory>>
             +name : String$
-            +validate(builder)$
-            +default(builder)$
+            +validate(builder)$*
+            +default(builder)$*
             +getProvidedModelList() Tuple~ModelSpec~$
             +getHarnessOptions() Optional~Mapping~$
-            #_getPosixRuntimePaths(executable) Tuple~RequiredPath~$
+            +getPosixRuntimePaths(executable) Tuple~RequiredPath~$
             +getRequiredPaths(env_vals, home_cache) Tuple~RequiredPath~$
-            +createHarness(config) Harness$
+            +createHarness(config) Harness$*
         }
         class Harness {
             <<abstract>>
-            -cfg : AgentConfig
+            +cfg : AgentConfig
+            -_run_lock : Lock
             +state : HarnessState
             +serializer : HarnessSerializer
 
@@ -344,24 +353,53 @@ classDiagram
         }
     }
     namespace OpenCodeProduct {
-        class OpenCodeHarnessFactory
+        class OpenCodeHarnessFactory {
+            +VERSION_PATTERN : Pattern$
+            +executable(env_vals) Optional~Path~$
+        }
         class OpenCodeSerializer
-        class OpenCodeContext
+        class OpenCodeContext {
+            +document : Mapping
+            +message : Optional~String~
+            +system : String
+            +workspace : Path
+            +session_id : String
+            +existing_ids : Set~String~
+            +consumed : Set~Tuple~
+            +event_error : bool
+            +readExport(document)
+            +readEvent(line)
+        }
         class OpenCodeHarness
     }
     namespace NativeProduct {
         class NativeHarnessFactory
-        class NativeSerializer
-        class NativeContext
-        class NativeHarness
+        class NativeSerializer {
+            +parseStrictJson(text) Object$
+            +parseToolArguments(arguments) Mapping$
+            +validateRunCommand(arguments) Mapping$
+            +partialAssistantMessage(body) Optional~Mapping~$
+            +parseCompletion(body) Mapping$
+        }
+        class NativeContext {
+            +messages : List~Mapping~
+            +boundary : int
+            +cursor : int
+        }
+        class NativeHarness {
+            +RUN_COMMAND : String$
+            +KNOWN_TOOLS : Tuple~String~$
+            +DEFINITIONS : Mapping$
+            +definitions(allowed) List~Mapping~$
+        }
     }
     namespace Exec {
         class Execution {
-            -cfg : AgentConfig
-            -active_process : Optional~Popen~
-            -cancel_requested : Event
-            -process_lock : Lock
-            -closed : bool
+            +cfg : AgentConfig
+            -_active_process : Optional~Popen~
+            -_cancel_requested : Event
+            -_process_lock : Lock
+            -_closed : bool
             +Execution(cfg)
             +execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None) ExecutionResult
             +cancel()
@@ -441,7 +479,6 @@ classDiagram
     HarnessSerializer ..> TurnContext : deserialize 增量译出
     HarnessSerializer ..> HarnessContext : creates／consumes
     OpenCodeHarnessFactory --|> HarnessFactory
-    note for OpenCodeHarnessFactory "sandbox 为每个 Agent 声明唯一 cache 精确授权"
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates
     OpenCodeHarnessFactory ..> OpenCodeSerializer : creates
     OpenCodeSerializer ..> OpenCodeContext : creates

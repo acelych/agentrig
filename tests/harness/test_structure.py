@@ -12,9 +12,8 @@ import pytest
 from agentrig.harness.base import Harness, HarnessFactory, HarnessState, RequiredPath
 from agentrig.harness.serializer import HarnessContext, HarnessSerializer
 
-pytestmark = pytest.mark.unit
 
-
+@pytest.mark.unit
 def test_configuration_modules_are_split_by_responsibility():
     import importlib
 
@@ -27,6 +26,7 @@ def test_configuration_modules_are_split_by_responsibility():
             importlib.import_module(removed)
 
 
+@pytest.mark.unit
 def test_abstract_contracts_and_factory_defaults():
     assert isabstract(Harness)
     assert Harness.__abstractmethods__ == {"_run"}
@@ -41,8 +41,7 @@ def test_abstract_contracts_and_factory_defaults():
     assert {state.name for state in HarnessState} == {"READY", "RUNNING", "CLOSING", "CLOSED", "FAULTED"}
     for name in ("prepare", "default", "listModels", "complete", "fail", "cancel", "runner", "context", "status", "text", "error", "artifacts"):
         assert not hasattr(Harness, name)
-
-
+@pytest.mark.unit
 def test_shared_posix_paths_resolve_links_and_include_system_dependencies(tmp_path):
     target_dir = tmp_path / "product"
     target_dir.mkdir()
@@ -50,7 +49,7 @@ def test_shared_posix_paths_resolve_links_and_include_system_dependencies(tmp_pa
     target.touch()
     link = tmp_path / "link"
     link.symlink_to(target)
-    paths = HarnessFactory._getPosixRuntimePaths(link)
+    paths = HarnessFactory.getPosixRuntimePaths(link)
     assert all(not item.writable and not item.owned for item in paths)
     assert {RequiredPath(link), RequiredPath(target)} <= set(paths)
     assert RequiredPath(target_dir) not in paths
@@ -64,6 +63,7 @@ def test_shared_posix_paths_resolve_links_and_include_system_dependencies(tmp_pa
         assert RequiredPath(system_ca) in paths
 
 
+@pytest.mark.unit
 def test_shared_posix_paths_ignore_host_tls_environment(tmp_path, monkeypatch):
     executable = tmp_path / "binary"
     executable.touch()
@@ -73,19 +73,21 @@ def test_shared_posix_paths_ignore_host_tls_environment(tmp_path, monkeypatch):
     certificate.write_text("secret", encoding="utf-8")
     monkeypatch.setenv("SSL_CERT_DIR", str(contexts))
     monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
-    paths = HarnessFactory._getPosixRuntimePaths(executable)
+    paths = HarnessFactory.getPosixRuntimePaths(executable)
     assert RequiredPath(contexts) not in paths
     assert RequiredPath(certificate) not in paths
 
 
+@pytest.mark.unit
 def test_native_uses_shared_posix_paths_and_python_resources(tmp_path):
     from agentrig.harness.native.runtime import NativeHarnessFactory
     paths = NativeHarnessFactory.getRequiredPaths({}, tmp_path)
-    assert set(HarnessFactory._getPosixRuntimePaths(Path(sys.executable))) <= set(paths)
+    assert set(HarnessFactory.getPosixRuntimePaths(Path(sys.executable))) <= set(paths)
     assert any(item.path.name == "transport.py" and not item.writable for item in paths)
     assert len(paths) == len(set(paths))
 
 
+@pytest.mark.unit
 def test_required_path_validates_explicit_ownership(tmp_path):
     path = (tmp_path / "cache").absolute()
     assert RequiredPath(path, True, True).owned
@@ -95,6 +97,7 @@ def test_required_path_validates_explicit_ownership(tmp_path):
         RequiredPath(path, False, True)
 
 
+@pytest.mark.unit
 def test_removed_configuration_entry_points_are_absent():
     import agentrig
     import agentrig.utils as utils
@@ -127,6 +130,7 @@ def module_imports(path, root):
             yield resolve_name(name, package) if node.level else name
 
 
+@pytest.mark.unit
 def test_upstream_dependencies_and_construction_boundary():
     root = Path(__file__).resolve().parents[2] / "agentrig"
     for file in root.rglob("*.py"):
@@ -142,9 +146,10 @@ def test_upstream_dependencies_and_construction_boundary():
     assert not any(name.startswith("agentrig.harness.entry") for name in dependencies)
 
 
+@pytest.mark.unit
 def test_execution_facilities_do_not_import_entries_or_harness():
     package = Path(__file__).resolve().parents[2] / "agentrig"
-    assert (package / "harness" / "entry" / "opencode.py").is_file()
+    assert (package / "harness" / "entry" / "opencode" / "__init__.py").is_file()
     for file in (package / "exec").glob("*.py"):
         dependencies = set(module_imports(file, package))
         assert not any(name == "agentrig" or name == "agentrig.harness" or name.startswith("agentrig.harness.") for name in dependencies), file

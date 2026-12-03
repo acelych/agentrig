@@ -1,4 +1,4 @@
-"""Native projection and incremental history translation."""
+"""Native API-format projection and response translation."""
 
 import json
 import pytest
@@ -28,19 +28,22 @@ def test_skills_and_files_use_workspace_and_reject_unknown(tmp_path):
         serializer.serialize(context, tmp_path)
 
 
-def test_incremental_translation_and_command_replay(tmp_path):
+def test_stateless_translation_and_command_replay(tmp_path):
     serializer = NativeSerializer()
     context = AgentContext(turns=[Prompt("work")])
     native = serializer.serialize(context, tmp_path)
+    assert vars(native).keys() == {"messages"}
     native.messages.append({"role": "assistant", "reasoning_content": "thinking", "content": "working",
         "tool_calls": [{"id": "c", "type": "function", "function": {"name": "run_command",
             "arguments": json.dumps({"argv": ["printf", "a b"], "input": "data"})}}]})
     first = serializer.deserialize(native)
     assert [type(t) for t in first] == [Reasoning, Answer]
-    assert serializer.deserialize(native) == []
+    assert [type(t) for t in serializer.deserialize(native)] == [Reasoning, Answer]
     native.messages.append({"role": "tool", "tool_call_id": "c", "content": json.dumps(
         {"returncode": 3, "stdout": "out", "stderr": "err"})})
-    tool, = serializer.deserialize(native)
+    translated = serializer.deserialize(native)
+    assert [type(turn) for turn in translated] == [Reasoning, Answer, BashToolCall]
+    tool = translated[-1]
     assert isinstance(tool, BashToolCall)
     assert (tool.command, tool.input, tool.exit_code, tool.stdout, tool.stderr, tool.status) == (
         "printf 'a b'", "data", 3, "out", "err", ToolStatus.SUCCEEDED)
@@ -48,7 +51,7 @@ def test_incremental_translation_and_command_replay(tmp_path):
     replay = serializer.serialize(AgentContext(turns=[Prompt("work"), *first, tool]), tmp_path)
     assert json.loads(replay.messages[2]["tool_calls"][0]["function"]["arguments"]) == {
         "argv": ["printf", "a b"], "input": "data"}
-    assert serializer.deserialize(native) == []
+    assert [type(turn) for turn in serializer.deserialize(native)] == [Reasoning, Answer, BashToolCall]
 
 
 def test_unsupported_turn_and_missing_file_fail(tmp_path):

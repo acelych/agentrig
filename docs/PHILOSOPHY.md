@@ -64,7 +64,7 @@
 #### 1. 唯一真相，零平行状态（拒绝伪本体）
 一个事实在系统里只能有一份真相源；在别处造出第二份影子状态或缓存，必然引发失步与补丁循环。
 - **运行配置只认 `AgentConfig`**：`Agent`、`Harness`、`Execution` 全部通过同一份 `cfg` 访问配置，连运行期动态环境变量也统一归口 `cfg.env`（`runtime_env_vals()` / `setEnv` / `updateEnv` / `unsetEnv`），`Execution` 不持有任何配置状态，谁也不越级私藏 `EnvConfig`、`ProviderConfig` 或 `ModelSpec`。
-- **单次运行结果只认一份 `AgentResult`，流式观测直出 `TurnContext`**：`Agent.run` / `stream` / `arun` / `astream` 一开头创建唯一的 `AgentResult`（状态为闭合枚举 `AgentResultStatus`，取消空壳 `error_kind`）传给 `Harness.run` 与 `_run` 就地写入，彻底消除过去 `Harness` 自持 `_status/_text/_error` 再拷贝构造结果的平行状态；流式观测直接借由增量 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 以 Turn 完成级实时产出 `TurnContext` 并在末尾交付权威 `AgentResult`，拒绝引入平行于 `TurnContext` 的第二套 `AgentEvent` 体系。`Harness` 只保留自身的生命周期状态 `HarnessState`（`READY / RUNNING / CLOSING / CLOSED / FAULTED`）。
+- **单次运行结果只认一份 `AgentResult`，流式观测直出 `TurnContext`**：`Agent.run` / `stream` / `arun` / `astream` 一开头创建唯一的 `AgentResult`（状态为闭合枚举 `AgentResultStatus`，取消空壳 `error_kind`）传给 `Harness.run` 与 `_run` 就地写入，彻底消除过去 `Harness` 自持 `_status/_text/_error` 再拷贝构造结果的平行状态；流式观测直接借由 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 以 Turn 完成级实时产出 `TurnContext` 并在末尾交付权威 `AgentResult`，产品可增量消费长生命周期原生上下文，也可翻译一次性响应投影，拒绝引入平行于 `TurnContext` 的第二套 `AgentEvent` 体系。`Harness` 只保留自身的生命周期状态 `HarnessState`（`READY / RUNNING / CLOSING / CLOSED / FAULTED`）。
 - **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理。`HOME_CACHE`／`cfg.env.home_cache` 只承载可重建的加速提示或产品临时材料；删除内容不改变配置裁决，产品在运行前重建所需目录，运行后尽力清理本次临时材料。沙箱中的产品临时材料按 Agent 使用不同的精确授权目录，不能让一个产品根目录成为多个 Agent 互相可读写的共享授权。
 - **调用方进度不进入执行状态**：AgentRig 记录调用和上下文，不替调用方保存或推进应用进度。
 
@@ -123,13 +123,13 @@
 
 ---
 
-### 2.3 模板方法（Template Method）+ 增量无状态双向适配器（Adapter）
+### 2.3 模板方法（Template Method）+ 无状态双向适配器（Adapter）
 
-- **守卫的边界**：范畴 ③（`Harness`）调度范畴 ⑤（`HarnessSerializer`）完成范畴 ④（`AgentContext`）与产品私有上下文的双向投影及增量译出。
+- **守卫的边界**：范畴 ③（`Harness`）调度范畴 ⑤（`HarnessSerializer`）完成范畴 ④（`AgentContext`）与产品私有上下文的双向投影及响应译出。
 - **解决的张力**：OpenCode（`import` → `run --format json` → `export` CLI）与 Native（`python -I transport.py` + `run_command` 循环）执行机制迥异，但外部同步、流式与异步运行契约必须一致。
 - **结构落点**：
-  - `Harness.run(execution, context, result, on_turn=None)` 作为模板方法，固定串联状态校验 → `serializer.serialize(context, cfg.env.runtime_workspace)` → 子类唯一的受保护钩子 `#_run(execution, productContext, result, on_turn=None)` → `finally` 兜底幂等 `serializer.deserialize(productContext)` → 终态收口。
-  - `HarnessSerializer` 是无状态双向适配器，`deserialize(source) -> list[TurnContext]` 按游标增量译出新增 turn，天然统一同步 `run` 与流式 `stream`/`astream`（零平行事件类），也被 `Agent.tokenUsage()` 直接复用，确保“发送给模型的上下文”与“统计的 token 口径”严格一致。
+  - `Harness.run(execution, context, result, on_turn=None)` 作为模板方法，固定串联状态校验 → `serializer.serialize(context, cfg.env.runtime_workspace)` → 子类唯一的受保护钩子 `#_run(execution, productContext, result, on_turn=None)` → 终态收口。具体 Harness 在实际原生输出边界调用 `serializer.deserialize(source)`，不由基类假设所有产品 Context 都持有消费游标。
+  - `HarnessSerializer` 是无状态双向适配器，`deserialize(source) -> list[TurnContext]` 直接译出 turn：OpenCodeContext 以已消费 part 标识支持增量调用，NativeContext 则是只含 OpenAI-compatible messages 的单次请求或响应投影。该合同统一同步 `run` 与流式 `stream`/`astream`（零平行事件类），也被 `Agent.tokenUsage()` 直接复用，确保“发送给模型的上下文”与“统计的 token 口径”严格一致。
 
 ---
 
@@ -164,7 +164,7 @@
 | --- | --- | --- |
 | **全局注册表 / Service Locator**（`HarnessProducts` / `implementations` 注入） | 把静态发现中心化并硬编码，将执行类型泄漏到下游配置与应用层 | `agentrig.harness.__all__` 显式导出 + `Factory.name` 精确解析 |
 | **运行期发现 + 磁盘缓存失效机**（`ModelConfig` / `models.json`） | 捏造了一个既非静态蓝图又无法保证符合外部现实的**伪本体** | 构建前静态直查（`ProviderConfigBuilder` / `HarnessFactory`），构造期固定 `ModelSpec` |
-| **平行结果字段 + 平行事件类**（`Harness._status` / `AgentEvent` / `AgentErrorKind`） | 将记录（范畴 ④）混入运行设施（范畴 ③），或平行复制 `TurnContext` 与 `ToolCall.status` 已有语义 | 共享 `AgentResult`（闭合 `AgentResultStatus`）+ 增量 `deserialize` 直出 `TurnContext` + `HarnessState` |
+| **平行结果字段 + 平行事件类**（`Harness._status` / `AgentEvent` / `AgentErrorKind`） | 将记录（范畴 ④）混入运行设施（范畴 ③），或平行复制 `TurnContext` 与 `ToolCall.status` 已有语义 | 共享 `AgentResult`（闭合 `AgentResultStatus`）+ `deserialize` 直出 `TurnContext` + `HarnessState` |
 | **万能通用容器与编辑 DSL**（`BodyManager` / `Entry` / `TurnView` / 跨产品 `Serialized`） | 用泛化容器抹平领域语义，对人难用、对事又压扁丢信息 | 显式 `PersistContext` + 普通 `list[TurnContext]` + 每产品双向 `HarnessSerializer` |
 | **无归属模块级函数、God Module、裸 `dataclass` 数据袋** | 瓦解对象边界，使状态、行为与 UML 类图彻底脱节 | 行为归属明确对象；`dataclass` 仅用于维护自身不变量的不可变值对象 |
 

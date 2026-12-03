@@ -156,7 +156,6 @@ class Harness(ABC):
                 raise RuntimeError(f"Harness is {self._state.value}")
             context.validate()
             self._state = HarnessState.RUNNING
-            product = None
             try:
                 try:
                     product = self._serializer.serialize(context, self.cfg.env.runtime_workspace)
@@ -175,21 +174,6 @@ class Harness(ABC):
                 result.markFailed(f"{type(error).__name__}: {error}")
                 if not isinstance(error, Exception):
                     raise
-            finally:
-                if product is not None and isinstance(product, HarnessContext):
-                    try:
-                        for turn in self._serializer.deserialize(product):
-                            if on_turn is not None:
-                                on_turn(turn)
-                    except NotImplementedError as error:
-                        if result.status not in (AgentResultStatus.FAILED, AgentResultStatus.CANCELLED):
-                            result.markFailed(str(error) or type(error).__name__)
-                    except KeyboardInterrupt:
-                        result.markCancelled()
-                    except BaseException as error:
-                        result.markFailed(f"{type(error).__name__}: {error}")
-                        if not isinstance(error, Exception):
-                            raise
             return result
         finally:
             if self._state is HarnessState.RUNNING:

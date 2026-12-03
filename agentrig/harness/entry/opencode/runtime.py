@@ -62,6 +62,17 @@ class OpenCodeHarness(Harness):
             return self._executeSession(execution, context, result, on_turn, program, env, filename, options, agent, model)
         finally:
             self._cleanup(run_dir)
+            try:
+                self._emit(context, result, on_turn)
+            except NotImplementedError as error:
+                if result.status not in ("failed", "cancelled"):
+                    result.markFailed(str(error) or type(error).__name__)
+            except KeyboardInterrupt:
+                result.markCancelled()
+            except BaseException as error:
+                result.markFailed(f"{type(error).__name__}: {error}")
+                if not isinstance(error, Exception):
+                    raise
 
     @staticmethod
     def _projectMetadata(context, agent, provider_id, model_id):

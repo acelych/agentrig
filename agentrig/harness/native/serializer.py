@@ -13,10 +13,8 @@ from ...utils.context import (
 
 
 class NativeContext(HarnessContext):
-    def __init__(self, messages, boundary):
+    def __init__(self, messages):
         self.messages = messages
-        self.boundary = boundary
-        self.cursor = len(messages)
 
 
 class NativeSerializer(HarnessSerializer):
@@ -270,15 +268,13 @@ class NativeSerializer(HarnessSerializer):
                 last = "tool"
             else:
                 raise NotImplementedError(f"Native cannot represent {type(turn).__name__}")
-        return NativeContext(messages, len(context.turns))
+        return NativeContext(messages)
 
     def deserialize(self, source):
         if not isinstance(source, NativeContext):
             raise TypeError("source must be NativeContext")
         turns = []
-        cursor = source.cursor
-        while cursor < len(source.messages):
-            message = source.messages[cursor]
+        for cursor, message in enumerate(source.messages):
             if message.get("role") == "assistant":
                 reasoning = message.get("reasoning_content")
                 content = message.get("content")
@@ -293,10 +289,10 @@ class NativeSerializer(HarnessSerializer):
                         turns.append(Answer(content))
             elif message.get("role") == "tool":
                 turns.append(self._toolTurn(source.messages[:cursor], message))
+            elif message.get("role") in ("system", "user"):
+                continue
             else:
                 raise ValueError("Unsupported native message")
-            cursor += 1
-        source.cursor = cursor
         return turns
 
     @classmethod

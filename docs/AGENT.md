@@ -89,8 +89,8 @@ AgentContext 承载调用方托管的常驻上下文和可编辑 turn 列表；�
 
 - 执行职责分为 Agent 编排、HarnessFactory 产品构造、Harness 产品运行与 exec 系统操作；运行配置值与上下文定义在 utils，静态配置目录读写和构造由 `agentrig/utils/configbuilder.py` 的 AgentConfigBuilder 负责。ProviderConfigBuilder 提供静态方法取得并验证 provider 的 ModelSpec；具体 HarnessFactory 通过类方法提供产品或安装配置声明的 ModelSpec。不存在独立 ModelConfig 或参与构建校验的 `models.json` 缓存（任何可选磁盘 `cache/` 仅作可丢弃加速提示）。
 - Agent 通过 Harness 协调执行，双方通过通用 AgentContext 交换上下文；Prompt、Reasoning、Answer 和 ToolCall 都是 TurnContext，ToolCall 再分为 8 个标准工具子类和 CustomToolCall。
-- Builder 保存 HarnessConfig(name, options)，build 时导入 `agentrig.harness`，只检查 `__all__` 明确导出的 HarnessFactory 具体子类，并按 Factory.name 精确匹配。选中的 Factory 以 `validate(builder)` 完整核实安装、可执行性、provider、模型与 options（含 `model.effect` 诚实校验与非交互拒绝 `"ask"`）；仅在 sandbox 模式下，`getRequiredPaths(env_vals, home_cache)` 使用显式环境和 Builder 派生 cache 返回 `RequiredPath` 值声明，自动并入 `EnvConfig.runtime_paths`，其中 `owned=True` 的绝对 cache 子目录由 EnvConfig 独占创建和回收，host 不受沙箱检查影响。Factory 复用受保护的 POSIX 只读依赖发现，具体产品仍负责自身资源；`createHarness(config)` 原子创建同产品 Harness 与无状态 Serializer。Factory 不进入 Config，也不由 Agent 长期持有。
-- Agent 构造时创建常驻的 Execution（`agent.exe`，与 Agent、Harness 生命周期同构），运行期动态环境变量统一归口 `agent.cfg.env`（`runtime_env_vals()`／`setEnv`／`updateEnv`／`unsetEnv`）维护，`Execution` 不持有配置状态。`Agent.run`／`stream`／`arun`／`astream` 开始时创建唯一 AgentResult（`status` 为闭合枚举 `AgentResultStatus`，不含 `error_kind`）、复位 `exe` 取消状态，并把常驻 `exe`、AgentContext、该结果与可选 `on_turn` 交给 Harness.run。Harness 统一生命周期、公开只读 state，经模板方法 `run` 委托受保护钩子 `_run`；同产品无状态 HarnessSerializer 以 `cfg.env.runtime_workspace` 为路径基点把 AgentContext 序列化为 HarnessContext，具体 Harness 消费 ExecutionResult（可经 `on_stdout`／`on_stderr` 实时消费子进程输出），并在执行中与结束时调用增量 `deserialize(source) -> list[TurnContext]` 按游标译出新增 turn。OpenCode 产品族为 OpenCodeHarness／OpenCodeSerializer／OpenCodeContext，Native 产品族为 NativeHarness／NativeSerializer／NativeContext；不存在跨产品 Serialized 中间值，也不单设平行事件类。
+- Builder 保存 HarnessConfig(name, options)，build 时导入 `agentrig.harness`，只检查 `__all__` 明确导出的 HarnessFactory 具体子类，并按 Factory.name 精确匹配。选中的 Factory 以 `validate(builder)` 完整核实安装、可执行性、provider、模型与 options（含 `model.effect` 诚实校验与非交互拒绝 `"ask"`）；仅在 sandbox 模式下，`getRequiredPaths(env_vals, home_cache)` 使用显式环境和 Builder 派生 cache 返回 `RequiredPath` 值声明，自动并入 `EnvConfig.runtime_paths`，其中 `owned=True` 的绝对 cache 子目录由 EnvConfig 独占创建和回收，host 不受沙箱检查影响。Factory 复用公共的 POSIX 只读依赖发现，具体产品仍负责自身资源；`createHarness(config)` 原子创建同产品 Harness 与无状态 Serializer。Factory 不进入 Config，也不由 Agent 长期持有。
+- Agent 构造时创建常驻的 Execution（`agent.exe`，与 Agent、Harness 生命周期同构），运行期动态环境变量统一归口 `agent.cfg.env`（`runtime_env_vals()`／`setEnv`／`updateEnv`／`unsetEnv`）维护，`Execution` 不持有配置状态。`Agent.run`／`stream`／`arun`／`astream` 开始时创建唯一 AgentResult（`status` 为闭合枚举 `AgentResultStatus`，不含 `error_kind`）、复位 `exe` 取消状态，并把常驻 `exe`、AgentContext、该结果与可选 `on_turn` 交给 Harness.run。Harness 统一生命周期、公开只读 state，经模板方法 `run` 完成前置投影后委托受保护钩子 `_run`；同产品无状态 HarnessSerializer 以 `cfg.env.runtime_workspace` 为路径基点把 AgentContext 序列化为 HarnessContext，具体 Harness 消费 ExecutionResult，并在实际原生输出边界调用 `deserialize(source) -> list[TurnContext]`。OpenCodeContext 可按已消费 part 增量译出，NativeContext 则是只含 OpenAI-compatible messages 的请求或单次响应投影；不存在跨产品 Serialized 中间值，也不单设平行事件类。
 - Harness 与 Execution 由 Agent 组合持有并串行运行；`Agent.cancel()` 请求常驻 `agent.exe` 取消当前活动进程，`Agent.close()`（以及 `with` 退出时的 `__exit__`）统一关闭 Harness、Execution 并释放自有资源。
 - Agent 会话和状态均不设总运行时限，也不按预算设置启动条件或默认自动重试。资源不足时明确失败，必需输入保持完整。
 - 调用方根据任务目标判断成果是否可用；模型完成声明、进程退出和工具事件只描述运行事实。
@@ -117,7 +117,7 @@ Agent 通过 Harness 执行模型与工具交互；连续工作由调用方复�
 | 指导与材料的装配 | AgentContext 的 system／project／Prompt 路径与 `skills` 字段、具体产品 Serializer；正文由调用方组合 | Serializer 以 `cfg.env.runtime_workspace` 解析相对 Path 并投影 `Prompt.skills`，双向转换 AgentContext 与产品 Context；技能发现、记忆与产品内部历史由具体产品管理 |
 | 模型与工具的接入 | 具体 Factory 的构造和原生扩展机制；Native 产品族内部提供最小模型循环与工具执行 | 模型服务客户端、工具接口与回调支持范围由具体产品决定 |
 | 执行资源与隔离 | EnvConfig 提供配置与 `runtime_*` 状态，Execution 落实命令执行 | 可见范围只由 `EnvConfig.runtime_workspace`／`runtime_paths` 决定；`home`／`home_contexts` 不自动授权，具体产品可精确声明 `home_cache` 子目录；sandbox 校验原路径白名单且不建立虚拟映射，host 不校验并由 harness 负责；非交互包拒绝 `"ask"`，不得静默继承宿主 `"ask"` |
-| 运行期间协作 | 同一个 AgentResult 逐步记录本次输出与终态；`stream`／`astream` 直接产出新增 `TurnContext` | 产品私有事件由具体实现经 `HarnessContext` 吸收并由增量 `Serializer.deserialize` 译出 |
+| 运行期间协作 | 同一个 AgentResult 逐步记录本次输出与终态；`stream`／`astream` 直接产出新增 `TurnContext` | 产品私有事件由具体实现经 `HarnessContext` 表达并由 `Serializer.deserialize` 译出 |
 
 记忆、子 agent、hooks、会话分支、调度与消息网关的接入方案按具体需求确定，并复用上述扩展接口。
 
@@ -194,7 +194,7 @@ AgentConfig 持有 HarnessConfig(name, options)、ProviderConfig、构造期选�
 
 ### 2.3 协调责任
 
-**Agent 负责协调任务与执行契约，HarnessFactory 负责产品族构造，Serializer 负责双向上下文投影与增量译出，具体 Harness 负责模型响应和工具迭代，exec 负责系统操作与隔离。**
+**Agent 负责协调任务与执行契约，HarnessFactory 负责产品族构造，Serializer 负责双向上下文投影，具体 Harness 负责模型响应、工具迭代和在实际输出边界调用反投影，exec 负责系统操作与隔离。**
 
 | 对象 | 职责 |
 | --- | --- |
@@ -202,7 +202,7 @@ AgentConfig 持有 HarnessConfig(name, options)、ProviderConfig、构造期选�
 | Agent | 持有 `cfg`、所选 `Harness` 与常驻 `Execution`（`exe`），支持 `with` 上下文管理，提供 `run`／`stream`／`arun`／`astream`，在调用方线程安全追加 `context.turns`，返回或末尾产出权威 `AgentResult` |
 | AgentContext | 由调用方通过 `AgentContext()` 直接创建并持有，保存 `persist` 与可编辑 `turns`；不保存运行环境、取消、能力或产品会话字段 |
 | HarnessFactory | 按 name 被 Builder 解析；验证 Builder，提供产品模型／options／所需原路径，原子创建匹配 Harness 与无状态 Serializer |
-| HarnessSerializer／HarnessContext | 无状态双向转换 AgentContext 与具体产品上下文；`deserialize(source)` 按游标增量译出新增 `list[TurnContext]`；运行和 `tokenUsage` 复用同一投影规则 |
+| HarnessSerializer／HarnessContext | 无状态双向转换 AgentContext 与具体产品上下文；`deserialize(source)` 把产品原生结构译为 `list[TurnContext]`，消费方式由具体 Context 决定；运行和 `tokenUsage` 复用同一投影规则 |
 | Harness | 持有 cfg，管理公开 state 和单次运行模板流程（`run` → `_run`），组合拥有无状态 Serializer；消费 Agent 传入的 Execution 与 AgentResult，经可选 `on_turn` 推出增量 turn |
 | 具体 Harness | 实现 `_run`，消费同产品 Context，调用原生产品，解析模型响应，处理工具反馈与原生会话，按会话真实完成态裁定 `AgentResultStatus` |
 | exec | `Execution` 随 Agent 常驻（`agent.exe`），不持有配置状态；每次 `execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None)` 从 `cfg.env.runtime_*` 读取工作区、白名单与常驻环境变量（叠加单条命令 `env` 覆盖），支持流式管道回调、取消与进程回收并返回 `ExecutionResult` |
@@ -223,7 +223,7 @@ AgentConfig 持有 HarnessConfig(name, options)、ProviderConfig、构造期选�
 | 声明指导与材料 | `AgentContext` | 直接 `AgentContext()` 创建并编辑 `persist.system`／`project` 和 `turns` 有序列表；产品 Serializer 负责投影 |
 | 保存或延续对话 | `AgentContext.defaultDirectory`／`save`／`load`／`listContexts` | `AgentContext()` 新建调用方持有的实例；省略目录时使用 `EnvConfigBuilder.HOME_CONTEXTS`，也可显式传任意 contexts 目录，无需先构造 `Agent` |
 | 设置执行约束与常驻环境 | `EnvConfig`、`Agent.cfg.env`、`Agent.exe` | 调用方在 Builder 设置工作区、额外可见路径、初始环境变量与模式；运行期动态环境变量通过 `agent.cfg.env.setEnv/updateEnv/unsetEnv` 维护；Agent 构造时创建常驻 `agent.exe`，`close()` 时关闭 |
-| 接入新 harness（扩展点） | `HarnessFactory` 产品族 | 导出具体 Factory，并提供匹配的 `Harness`（实现 `_run`）、无状态 `Serializer`（实现 `serialize`、增量 `deserialize` 与 `tokenUsage`）与 `Context`；无需修改名称映射表 |
+| 接入新 harness（扩展点） | `HarnessFactory` 产品族 | 导出具体 Factory，并提供匹配的 `Harness`（实现 `_run`）、无状态 `Serializer`（实现 `serialize`、`deserialize` 与 `tokenUsage`）与 `Context`；无需修改名称映射表 |
 | 使用执行设施（扩展点） | `agentrig.exec.Execution`／`ExecutionResult` | 具体 Harness 从 `run`/`_run` 参数取得常驻 `Execution`，执行命令（可附单条命令 `env` 覆盖及 `on_stdout`/`on_stderr` 回调）并消费 `ExecutionResult`；不自行创建 Execution，也不把命令结果直接并入 `AgentResult` |
 
 原生事件解析、产品内部历史与工具执行状态不进入普通调用接口。`agentrig` 根入口只导出本节首段列出的普通调用类型；扩展作者分别从 `agentrig.harness` 与 `agentrig.exec` 导入产品合同和 Execution／ExecutionResult。常驻 Execution（`agent.exe`）随 Agent 生命周期存续，运行期动态环境变量由 `agent.cfg.env` 统一维护。
@@ -342,7 +342,7 @@ with Agent(builder) as agent:
 | AgentConfigBuilder | 根构建器，负责全局默认读取（`default`/`getProviderList`）、完整实例蓝图序列化（`save`/`load`）、Factory 解析与候选校验 | EnvConfigBuilder 的 HOME 系列是类常量，不属于蓝图；sandbox build 合并 `Factory.getRequiredPaths(env_vals, HOME_CACHE)`，host 跳过；不把 Factory 写入 Config。 |
 | RequiredPath | Factory 声明的不可变路径资源值，包含 path、writable、owned | `owned=False` 只授权已有路径；`owned=True` 显式要求 EnvConfig 独占创建绝对 cache 子目录并在 close 回收，且必须 writable。 |
 | HarnessFactory | 无运行状态的抽象工厂 | validate/default/model/options/create 合同保持；getRequiredPaths 只在 sandbox 接收显式 env 和 home_cache 并返回 RequiredPath，可复用不授权可执行目标父目录的公共 POSIX 依赖发现；产品临时目录按 Agent 返回 owned 精确授权。 |
-| HarnessSerializer／HarnessContext | 无状态的产品上下文双向投影合同与具体产物 | Serializer 无运行状态、无需关闭；`serialize` 生成同产品 Context，增量 `deserialize(source) -> list[TurnContext]` 按游标译出新增 turn，幂等可多次调用；`tokenUsage` 复用同一投影。 |
+| HarnessSerializer／HarnessContext | 无状态的产品上下文双向投影合同与具体产物 | Serializer 无运行状态、无需关闭；`serialize` 生成同产品 Context，`deserialize(source) -> list[TurnContext]` 翻译产品原生结构；OpenCodeContext 自持消费标识支持增量调用，NativeContext 只承载一次请求或响应的 messages；`tokenUsage` 复用同一投影。 |
 | ProviderConfigBuilder | provider 静态草稿及静态网关发现／验证入口 | 通过 `providers(value)` 维护草稿（支持映射或 `ProviderSpec` 序列），通过静态方法 `getProvidedModelList(spec)` 与 `verified(spec, model=None)` 直接基于 `ProviderSpec` 探测／验证；不单独构建或发布 ProviderConfig。 |
 | ProviderSpec | name、api_format、gateway、api_key 与自述 models 的不可变 provider 规格 | 自包含 `name`；由 ProviderConfig 按 `spec.name` 索引，ModelSpec 的 provider 与 api_format 必须与所属 ProviderSpec 一致。 |
 | ApiFormat | provider 与模型使用的闭合 API 格式枚举 | 初始仅 `openai` 与 `openai-compatible`；新增格式须随实现版本显式增加，配置不得携带任意字符串。 |
@@ -350,7 +350,7 @@ with Agent(builder) as agent:
 | AgentContext | 调用方通过 `AgentContext()` 创建并持有的 `PersistContext` 与可编辑 `list[TurnContext]` | 每次 run 由 Harness 临时借用；默认持久化目录直接依赖 `EnvConfigBuilder.HOME_CONTEXTS`，显式目录可覆盖；不保存目录字段，`Agent.close` 不影响实例或文件。 |
 | AgentResult / AgentResultStatus | 单次调用的可变运行记录与闭合状态枚举（`PENDING`/`RUNNING`/`SUCCEEDED`/`FAILED`/`CANCELLED`/`UNSUPPORTED`），无 `error_kind` | Agent 在 `run`/`stream`/`arun`/`astream` 开始时创建并最终返回／末尾产出；控制流看 `status`，失败说明看 `error`，工具级明细在 `context.turns` 中由 `added_turn_ids` 索引。 |
 | Execution | 随 Agent 常驻（`agent.exe`）的无配置进程执行、流式管道、取消和原路径白名单执行边界 | 与 Agent 生命周期同构：构造接收同一 AgentConfig，不持有环境变量等配置状态；每次 `execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None)` 读取 `cfg.env.runtime_*` 并支持单条命令 env 覆盖与流式输出回调；扩展可用 `cancellationRequested()`／`waitForCancellation(timeout=None)` 协作结束自身阻塞；`Agent.close` 时关闭。 |
-| Harness | 随 Agent 存续，持有同一 cfg，组合拥有无状态同产品 Serializer，公开只读 state，可承担多次运行 | 模板方法 `run` 管理生命周期、序列化与兜底反序列化，受保护钩子 `_run` 执行产品协议并经 `on_turn` 增量推出 `TurnContext`；具体 Harness 消费 ExecutionResult 并更新 AgentResult。 |
+| Harness | 随 Agent 存续，持有同一 cfg，组合拥有无状态同产品 Serializer，公开只读 state，可承担多次运行 | 模板方法 `run` 管理生命周期和前置序列化，受保护钩子 `_run` 执行产品协议，在实际输出边界经 Serializer 与 `on_turn` 推出 `TurnContext`；具体 Harness 消费 ExecutionResult 并更新 AgentResult。 |
 
 独立工作直接通过 `AgentContext()` 创建实例；延续同一实例直接再次 run。跨调用恢复可用 `AgentContext.load(id)` 读取 `EnvConfigBuilder.HOME_CONTEXTS`，也可显式传入任意 contexts 目录。同一 Agent 的重叠运行在请求前拒绝；AgentContext 是调用方持有的普通可编辑对象，不内置运行互斥。
 
@@ -405,7 +405,7 @@ Harness 将运行正文、错误、产物和终态（`AgentResultStatus`）追�
 
 ## 3. 类模型与职责
 
-Agent 持有 AgentConfig、当前 Harness 与常驻 Execution（`agent.exe`），调用方直接通过 `AgentContext()` 创建并组织对话。`Agent.run`／`stream`／`arun`／`astream` 创建 utils 中的 AgentResult（`status` 为闭合枚举 `AgentResultStatus`，无 `error_kind`）并复位常驻 `exe` 取消标记；Harness 持有同一 cfg，组合面向同产品的无状态 HarnessSerializer，模板方法 `run` 在每次运行中把 AgentContext 转为 HarnessContext，经受保护钩子 `_run` 消费 ExecutionResult、通过增量 `deserialize(source) -> list[TurnContext]` 按游标推出新增 turn 并更新结果。抽象合同、OpenCode 产品族、Native 产品族和 Execution 的所有权及依赖如下。
+Agent 持有 AgentConfig、当前 Harness 与常驻 Execution（`agent.exe`），调用方直接通过 `AgentContext()` 创建并组织对话。`Agent.run`／`stream`／`arun`／`astream` 创建 utils 中的 AgentResult（`status` 为闭合枚举 `AgentResultStatus`，无 `error_kind`）并复位常驻 `exe` 取消标记；Harness 持有同一 cfg，组合面向同产品的无状态 HarnessSerializer，模板方法 `run` 在每次运行中把 AgentContext 转为 HarnessContext，经受保护钩子 `_run` 消费 ExecutionResult，并由具体 Harness 在实际输出边界调用 `deserialize(source) -> list[TurnContext]` 推出 turn 并更新结果。抽象合同、OpenCode 产品族、Native 产品族和 Execution 的所有权及依赖如下。
 
 类图源码：[Agent、Harness 与 Execution 类图](mmds/agent-class-model.mmd)。
 
@@ -444,11 +444,11 @@ Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独
 | `HarnessFactory.getRequiredPaths(env_vals, home_cache)` | 无副作用类方法，只在 sandbox build 调用；输入是显式环境和 Builder 的 HOME_CACHE，返回产品所需 `RequiredPath` 值。Builder 与调用方 paths 合并、去重并拒绝权限或所有权冲突；`owned=True` 路径以独占创建验证其尚不存在、无符号链接且实际位于 cache 下。基类公共方法 `getPosixRuntimePaths(executable)` 统一提供 POSIX 可执行文件真实目标、加载器／共享库、DNS 与 CA 候选。 |
 | `HarnessFactory.createHarness(config)` | 原子创建同产品无状态 Serializer 和 Harness，并建立组合关系；失败不得返回或泄露半构造对象。Factory 不进入 Config，也不由 Agent 长期持有。 |
 | `HarnessSerializer.serialize(context, workspace) -> HarnessContext` | 无状态投影。以 `workspace`（运行期为 `cfg.env.runtime_workspace`）解释 SystemContext／ProjectContext／Prompt 中的相对 Path，并投影 `Prompt.skills`（原生槽位或确定性降级拼接，未注册技能名失败关闭），把 AgentContext 完整投影成同产品 Context；OpenCodeSerializer 产生 OpenCodeContext，NativeSerializer 产生 NativeContext。缺失的默认项目文件静默跳过，调用方显式文件缺失则失败。 |
-| `HarnessSerializer.deserialize(source) -> list[TurnContext]` | 无状态增量翻译。按 `source` 内部游标仅翻译自上次调用以来新增的原生项（Reasoning、Answer、标准或自定义 ToolCall），推进游标并返回新译出的 `list[TurnContext]`，天然幂等。不直接写 `AgentContext.turns`（由 `Agent` 在调用方线程统一追加，消除流式并发竞态），也不写入产品会话定位。 |
+| `HarnessSerializer.deserialize(source) -> list[TurnContext]` | 无状态翻译产品原生结构，不直接写 `AgentContext.turns`（由 `Agent` 在调用方线程统一追加）。长生命周期 Context 可通过消费标识只返回本次新增项；一次性响应 Context 则完整翻译自身内容。具体 Harness 在原生输出实际可用时调用该方法并经 `on_turn` 推出结果。 |
 | `HarnessSerializer.tokenUsage(context, unit)` | 统计该产品实际投影后的上下文；run 与 Agent.tokenUsage 复用同一 Serializer 规则。产品内置提示、工具和原生历史无法准确纳入时返回 None，不用通用估算冒充实际值。 |
 | `Harness.state` | 公开只读生命周期状态：READY、RUNNING、CLOSING（关闭失败可重试）、CLOSED、FAULTED（不可恢复故障）。该值与 Harness 生命周期一致，不保存执行正文或任务结果。 |
-| `Harness.run(execution, context, result, on_turn=None) -> AgentResult` | 公开模板方法入口。按 `serialize(context, cfg.env.runtime_workspace)` → `_run(execution, HarnessContext, result, on_turn)` → `finally` 兜底幂等 `deserialize` 的顺序管理一次运行；更新并返回传入的同一 AgentResult，不跨 run 保存 execution/context/result。 |
-| `Harness._run(execution, context, result, on_turn=None) -> AgentResult` | 受保护抽象钩子，由具体 Harness 实现。消费同产品 `HarnessContext`，驱动原生产品，实时将原生输出写入 `HarnessContext` 并调 `serializer.deserialize` 经 `on_turn` 推出新增 turn，最终按会话实际完成态设置 `AgentResultStatus`（而非仅看 OS 退出码 0）。 |
+| `Harness.run(execution, context, result, on_turn=None) -> AgentResult` | 公开模板方法入口。按 `serialize(context, cfg.env.runtime_workspace)` → `_run(execution, HarnessContext, result, on_turn)` → 终态校验的顺序管理一次运行；更新并返回传入的同一 AgentResult，不跨 run 保存 execution/context/result，也不假设具体 Context 具有统一游标。 |
+| `Harness._run(execution, context, result, on_turn=None) -> AgentResult` | 受保护抽象钩子，由具体 Harness 实现。消费同产品 `HarnessContext`，驱动原生产品，在实际输出边界调用 `serializer.deserialize` 并经 `on_turn` 推出 turn，最终按会话实际完成态设置 `AgentResultStatus`（而非仅看 OS 退出码 0）。 |
 | `Harness.close()` | 结束 Harness 自身生命周期；运行中拒绝，释放失败进入可重试的 CLOSING，不可恢复故障进入 FAULTED，全部成功后幂等。Serializer 无状态、无需关闭。 |
 | `ModelSpec.format() -> str` | ModelSpec 负责把自身渲染为稳定展示字符串；模型显示不是 Harness 职责。 |
 
@@ -503,7 +503,7 @@ AgentContext 组合 persist 与调用方可编辑的 turns，不承载 environme
 | Prompt／Reasoning／Answer | Prompt 保存本次 `content`、`list[Path]` `files` 与本轮引用技能名列表 `list[str]` `skills`；Reasoning 以 ReasoningState 的 full／summary／unavailable 区分产品实际公开的推理正文、摘要或不可用占位；Answer 保存模型可见正文，不隐含“最终答案”语义。 |
 | ToolCall | 抽象且完整的 call-response 对，持有协议 `call_id`、终态 `ToolStatus`（`SUCCEEDED`/`FAILED`/`CANCELLED`/`REJECTED`）和可选 `error`。标准子类为 **8 个**：`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`BashToolCall`、`WebFetchToolCall`、`SubagentToolCall`；调用参数与响应结果直接作为具体子类字段，不再增加 XxxRequest／XxxResponse 等小类型。`CustomToolCall` 以 `harness_name` 和工具 `name` 纯值标识产品专属工具，并用 Mapping 保存无法归一的调用／响应；不保存 Harness 类型。有效持久化项不允许悬空 call。 |
 | 标准工具模板 | `read` 统一 `path`／`offset`／`limit` 与 `content`／`truncated`；`write` 统一 `path`／`content` 与 `existed`／`output`；`edit` 每项直接保存 `path`／`line`／`before`／`after`，同一产品调用的多项以相同 `call_id` 归组；`grep` 统一 `pattern`／`path`／`include` 与结构化 `matches`／`truncated`；`glob` 统一 `pattern`／`path` 与 `matches`／`truncated`；`bash` 统一 `command`／`workdir`／`input` 与 `exit_code`／`stdout`／`stderr`（约定 `input=None` 表示无 stdin，空串 `""` 在跨产品投影中与无 stdin 等价，非空 `input` 或非空 `stderr` 由不支持对应通道的产品诚实报 `UNSUPPORTED`）；`webfetch` 统一 `url`／`format` 与 `content`／`content_type`／`truncated`；`subagent` 采用轻量扁平模型保存 `agent_type`／`description`／`prompt`／`output`／`task_id`。Serializer 应优先映射标准子类，确实无法无损归一时才使用 CustomToolCall。 |
-| HarnessSerializer／HarnessContext | 每个 Harness 组合持有同产品 Serializer。`serialize` 接收 `AgentContext` 和 `workspace`（运行期为 `cfg.env.runtime_workspace`），投影 `persist`、`turns` 及 `Prompt.files`/`skills` 为 `OpenCodeContext` 或 `NativeContext`；`_run` 只消费该产品 Context；`deserialize(source) -> list[TurnContext]` 按游标增量译出新增 `Reasoning`／`Answer`／`ToolCall`，幂等可重复调用。产品 Context 是明确类型，不建立跨产品 Serialized DTO。 |
+| HarnessSerializer／HarnessContext | 每个 Harness 组合持有同产品 Serializer。`serialize` 接收 `AgentContext` 和 `workspace`（运行期为 `cfg.env.runtime_workspace`），投影 `persist`、`turns` 及 `Prompt.files`/`skills` 为 `OpenCodeContext` 或 `NativeContext`；`_run` 只消费该产品 Context；`deserialize(source) -> list[TurnContext]` 把产品原生结构译出为 `Reasoning`／`Answer`／`ToolCall`。OpenCodeContext 通过消费标识支持增量调用；NativeContext 只是 OpenAI-compatible messages 投影，不保存消费游标。 |
 
 Path 字段只记录调用方给出的路径形态，不携 digest、size 或隐式 base。相对 skill／project／Prompt 文件由 Serializer 以 `cfg.env.runtime_workspace` 为基点解释；绝对路径保持原形。`Prompt.skills` 中的技能名必须存在于 `persist.system.skills` 中（未注册技能名在 `serialize` 时失败关闭）；产品有原生槽位时优先写入原生槽位，无原生槽位时由对应 Serializer 确定性地将已解析的文件路径与技能引用拼接进本轮投影文本。ProjectContext 默认列入的 AGENTS.md／CLAUDE.md 缺失时静默跳过，调用方显式加入的必需文件缺失、非普通文件或产品无法表达时明确失败。路径声明不自行创造权限，实际可见范围仍由 `EnvConfig.runtime_workspace`／`runtime_paths` 决定。
 
@@ -577,8 +577,8 @@ sequenceDiagram
                 M-->>X: HTTP 响应
                 X-->>R: ExecutionResult
                 R->>R: 校验 choice、content、tool_calls 与响应结束原因
-                R->>P: 追加原生 assistant 消息
-                R->>S: deserialize(NativeContext) [增量译出 Reasoning / Answer]
+                R->>P: 构造单次 assistant 响应 NativeContext
+                R->>S: deserialize(NativeContext) [译出 Reasoning / Answer]
                 S-->>R: 新增 list[TurnContext]
                 R-->>A: on_turn(turn) 推出
                 opt 工具请求
@@ -587,15 +587,13 @@ sequenceDiagram
                     X->>T: 在工作区按已授权权限执行命令
                     T-->>X: stdout／stderr／returncode
                     X-->>R: ExecutionResult
-                    R->>P: 追加原生 tool 结果
-                    R->>S: deserialize(NativeContext) [增量译出完整 ToolCall]
+                    R->>P: 构造 assistant call + tool result 响应 NativeContext
+                    R->>S: deserialize(NativeContext) [译出完整 ToolCall]
                     S-->>R: 新增 list[TurnContext]
                     R-->>A: on_turn(turn) 推出
                 end
             end
         end
-        R->>S: deserialize(HarnessContext) [finally 幂等收尾，补齐未消费 turn]
-        S-->>R: 剩余 list[TurnContext]（正常路径为空）
         R->>Q: 按会话真实完成态记录 AgentResultStatus
     end
     R-->>A: 返回同一个 AgentResult
@@ -604,7 +602,7 @@ sequenceDiagram
     D->>D: 解释执行结果并决定后续动作
 ```
 
-OpenCodeSerializer 与 NativeSerializer 各自无状态地产生同产品 Context；Harness 的 `_run` 接收 Agent 常驻的同一个 `Execution`（`agent.exe`），只读写该产品 Context，运行中与结束时均由同一个 Serializer 通过增量 `deserialize(source) -> list[TurnContext]` 按游标译出新增 turn 并经 `on_turn` 推送，由 `Agent` 在调用方线程（或事件循环线程）安全执行 `context.turns.append(turn)` 并在 `stream`／`astream` 中立刻产出（Turn 完成级粒度）。NativeHarness 通过 Execution 启动 HTTP 请求子进程和 `run_command`；OpenCodeHarness 通过 `execute(..., env=..., on_stdout=...)` 传入单条命令级的 `OPENCODE_CONFIG_CONTENT`（自包含投影 `provider.<p>.models`，含 `apiKey`、`limit` 与可重建的推理强度 `variants`，不污染常驻环境变量），并用 import／run／export 在一次 `Harness.run` 内投影完整托管上下文，原生 session id 不写入 AgentContext。ExecutionResult 只描述一条底层命令，具体 Harness 负责按会话实际完成终态将产品语义写入同一个 `AgentResult`（`AgentResultStatus`）。异常与取消同样经过 `finally` 幂等反序列化保留已经产生的内容；常驻 Execution 持续至 `Agent.close()` 时统一关闭。
+OpenCodeSerializer 与 NativeSerializer 各自无状态地产生同产品 Context；Harness 的 `_run` 接收 Agent 常驻的同一个 `Execution`（`agent.exe`），并在实际原生输出边界调用同一个 Serializer 的 `deserialize(source) -> list[TurnContext]`，经 `on_turn` 推送后由 `Agent` 在调用方线程（或事件循环线程）安全执行 `context.turns.append(turn)` 并在 `stream`／`astream` 中立刻产出。OpenCodeContext 持有完整会话和消费标识；NativeContext 只表示一份 OpenAI-compatible messages 请求或响应投影，请求循环的 messages 列表是 NativeHarness 的局部传输状态。ExecutionResult 只描述一条底层命令，具体 Harness 负责按会话实际完成终态将产品语义写入同一个 `AgentResult`（`AgentResultStatus`）；常驻 Execution 持续至 `Agent.close()` 时统一关闭。
 
 ### 5.2 系统工具的最小职责
 
@@ -703,7 +701,7 @@ OpenCodeSerializer 按 AgentContext.turns 的当前列表顺序投影；某个 T
 
 ### 6.2 Native harness：最小 OpenAI-compatible 实现
 
-NativeHarnessFactory 是 name 为 native 的具体抽象工厂，独立 Builder 在未配置全局默认时默认选择它；Factory 原子创建 NativeSerializer 与 NativeHarness。NativeSerializer 把 AgentContext 投影为 NativeContext，NativeHarness 复用公共运行生命周期和 exec，处理非流式 chat completions 与工具往返，每完成一轮模型响应或工具调用即把原生消息写入 `NativeContext` 并调用增量 `deserialize(native_context)` 经 `on_turn` 推出新增 turn；共享 AgentResult 由整条调用链直接更新。
+NativeHarnessFactory 是 name 为 native 的具体抽象工厂，独立 Builder 在未配置全局默认时默认选择它；Factory 原子创建 NativeSerializer 与 NativeHarness。NativeSerializer 把 AgentContext 投影为只含 OpenAI-compatible messages 的 NativeContext；NativeHarness 复用公共运行生命周期和 exec，处理非流式 chat completions 与工具往返，并把每次 assistant 或 tool 响应包装为一次性 NativeContext，调用 `deserialize(native_context)` 经 `on_turn` 推出 turn。共享 AgentResult 由整条调用链直接更新。
 
 NativeHarnessFactory.validate(builder) 核实 provider、模型、options、effect、解释器和 transport。sandbox 下 `getRequiredPaths(env_vals, home_cache)` 复用基类 POSIX 依赖发现并补充 Python 标准库、包目录和 transport；host 不调用 required paths。gateway、api_key、模型和 options 的既有契约不变：
 
@@ -718,7 +716,7 @@ Native 的有界 HTTP worker 和 OpenCode 的版本探测在超时或非零退�
 | workspace、paths、env_vals | 来自应用构建输入；运行期动态环境变量通过 `agent.cfg.env`（`setEnv`／`updateEnv`／`unsetEnv`）维护。 |
 | requestTimeout、allowedTools | 从 `HarnessConfig.options` 读取；未配置时默认 60 秒单次 HTTP 超时和空工具授权。`requestTimeout` 只约束单次 HTTP 请求，`allowedTools` 是显式授权的工具名列表。 |
 
-模型请求只支持非流式 OpenAI-compatible chat completions。NativeSerializer 从 AgentContext 生成 NativeContext，其中包含产品私有 messages、工具定义、游标和本次投影信息；私有 JSON 不进入公共 Context 根。每轮请求复用同一 NativeContext。响应缺少完整 choice、合法 finish reason 或工具调用结构时直接失败，不自动重试。无 tool_calls 的最终响应必须有非空白 content；带一个或多个合法 tool calls 的中间轮 content=None 合法，工具结果按请求顺序进入 NativeContext 并经增量 `deserialize` 译出。
+模型请求只支持非流式 OpenAI-compatible chat completions。NativeSerializer 从 AgentContext 生成 NativeContext，其唯一字段 `messages` 是可发包的 API-format 投影；它不保存 AgentContext 影子、边界或消费游标。NativeHarness 在单次运行内维护请求 messages，并把每次响应所需的原生消息交给 NativeSerializer 反投影。响应缺少完整 choice、合法 finish reason 或工具调用结构时直接失败，不自动重试。无 tool_calls 的最终响应必须有非空白 content；带一个或多个合法 tool calls 的中间轮 content=None 合法，工具结果按请求顺序进入后续请求并作为完整 ToolCall 译出。
 
 协议失败仍返回 failed；响应中可独立验证的 assistant 推理和文本会被译出并保留，格式错误或无法验证的工具调用绝不执行。
 

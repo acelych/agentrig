@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
-from ...utils.context import ToolStatus
+from ...utils.context import Answer, ToolStatus
 from ...utils.result import AgentResultStatus
 from .serializer import NativeContext, NativeSerializer
 
@@ -153,6 +153,15 @@ class NativeHarness(Harness):
         allowed = tuple(options.get("allowedTools", ()))
         tools = self.definitions(allowed)
         pending = []
+        assistant = None
+
+        def emit(messages):
+            for turn in self.serializer.deserialize(NativeContext(messages)):
+                if isinstance(turn, Answer):
+                    result.appendText(turn.content)
+                if on_turn is not None:
+                    on_turn(turn)
+
         try:
             while True:
                 payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
@@ -202,11 +211,7 @@ class NativeHarness(Harness):
                     message = self.serializer.partialAssistantMessage(response.get("body"))
                     if message is not None:
                         context.messages.append(message)
-                        if on_turn is not None:
-                            for turn in self.serializer.deserialize(context):
-                                on_turn(turn)
-                        if message.get("content"):
-                            result.appendText(message["content"])
+                        emit([message])
                     result.markFailed(f"Model response failed: {error}")
                     return result
                 pending = list(reply["tool_calls"])
@@ -216,11 +221,7 @@ class NativeHarness(Harness):
                 if reply["reasoning"] is not None:
                     assistant["reasoning_content"] = reply["reasoning"]
                 context.messages.append(assistant)
-                if on_turn is not None:
-                    for turn in self.serializer.deserialize(context):
-                        on_turn(turn)
-                if reply["content"]:
-                    result.appendText(reply["content"])
+                emit([assistant])
                 if not reply["tool_calls"]:
                     result.markSucceeded()
                     return result
@@ -246,12 +247,12 @@ class NativeHarness(Harness):
                             else:
                                 status, error = ToolStatus.FAILED, "command infrastructure failed"
                                 response = {"status": "failed", "error": error, "returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
-                    context.messages.append({"role": "tool", "tool_call_id": call["id"],
-                                             "content": json.dumps(response, ensure_ascii=False)})
+                    message = {"role": "tool", "tool_call_id": call["id"],
+                               "content": json.dumps(response, ensure_ascii=False)}
+                    context.messages.append(message)
                     pending.pop(0)
-                    if on_turn is not None:
-                        for turn in self.serializer.deserialize(context):
-                            on_turn(turn)
+                    emit([{"role": "assistant", "content": None,
+                           "tool_calls": assistant["tool_calls"]}, message])
                     if status == ToolStatus.CANCELLED:
                         result.markCancelled()
                         return result
@@ -263,8 +264,8 @@ class NativeHarness(Harness):
                 cancelled = result.status == AgentResultStatus.CANCELLED
                 status = ToolStatus.CANCELLED if cancelled else ToolStatus.REJECTED
                 error = "run ended before tool execution"
-                context.messages.append({"role": "tool", "tool_call_id": call["id"],
-                                         "content": json.dumps({"status": status.value, "error": error})})
-                if on_turn is not None:
-                    for turn in self.serializer.deserialize(context):
-                        on_turn(turn)
+                message = {"role": "tool", "tool_call_id": call["id"],
+                           "content": json.dumps({"status": status.value, "error": error})}
+                context.messages.append(message)
+                emit([{"role": "assistant", "content": None,
+                       "tool_calls": assistant["tool_calls"]}, message])

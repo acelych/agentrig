@@ -416,14 +416,14 @@ class CustomContext(HarnessContext): ...
 class CustomSerializer(HarnessSerializer):
     def serialize(self, context, workspace): ...
     def deserialize(self, source):
-        # 按 source 内部游标增量译出新增 list[TurnContext]，天然幂等
+        # 把本产品原生结构译出为 list[TurnContext]
         ...
     def tokenUsage(self, context, unit="tokens"): ...
 
 class CustomHarness(Harness):
     def _run(self, execution, context, result, on_turn=None):
         # 通过传入的 execution.execute(..., on_stdout=...) 驱动外部进程，
-        # 将原生输出写入 context 后调 self.serializer.deserialize(context) 经 on_turn 推出，
+        # 在原生输出实际可用时调 self.serializer.deserialize(source) 经 on_turn 推出，
         # 按会话真实完成态更新 result（AgentResultStatus）
         ...
         return result

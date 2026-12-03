@@ -40,7 +40,16 @@ class ProductHarness(Harness):
         self.action = action
 
     def _run(self, execution, context, result, on_turn=None):
-        self.action(execution, context, result)
+        try:
+            self.action(execution, context, result)
+        finally:
+            try:
+                for turn in self.serializer.deserialize(context):
+                    if on_turn is not None:
+                        on_turn(turn)
+            except NotImplementedError as error:
+                if result.status not in ("failed", "cancelled"):
+                    result.markFailed(str(error) or type(error).__name__)
         return result
 
 

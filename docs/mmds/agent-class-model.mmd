@@ -383,8 +383,6 @@ classDiagram
         }
         class NativeContext {
             +messages : List~Mapping~
-            +boundary : int
-            +cursor : int
         }
         class NativeHarness {
             +RUN_COMMAND : String$
@@ -476,7 +474,7 @@ classDiagram
     HarnessFactory ..> Harness : creates
     HarnessFactory ..> HarnessSerializer : creates
     HarnessSerializer ..> AgentContext : serialize
-    HarnessSerializer ..> TurnContext : deserialize 增量译出
+    HarnessSerializer ..> TurnContext : deserialize 译出
     HarnessSerializer ..> HarnessContext : creates／consumes
     OpenCodeHarnessFactory --|> HarnessFactory
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates

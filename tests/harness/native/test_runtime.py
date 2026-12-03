@@ -59,7 +59,7 @@ def test_tool_loop_delivers_completed_turns(tmp_path):
     assert execution.calls[1] == (["false"], {"stdin": ""})
     assert execution.calls[0][0][:2] == [sys.executable, "-I"]
     assert json.loads(execution.calls[0][1]["stdin"])["reasoning_effort"] == "high"
-    assert NativeSerializer().deserialize(native) == []
+    assert [type(turn) for turn in NativeSerializer().deserialize(native)] == [Answer, BashToolCall, Answer]
 
 
 def test_cancelled_command_completes_pending_pairs(tmp_path):
@@ -148,7 +148,7 @@ def test_worker_execution_failure_reports_only_safe_facts(tmp_path, status, retu
     assert execution.calls[0][1]["timeout"] == timeout
 
 
-def test_no_callback_leaves_turns_for_template_finalization(tmp_path):
+def test_no_callback_keeps_api_format_response_translatable(tmp_path):
     native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
     result = AgentResult().markRunning()
     harness(tmp_path)._run(ScriptedExecution([completion("done")]), native, result)
@@ -166,7 +166,9 @@ def test_incomplete_response_retains_generated_turns(tmp_path):
     assert result.status is AgentResultStatus.FAILED
     assert result.text == "partial"
     assert [(type(turn), turn.content) for turn in turns] == [(Reasoning, "thinking"), (Answer, "partial")]
-    assert NativeSerializer().deserialize(native) == []
+    assert [(type(turn), turn.content) for turn in NativeSerializer().deserialize(native)] == [
+        (Reasoning, "thinking"), (Answer, "partial"),
+    ]
 
 
 @pytest.mark.parametrize("finish,calls", [
@@ -190,8 +192,11 @@ def test_protocol_failure_preserves_text_without_executing_tools(tmp_path, finis
     assert result.text == "partial"
     assert [(type(turn), turn.content) for turn in turns] == [(Reasoning, "thinking"), (Answer, "partial")]
     assert len(execution.calls) == 1
-    assert NativeSerializer().deserialize(native) == []
-    assert NativeSerializer().deserialize(native) == []
+    projected = NativeSerializer().deserialize(native)
+    assert [(type(turn), turn.content) for turn in projected] == [(Reasoning, "thinking"), (Answer, "partial")]
+    assert [(type(turn), turn.content) for turn in NativeSerializer().deserialize(native)] == [
+        (Reasoning, "thinking"), (Answer, "partial"),
+    ]
 
 
 @pytest.mark.parametrize("message,expected", [
@@ -209,4 +214,4 @@ def test_protocol_failure_only_retains_independently_valid_fields(tmp_path, mess
     harness(tmp_path)._run(ScriptedExecution([worker]), native, result, on_turn=turns.append)
     assert result.status is AgentResultStatus.FAILED
     assert [(type(turn), turn.content) for turn in turns] == expected
-    assert NativeSerializer().deserialize(native) == []
+    assert [(type(turn), turn.content) for turn in NativeSerializer().deserialize(native)] == expected

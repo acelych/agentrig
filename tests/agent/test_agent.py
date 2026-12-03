@@ -40,6 +40,9 @@ class Product(Harness):
             Product.started.set()
             Product.gate.wait(5)
         context.turns.append(Answer(self.cfg.env.runtime_env_vals().get("TEST_VALUE", "")))
+        for turn in self.serializer.deserialize(context):
+            if on_turn is not None:
+                on_turn(turn)
         result.markSucceeded()
 
     def close(self):
@@ -527,7 +530,8 @@ def test_astream_delivers_on_loop_thread_without_sleep(agent, monkeypatch):
         assert items[-1].added_turn_ids == tuple(turn.id for turn in context.turns)
         assert set(appendThreads) == {caller}
         assert workerThreads and workerThreads[0] != caller
-        assert deliveries == [workerThreads[0], workerThreads[0]]
+        assert deliveries[:2] == [workerThreads[0], workerThreads[0]]
+        assert caller not in deliveries
 
     asyncio.run(exercise())
 

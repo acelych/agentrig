@@ -70,7 +70,7 @@ class HarnessFactory(ABC):
         return ()
 
     @classmethod
-    def _getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]:
+    def getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]:
         executable = Path(executable)
         candidates = [executable]
         if executable.exists():
@@ -128,7 +128,7 @@ class Harness(ABC):
             raise TypeError("Harness requires an AgentConfig")
         if not isinstance(serializer, HarnessSerializer):
             raise TypeError("Harness requires a HarnessSerializer")
-        self._cfg = cfg
+        self.cfg = cfg
         self._serializer = serializer
         self._run_lock = Lock()
         self._state = HarnessState.READY
@@ -159,7 +159,7 @@ class Harness(ABC):
             product = None
             try:
                 try:
-                    product = self._serializer.serialize(context, self._cfg.env.runtime_workspace)
+                    product = self._serializer.serialize(context, self.cfg.env.runtime_workspace)
                     if not isinstance(product, HarnessContext):
                         raise TypeError("serialize must return a HarnessContext")
                 except NotImplementedError as error:
@@ -205,7 +205,7 @@ class Harness(ABC):
             if self._state is not HarnessState.READY:
                 raise RuntimeError(f"Harness is {self._state.value}")
             context.validate()
-            product = self._serializer.serialize(context, self._cfg.env.runtime_workspace)
+            product = self._serializer.serialize(context, self.cfg.env.runtime_workspace)
             if not isinstance(product, HarnessContext):
                 raise TypeError("serialize must return a HarnessContext")
             return self._serializer.tokenUsage(product, unit)

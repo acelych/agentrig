@@ -2,7 +2,6 @@
 
 import sys
 from threading import Event, Thread
-from time import monotonic, sleep
 
 import pytest
 
@@ -33,18 +32,20 @@ def test_output_exit_failure_and_timeout(tmp_path, execution_for):
 def test_cancel_overlap_reset_and_close(tmp_path, execution_for):
     execution = execution_for(tmp_path)
     results = []
-    thread = Thread(target=lambda: results.append(execution.execute([sys.executable, "-c", "import time; time.sleep(30)"])))
+    started = Event()
+    thread = Thread(target=lambda: results.append(execution.execute(
+        [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+        on_stdout=lambda line: started.set())))
     thread.start()
-    deadline = monotonic() + 5
-    while execution._active_process is None and monotonic() < deadline:
-        sleep(0.01)
-    assert execution._active_process is not None
-    with pytest.raises(RuntimeError):
-        execution.execute([sys.executable, "-c", "pass"])
-    with pytest.raises(RuntimeError):
-        execution.resetCancellation()
-    execution.cancel()
-    thread.join(5)
+    try:
+        assert started.wait(5)
+        with pytest.raises(RuntimeError):
+            execution.execute([sys.executable, "-c", "pass"])
+        with pytest.raises(RuntimeError):
+            execution.resetCancellation()
+    finally:
+        execution.cancel()
+        thread.join(5)
     assert not thread.is_alive() and results[0].status == "cancelled"
     assert execution.execute([sys.executable]).status == "cancelled"
     execution.resetCancellation()

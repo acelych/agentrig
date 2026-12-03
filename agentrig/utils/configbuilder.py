@@ -25,7 +25,7 @@ class EnvConfigBuilder:
     HOME_CACHE: Path = HOME / "cache"
 
     def __init__(self, root):
-        self._root = root
+        self.root = root
         self._workspace = None
         self._paths = ()
         self._env_vals = {}
@@ -45,37 +45,37 @@ class EnvConfigBuilder:
         if value is _UNSET:
             return self._workspace
         self._workspace = None if value is None else EnvConfig._path(value, "workspace")
-        return self._root
+        return self.root
 
     def paths(self, value=_UNSET):
         if value is _UNSET:
             return self._paths
         self._paths = EnvConfig._normalizePaths(value)
-        return self._root
+        return self.root
 
     def env_vals(self, value=_UNSET):
         if value is _UNSET:
             return dict(self._env_vals)
         self._env_vals = EnvConfig._normalizeEnvVals(value)
-        return self._root
+        return self.root
 
     def mode(self, value=_UNSET):
         if value is _UNSET:
             return self._mode
         self._mode = EnvConfig._modeValue(value)
-        return self._root
+        return self.root
 
 
 class ProviderConfigBuilder:
     def __init__(self, root):
-        self._root = root
+        self.root = root
         self._providers = {}
 
     def providers(self, value=_UNSET):
         if value is _UNSET:
             return dict(self._providers)
         self._providers = dict(ProviderConfig(value).providers)
-        return self._root
+        return self.root
 
     @staticmethod
     def getProvidedModelList(spec):
@@ -131,7 +131,7 @@ class ProviderConfigBuilder:
 
 class HarnessConfigBuilder:
     def __init__(self, root):
-        self._root = root
+        self.root = root
         self._name = "native"
         self._options = {}
 
@@ -145,17 +145,17 @@ class HarnessConfigBuilder:
         if name != self._name:
             self._options = {}
         self._name = name
-        return self._root
+        return self.root
 
     def options(self, value=_UNSET):
         if value is _UNSET:
             return deepcopy(self._options)
         self._options = HarnessConfig._plainOptions(value)
-        return self._root
+        return self.root
 
     def default(self, target=None):
         factory = self._resolveFactory(target)
-        candidate = AgentConfigBuilder(self._root)
+        candidate = AgentConfigBuilder(self.root)
         env = (candidate.env.workspace(), candidate.env.paths(),
                candidate.env.env_vals(), candidate.env.mode())
         factory.default(candidate)
@@ -170,10 +170,10 @@ class HarnessConfigBuilder:
             raise ValueError("Agent model must be a ModelSpec or None")
         harness = HarnessConfig(candidate.harness.name(), candidate.harness.options())
         options = candidate.harness.options()
-        self._root.provider.providers(providers)
-        self._root.model(model)
-        self._root.harness.name(harness.name).harness.options(options)
-        return self._root
+        self.root.provider.providers(providers)
+        self.root.model(model)
+        self.root.harness.name(harness.name).harness.options(options)
+        return self.root
 
     def _resolveFactory(self, target=None):
         from .. import harness

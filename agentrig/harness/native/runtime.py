@@ -5,16 +5,16 @@ import math
 import os
 import sys
 import sysconfig
+from copy import deepcopy
 from decimal import Decimal
+from importlib.resources import files
 from pathlib import Path
 
 from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
 from ...utils.context import ToolStatus
 from ...utils.result import AgentResultStatus
-from .model import NativeProtocol, NativeProtocolError
 from .serializer import NativeContext, NativeSerializer
-from .tools import NativeTools
 
 
 class NativeHarnessFactory(HarnessFactory):
@@ -70,7 +70,7 @@ class NativeHarnessFactory(HarnessFactory):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             invalid.append("harness.options.requestTimeout")
         tools = options.get("allowedTools", [])
-        if not isinstance(tools, (list, tuple)) or any(not isinstance(tool, str) or tool not in NativeTools.KNOWN_TOOLS for tool in tools):
+        if not isinstance(tools, (list, tuple)) or any(not isinstance(tool, str) or tool not in NativeHarness.KNOWN_TOOLS for tool in tools):
             invalid.append("harness.options.allowedTools")
         if missing or invalid:
             raise ValueError(f"Native configuration: supplied={supplied}; missing={missing}; invalid={invalid}")
@@ -95,7 +95,7 @@ class NativeHarnessFactory(HarnessFactory):
             value = sysconfig.get_config_var(name)
             if isinstance(value, str) and value:
                 candidates.append(Path(value))
-        result = list(cls._getPosixRuntimePaths(executable))
+        result = list(cls.getPosixRuntimePaths(executable))
         for path in candidates:
             if path.exists():
                 for actual in (path, path.resolve()):
@@ -112,15 +112,46 @@ class NativeHarnessFactory(HarnessFactory):
 class NativeHarness(Harness):
     """Run a model conversation through the caller's resident Execution."""
 
+    RUN_COMMAND = "run_command"
+    KNOWN_TOOLS = (RUN_COMMAND,)
+    DEFINITIONS = {
+        RUN_COMMAND: {
+            "type": "function",
+            "function": {
+                "name": RUN_COMMAND,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                        "input": {"type": "string"},
+                    },
+                    "required": ["argv"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+
+    @classmethod
+    def definitions(cls, allowed):
+        if cls.RUN_COMMAND not in allowed:
+            return []
+        description = files("agentrig").joinpath(
+            "prompts", "native-run-command.md",
+        ).read_text(encoding="utf-8").strip()
+        definition = deepcopy(cls.DEFINITIONS[cls.RUN_COMMAND])
+        definition["function"]["description"] = description
+        return [definition]
+
     def _run(self, execution, context, result, on_turn=None):
         if not isinstance(context, NativeContext):
             raise TypeError("NativeHarness requires NativeContext")
-        model = self._cfg.model()
-        provider = self._cfg.provider_config.require(model.provider)
-        options = self._cfg.harness.options
+        model = self.cfg.model()
+        provider = self.cfg.provider_config.require(model.provider)
+        options = self.cfg.harness.options
         timeout = options.get("requestTimeout", 60)
         allowed = tuple(options.get("allowedTools", ()))
-        tools = NativeTools.definitions(allowed)
+        tools = self.definitions(allowed)
         pending = []
         try:
             while True:
@@ -145,7 +176,7 @@ class NativeHarness(Harness):
                     return result
                 response = None
                 try:
-                    response = NativeProtocol.parseStrictJson(process.stdout)
+                    response = self.serializer.parseStrictJson(process.stdout)
                     if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                         raise ValueError("invalid worker response")
                     if not response["ok"]:
@@ -156,13 +187,19 @@ class NativeHarness(Harness):
                             f"Model HTTP request failed: {worker_error}",
                         )
                         return result
+                    body = response.get("body")
+                    if isinstance(body, str):
+                        body = self.serializer.parseStrictJson(body)
+                    elif not isinstance(body, dict):
+                        raise ValueError("invalid worker body")
+                    response["body"] = body
                 except (ValueError, RuntimeError) as error:
                     result.markFailed(f"Model response failed: {error}")
                     return result
                 try:
-                    reply = NativeProtocol.parseCompletion(response.get("body"))
-                except NativeProtocolError as error:
-                    message = NativeProtocol.partialAssistantMessage(response.get("body"))
+                    reply = self.serializer.parseCompletion(response.get("body"))
+                except ValueError as error:
+                    message = self.serializer.partialAssistantMessage(response.get("body"))
                     if message is not None:
                         context.messages.append(message)
                         if on_turn is not None:
@@ -172,29 +209,29 @@ class NativeHarness(Harness):
                             result.appendText(message["content"])
                     result.markFailed(f"Model response failed: {error}")
                     return result
-                pending = list(reply.tool_calls)
-                assistant = {"role": "assistant", "content": reply.content or None}
+                pending = list(reply["tool_calls"])
+                assistant = {"role": "assistant", "content": reply["content"] or None}
                 if pending:
-                    assistant["tool_calls"] = [{"id": call.id, "type": "function", "function": {"name": call.name, "arguments": call.arguments}} for call in pending]
-                if reply.reasoning is not None:
-                    assistant["reasoning_content"] = reply.reasoning
+                    assistant["tool_calls"] = [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in pending]
+                if reply["reasoning"] is not None:
+                    assistant["reasoning_content"] = reply["reasoning"]
                 context.messages.append(assistant)
                 if on_turn is not None:
                     for turn in self.serializer.deserialize(context):
                         on_turn(turn)
-                if reply.content:
-                    result.appendText(reply.content)
-                if not reply.tool_calls:
+                if reply["content"]:
+                    result.appendText(reply["content"])
+                if not reply["tool_calls"]:
                     result.markSucceeded()
                     return result
                 while pending:
                     call = pending[0]
-                    if call.name != "run_command" or call.name not in allowed:
+                    if call["name"] != "run_command" or call["name"] not in allowed:
                         status, error = ToolStatus.REJECTED, "tool is not allowed"
                         response = {"status": "rejected", "error": error}
                     else:
                         try:
-                            values = NativeTools.validateRunCommand(call.arguments)
+                            values = self.serializer.validateRunCommand(call["arguments"])
                         except ValueError as exc:
                             status, error = ToolStatus.REJECTED, f"invalid arguments: {exc}"
                             response = {"status": "rejected", "error": error}
@@ -209,7 +246,7 @@ class NativeHarness(Harness):
                             else:
                                 status, error = ToolStatus.FAILED, "command infrastructure failed"
                                 response = {"status": "failed", "error": error, "returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
-                    context.messages.append({"role": "tool", "tool_call_id": call.id,
+                    context.messages.append({"role": "tool", "tool_call_id": call["id"],
                                              "content": json.dumps(response, ensure_ascii=False)})
                     pending.pop(0)
                     if on_turn is not None:
@@ -226,7 +263,7 @@ class NativeHarness(Harness):
                 cancelled = result.status == AgentResultStatus.CANCELLED
                 status = ToolStatus.CANCELLED if cancelled else ToolStatus.REJECTED
                 error = "run ended before tool execution"
-                context.messages.append({"role": "tool", "tool_call_id": call.id,
+                context.messages.append({"role": "tool", "tool_call_id": call["id"],
                                          "content": json.dumps({"status": status.value, "error": error})})
                 if on_turn is not None:
                     for turn in self.serializer.deserialize(context):

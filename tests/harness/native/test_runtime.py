@@ -144,6 +144,7 @@ def test_worker_execution_failure_reports_only_safe_facts(tmp_path, status, retu
     harness(tmp_path, timeout=timeout)._run(execution, native, result)
     assert result.status is status_result
     assert result.error == expected
+    assert all(secret not in (result.error or "") for secret in ("raw model response", "secret stderr", "secret error", "private payload"))
     assert execution.calls[0][1]["timeout"] == timeout
 
 
@@ -196,6 +197,7 @@ def test_protocol_failure_preserves_text_without_executing_tools(tmp_path, finis
 @pytest.mark.parametrize("message,expected", [
     ({"role": "assistant", "content": ["invalid"], "reasoning_content": "valid"}, [(Reasoning, "valid")]),
     ({"role": "assistant", "content": "valid", "reasoning_content": {"invalid": True}}, [(Answer, "valid")]),
+    ({"role": "assistant", "content": "valid", "refusal": "unsupported"}, [(Answer, "valid")]),
     ({"role": "assistant", "content": 1, "reasoning_content": []}, []),
     ({"role": "user", "content": "invalid role", "reasoning_content": "invalid role"}, []),
 ])

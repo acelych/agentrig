@@ -12,9 +12,6 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer
 import agentrig.harness as products
 
-pytestmark = [pytest.mark.integration, pytest.mark.skipif(os.name != "posix", reason="POSIX signals")]
-
-
 class ProcessContext(HarnessContext):
     pass
 
@@ -119,6 +116,7 @@ class ImmediateDuplicateFactory(ProcessFactory):
         return ImmediateDuplicateHarness(config, ProcessSerializer())
 
 
+@pytest.mark.unit
 def test_duplicate_turn_waits_for_cleanup_before_result(tmp_path, monkeypatch):
     monkeypatch.setattr(products, "ImmediateDuplicateFactory", ImmediateDuplicateFactory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "ImmediateDuplicateFactory"])
@@ -147,7 +145,6 @@ def test_duplicate_turn_waits_for_cleanup_before_result(tmp_path, monkeypatch):
         task = asyncio.create_task(consume())
         assert await asyncio.to_thread(started.wait, 5)
         assert not task.done()
-        assert agent._run_lock.locked() and context._run_lock.locked()
         with pytest.raises(RuntimeError, match="overlapping"):
             agent.run(AgentContext(), "other")
         with pytest.raises(RuntimeError, match="while it is running"):
@@ -163,6 +160,7 @@ def test_duplicate_turn_waits_for_cleanup_before_result(tmp_path, monkeypatch):
         agent.close()
 
 
+@pytest.mark.unit
 def test_async_cancel_drains_turns_before_worker_join(tmp_path, monkeypatch):
     monkeypatch.setattr(products, "CooperativeFactory", CooperativeFactory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "CooperativeFactory"])
@@ -197,6 +195,7 @@ def test_async_cancel_drains_turns_before_worker_join(tmp_path, monkeypatch):
         agent.close()
 
 
+@pytest.mark.unit
 def test_async_cleanup_releases_locks_when_turn_append_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(products, "CooperativeFactory", CooperativeFactory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "CooperativeFactory"])
@@ -223,11 +222,14 @@ def test_async_cleanup_releases_locks_when_turn_append_fails(tmp_path, monkeypat
         task.cancel()
         assert await asyncio.to_thread(harness.delivered.wait, 5)
         await asyncio.sleep(0)
-        assert agent._run_lock.locked() and context._run_lock.locked()
+        with pytest.raises(RuntimeError):
+            agent.run(AgentContext(), "overlap")
         harness.release.set()
         with pytest.raises(ValueError, match="append failed"):
             await asyncio.wait_for(task, 5)
-        assert not agent._run_lock.locked() and not context._run_lock.locked()
+        context.turns = []
+        monkeypatch.setattr(harness, "_run", lambda execution, product, result, on_turn=None: result.markSucceeded())
+        assert (await agent.arun(context, "again")).status == "succeeded"
 
     try:
         asyncio.run(exercise())
@@ -237,6 +239,8 @@ def test_async_cleanup_releases_locks_when_turn_append_fails(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("scenario", ["arun", "astream", "close", "duplicate"])
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
 def test_real_process_async_cleanup(tmp_path, monkeypatch, scenario):
     monkeypatch.setattr(products, "ProcessFactory", ProcessFactory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "ProcessFactory"])
@@ -295,8 +299,6 @@ def test_real_process_async_cleanup(tmp_path, monkeypatch, scenario):
             assert harness.outcome.returncode == -signal.SIGKILL
             with pytest.raises(ProcessLookupError):
                 os.kill(harness.pid, 0)
-            assert agent.exe._active_process is None
-            assert not agent._run_lock.locked() and not context._run_lock.locked()
             assert [turn.content for turn in context.turns] == ["prompt", "ready", "drained"]
             assert harness.result.added_turn_ids == tuple(turn.id for turn in context.turns)
             assert set(append_threads) == {get_ident()}

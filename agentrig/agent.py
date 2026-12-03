@@ -129,94 +129,92 @@ class Agent:
                 "copyWorkspace destination must not contain the Agent workspace"
             )
 
-    def _operation(self, context: AgentContext, prompt, notify=None, requestCancel=None, workers=None, heldLocks=None):
+    def _acquireOperation(self, context, prompt):
         if not isinstance(context, AgentContext):
             raise TypeError("Agent run requires an AgentContext")
         prompt = Prompt.fromInput(prompt)
         with self._cancel_lock:
             if not self._run_lock.acquire(blocking=False):
                 raise RuntimeError("Agent does not support overlapping runs")
-            if heldLocks is not None:
-                heldLocks.append(self._run_lock)
             try:
                 if self._closed or self._closing:
                     raise RuntimeError("Cannot run a closed agent")
                 self._execution.resetCancellation()
             except BaseException:
-                if heldLocks is None:
-                    self._run_lock.release()
+                self._run_lock.release()
                 raise
-        contextAcquired = False
         try:
-            if not context._run_lock.acquire(blocking=False):
-                raise RuntimeError(
-                    "Agent context is already in use by another run"
-                )
-            contextAcquired = True
-            if heldLocks is not None:
-                heldLocks.append(context._run_lock)
             context.validate()
             before = {turn.id for turn in context.turns}
             if prompt.id in before:
                 raise ValueError("duplicate turn id")
-            result = AgentResult()
-            candidate = AgentContext(
-                context.id,
-                revision=context.revision,
-                persist=context.persist,
-                turns=[*context.turns, prompt],
-            )
-            queue = Queue()
-            done = object()
-            added = []
-            promptAppended = False
-            failure = None
-            fatal = None
+            return prompt
+        except BaseException:
+            self._run_lock.release()
+            raise
 
-            def ensurePrompt():
-                nonlocal promptAppended
-                if not promptAppended:
-                    context.turns.append(prompt)
-                    added.append(prompt)
-                    promptAppended = True
+    def _releaseOperation(self):
+        self._run_lock.release()
 
-            def deliver(item):
-                queue.put(item)
-                if notify is not None:
-                    notify()
+    def _startOperation(self, context, prompt, notify=None, requestCancel=None):
+        result = AgentResult()
+        candidate = AgentContext(
+            persist=context.persist,
+            turns=[*context.turns, prompt],
+        )
+        candidate.id = context.id
+        candidate.revision = context.revision
+        queue = Queue()
+        done = object()
+        added = []
+        promptAppended = False
+        failure = None
+        fatal = None
 
-            def appendTurn(item):
-                nonlocal failure
-                ensurePrompt()
-                if not isinstance(item, TurnContext) or any(turn.id == item.id for turn in context.turns):
-                    failure = "Harness emitted an invalid or duplicate turn"
-                    if requestCancel is None:
-                        self._execution.cancel()
-                    else:
-                        requestCancel()
-                    return False
-                context.turns.append(item)
-                added.append(item)
-                return True
+        def ensurePrompt():
+            nonlocal promptAppended
+            if not promptAppended:
+                context.turns.append(prompt)
+                added.append(prompt)
+                promptAppended = True
 
-            def work():
-                nonlocal fatal
-                try:
-                    self._harness.run(self._execution, candidate, result, on_turn=deliver)
-                except KeyboardInterrupt:
-                    result.markCancelled()
-                except Exception as error:
-                    result.markFailed(f"{type(error).__name__}: {error}")
-                except BaseException as error:
-                    result.markFailed(f"{type(error).__name__}: {error}")
-                    fatal = error
-                finally:
-                    deliver(done)
+        def deliver(item):
+            queue.put(item)
+            if notify is not None:
+                notify()
 
-            worker = Thread(target=work, daemon=True)
-            if workers is not None:
-                workers.append(worker)
-            worker.start()
+        def appendTurn(item):
+            nonlocal failure
+            ensurePrompt()
+            if not isinstance(item, TurnContext) or any(turn.id == item.id for turn in context.turns):
+                failure = "Harness emitted an invalid or duplicate turn"
+                if requestCancel is None:
+                    self._execution.cancel()
+                else:
+                    requestCancel()
+                return False
+            context.turns.append(item)
+            added.append(item)
+            return True
+
+        def work():
+            nonlocal fatal
+            try:
+                self._harness.run(self._execution, candidate, result, on_turn=deliver)
+            except KeyboardInterrupt:
+                result.markCancelled()
+            except Exception as error:
+                result.markFailed(f"{type(error).__name__}: {error}")
+            except BaseException as error:
+                result.markFailed(f"{type(error).__name__}: {error}")
+                fatal = error
+            finally:
+                deliver(done)
+
+        worker = Thread(target=work, daemon=True)
+        worker.start()
+
+        def iterate():
             finished = False
             try:
                 while True:
@@ -237,30 +235,109 @@ class Agent:
                     item = queue.get_nowait()
                     if item is not done:
                         appendTurn(item)
-                if result._started:
+                if result.started:
                     ensurePrompt()
                 if failure is not None:
                     result.markFailed(failure)
                 result.setContextTurns(context.id, [turn.id for turn in context.turns if any(turn is item for item in added)])
             if fatal is not None:
                 raise fatal
-        finally:
-            if heldLocks is None:
-                if contextAcquired:
-                    context._run_lock.release()
-                self._run_lock.release()
-        yield result
+            yield result
+
+        return iterate(), worker
+
+    @staticmethod
+    async def _finishAsyncCleanup(cleanup):
+        if cleanup is None:
+            return
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        cleanup.result()
+
+    @staticmethod
+    async def _drainAsyncOperation(operation, notifications, cleanup, waiting):
+        interrupted = False
+        completed = False
+        while not cleanup.done():
+            while not waiting or not notifications.empty():
+                if waiting:
+                    notifications.get_nowait()
+                    waiting = False
+                try:
+                    item = next(operation)
+                except StopIteration:
+                    completed = True
+                    break
+                if item is None:
+                    waiting = True
+            if cleanup.done():
+                break
+            notification = asyncio.create_task(notifications.get())
+            try:
+                done, _ = await asyncio.wait(
+                    (cleanup, notification),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except asyncio.CancelledError:
+                interrupted = True
+                if notification.done() and not notification.cancelled():
+                    notification.result()
+                    waiting = False
+                else:
+                    notification.cancel()
+                continue
+            if notification in done:
+                notification.result()
+                waiting = False
+            else:
+                notification.cancel()
+        cleanup.result()
+        while not completed:
+            if waiting:
+                try:
+                    await notifications.get()
+                except asyncio.CancelledError:
+                    interrupted = True
+                    continue
+                waiting = False
+            try:
+                item = next(operation)
+            except StopIteration:
+                break
+            if item is None:
+                waiting = True
+        if interrupted:
+            raise asyncio.CancelledError
 
     def stream(
         self, context: AgentContext,
         prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
         | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
     ) -> Iterator[TurnContext | AgentResult]:
-        operation = self._operation(context, prompt)
+        prompt = self._acquireOperation(context, prompt)
+        operation = None
+        released = False
         try:
-            yield from operation
+            operation, worker = self._startOperation(context, prompt)
+            for item in operation:
+                if isinstance(item, AgentResult):
+                    worker.join()
+                    try:
+                        operation.close()
+                    finally:
+                        self._releaseOperation()
+                        released = True
+                yield item
         finally:
-            operation.close()
+            try:
+                if operation is not None:
+                    operation.close()
+            finally:
+                if not released:
+                    self._releaseOperation()
 
     def run(
         self, context: AgentContext,
@@ -279,9 +356,15 @@ class Agent:
     ) -> AsyncIterator[TurnContext | AgentResult]:
         loop = asyncio.get_running_loop()
         notifications = asyncio.Queue()
-        workers = []
-        heldLocks = []
+        worker = None
         cleanup = None
+        released = False
+
+        def releaseOperation():
+            nonlocal released
+            if not released:
+                self._releaseOperation()
+                released = True
 
         def requestCancel():
             nonlocal cleanup
@@ -290,17 +373,25 @@ class Agent:
                     try:
                         self._execution.cancel()
                     finally:
-                        workers[0].join()
+                        worker.join()
                 cleanup = asyncio.create_task(asyncio.to_thread(cancelAndJoin))
 
-        operation = self._operation(
-            context, prompt,
-            lambda: loop.call_soon_threadsafe(notifications.put_nowait, None),
-            requestCancel, workers, heldLocks,
-        )
+        def requestJoin():
+            nonlocal cleanup
+            if cleanup is None:
+                cleanup = asyncio.create_task(asyncio.to_thread(worker.join))
+            return cleanup
+
+        prompt = self._acquireOperation(context, prompt)
+        operation = None
         completed = False
         waiting = False
         try:
+            operation, worker = self._startOperation(
+                context, prompt,
+                lambda: loop.call_soon_threadsafe(notifications.put_nowait, None),
+                requestCancel,
+            )
             while True:
                 try:
                     item = next(operation)
@@ -313,91 +404,35 @@ class Agent:
                     waiting = False
                 else:
                     if isinstance(item, AgentResult):
-                        if cleanup is not None:
-                            await asyncio.shield(cleanup)
-                            cleanup.result()
+                        await asyncio.shield(requestJoin())
+                        cleanup.result()
                         try:
                             operation.close()
                         finally:
-                            for lock in reversed(heldLocks):
-                                lock.release()
-                            heldLocks.clear()
+                            releaseOperation()
                         completed = True
                     yield item
                     if completed:
                         break
         finally:
             try:
-                if not completed and operation.gi_frame is not None:
+                if operation is not None and not completed and operation.gi_frame is not None:
                     requestCancel()
-                    # Keep consuming on the event-loop thread while the worker exits.
-                    interrupted = False
-                    while not cleanup.done():
-                        while not waiting or not notifications.empty():
-                            if waiting:
-                                notifications.get_nowait()
-                                waiting = False
-                            try:
-                                item = next(operation)
-                            except StopIteration:
-                                completed = True
-                                break
-                            if item is None:
-                                waiting = True
-                        if cleanup.done():
-                            break
-                        notification = asyncio.create_task(notifications.get())
-                        try:
-                            done, _ = await asyncio.wait(
-                                (cleanup, notification),
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                        except asyncio.CancelledError:
-                            interrupted = True
-                            if notification.done() and not notification.cancelled():
-                                notification.result()
-                                waiting = False
-                            else:
-                                notification.cancel()
-                            continue
-                        if notification in done:
-                            notification.result()
-                            waiting = False
-                        else:
-                            notification.cancel()
+                    await self._drainAsyncOperation(
+                        operation, notifications, cleanup, waiting,
+                    )
+                elif worker is not None and not completed:
+                    await asyncio.shield(requestJoin())
                     cleanup.result()
-                    while not completed:
-                        if waiting:
-                            try:
-                                await notifications.get()
-                            except asyncio.CancelledError:
-                                interrupted = True
-                                continue
-                            waiting = False
-                        try:
-                            item = next(operation)
-                        except StopIteration:
-                            break
-                        if item is None:
-                            waiting = True
-                    if interrupted:
-                        raise asyncio.CancelledError
             except BaseException:
-                if cleanup is not None:
-                    while not cleanup.done():
-                        try:
-                            await asyncio.shield(cleanup)
-                        except asyncio.CancelledError:
-                            continue
-                    cleanup.result()
+                await self._finishAsyncCleanup(cleanup)
                 raise
             finally:
                 try:
-                    operation.close()
+                    if operation is not None:
+                        operation.close()
                 finally:
-                    for lock in reversed(heldLocks):
-                        lock.release()
-                    heldLocks.clear()
+                    releaseOperation()
 
     async def arun(
         self, context: AgentContext,

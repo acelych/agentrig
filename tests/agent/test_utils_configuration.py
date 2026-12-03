@@ -12,9 +12,6 @@ from agentrig.utils.configbuilder import AgentConfigBuilder, EnvConfigBuilder, P
 import agentrig.harness as harness
 from agentrig.harness import RequiredPath
 
-pytestmark = pytest.mark.unit
-
-
 @pytest.fixture
 def factory(monkeypatch):
     class TestFactory(harness.HarnessFactory):
@@ -59,6 +56,7 @@ def provider_document():
                        "api_key": "secret", "models": [model().toJson()]}}
 
 
+@pytest.mark.unit
 def test_model_roundtrip_and_effect_validation():
     selected = model().selectEffect("high")
     assert ModelSpec.fromJson(selected.toJson()) == selected
@@ -73,6 +71,7 @@ def test_model_roundtrip_and_effect_validation():
         ModelSpec("vendor", "unknown", "m")
 
 
+@pytest.mark.unit
 def test_provider_validation_and_frozen_values():
     spec = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret", (model(),))
     providers = ProviderConfig({"vendor": spec})
@@ -104,6 +103,7 @@ def test_provider_validation_and_frozen_values():
         frozen.options["nested"][1]["enabled"] = False
 
 
+@pytest.mark.unit
 def test_harness_name_owns_product_options_and_validates_before_change():
     builder = AgentConfigBuilder().harness.options({"option": [1]})
     builder.harness.name("native")
@@ -120,6 +120,7 @@ def test_harness_name_owns_product_options_and_validates_before_change():
     assert copied.harness.options() == {"new": True}
 
 
+@pytest.mark.integration
 def test_factory_build_and_derivation(factory, tmp_path, monkeypatch):
     monkeypatch.setattr(EnvConfigBuilder, "HOME", tmp_path)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", tmp_path / "contexts")
@@ -145,6 +146,25 @@ def test_factory_build_and_derivation(factory, tmp_path, monkeypatch):
     cfg.close()
 
 
+@pytest.mark.unit
+def test_runtime_environment_snapshot_and_sandbox(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_TEST_HOST", "host")
+    directories = dict(home=tmp_path, home_contexts=tmp_path / "contexts", home_cache=tmp_path / "cache")
+    host = EnvConfig(env_vals={"AGENT_TEST_HOST": "initial"}, **directories)
+    snapshot = host.runtime_env_vals()
+    host.setEnv("AGENT_TEST_HOST", "changed")
+    host.updateEnv({"OTHER": "value"})
+    host.unsetEnv("OTHER")
+    assert snapshot["AGENT_TEST_HOST"] == host.env_vals["AGENT_TEST_HOST"] == "initial"
+    assert host.runtime_env_vals()["AGENT_TEST_HOST"] == "changed"
+    assert "OTHER" not in host.runtime_env_vals()
+    with pytest.raises(TypeError):
+        snapshot["x"] = "y"
+    sandbox = EnvConfig(mode="sandbox", **directories)
+    assert "AGENT_TEST_HOST" not in sandbox.runtime_env_vals()
+
+
+@pytest.mark.integration
 def test_host_skips_sandbox_path_discovery(factory, monkeypatch):
     def fail(cls, env_vals, home_cache):
         pytest.fail("host must not discover sandbox paths")
@@ -153,6 +173,7 @@ def test_host_skips_sandbox_path_discovery(factory, monkeypatch):
         assert cfg.env.runtime_paths == ()
 
 
+@pytest.mark.integration
 def test_config_owns_factory_private_cache(factory, tmp_path, monkeypatch):
     home = tmp_path / "home"
     cache = (home / "cache" / "product" / "agent-test").absolute()
@@ -168,6 +189,7 @@ def test_config_owns_factory_private_cache(factory, tmp_path, monkeypatch):
     assert not cache.exists()
 
 
+@pytest.mark.integration
 def test_standalone_config_context_closes_workspace_on_exception(factory):
     with pytest.raises(ValueError, match="body error"):
         with AgentConfigBuilder().harness.name("test").build() as cfg:
@@ -183,6 +205,7 @@ def test_standalone_config_context_closes_workspace_on_exception(factory):
             pass
 
 
+@pytest.mark.integration
 def test_standalone_config_close_preserves_caller_workspace(factory, tmp_path):
     cfg = AgentConfigBuilder().harness.name("test").env.workspace(tmp_path).build()
     cfg.close()
@@ -192,6 +215,7 @@ def test_standalone_config_close_preserves_caller_workspace(factory, tmp_path):
         cfg.env.runtime_workspace
 
 
+@pytest.mark.integration
 def test_standalone_config_close_can_retry_after_workspace_release_fails(factory, monkeypatch):
     import agentrig.utils.config as module
 
@@ -212,6 +236,7 @@ def test_standalone_config_close_can_retry_after_workspace_release_fails(factory
         cfg.env.runtime_workspace
 
 
+@pytest.mark.unit
 def test_factory_duplicate_and_conflicting_paths(factory, monkeypatch):
     builder = AgentConfigBuilder().harness.name("test").env.mode("sandbox")
     builder.env.paths((("product", True),))
@@ -226,6 +251,7 @@ def test_factory_duplicate_and_conflicting_paths(factory, monkeypatch):
         builder.validate()
 
 
+@pytest.mark.unit
 def test_factory_class_target_rejects_duplicate_name(monkeypatch):
     class DuplicateNative(harness.NativeHarnessFactory):
         pass
@@ -240,6 +266,7 @@ def test_factory_class_target_rejects_duplicate_name(monkeypatch):
     assert builder.harness.name() == "native" and builder.harness.options() == {}
 
 
+@pytest.mark.integration
 def test_default_global_document_and_provider_list(tmp_path, monkeypatch):
     home = tmp_path / ".agents" / "agentrig"
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
@@ -257,6 +284,7 @@ def test_default_global_document_and_provider_list(tmp_path, monkeypatch):
     assert AgentConfigBuilder.getProviderList() == providers
 
 
+@pytest.mark.integration
 def test_provider_list_ignores_invalid_defaults(tmp_path, monkeypatch):
     home = tmp_path / ".agents" / "agentrig"
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
@@ -274,6 +302,7 @@ def test_provider_list_ignores_invalid_defaults(tmp_path, monkeypatch):
         AgentConfigBuilder.default()
 
 
+@pytest.mark.integration
 def test_home_dynamic_default_and_builder(factory, tmp_path, monkeypatch):
     first, second = tmp_path / "first", tmp_path / "second"
     for name, value in (("HOME", first), ("HOME_CONTEXTS", first / "contexts"), ("HOME_CACHE", first / "cache")):
@@ -293,6 +322,7 @@ def test_home_dynamic_default_and_builder(factory, tmp_path, monkeypatch):
         builder.build()
 
 
+@pytest.mark.unit
 def test_env_config_builder_home_updates_all_path_constants(tmp_path, monkeypatch):
     monkeypatch.setattr(EnvConfigBuilder, "HOME", EnvConfigBuilder.HOME)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", EnvConfigBuilder.HOME_CONTEXTS)
@@ -313,6 +343,7 @@ def test_env_config_builder_home_updates_all_path_constants(tmp_path, monkeypatc
     assert EnvConfigBuilder.HOME_CACHE == target / "cache"
 
 
+@pytest.mark.unit
 def test_factory_class_and_native_default(monkeypatch):
     builder = AgentConfigBuilder()
     assert builder.harness.name(harness.NativeHarnessFactory) is builder
@@ -341,6 +372,7 @@ def test_factory_class_and_native_default(monkeypatch):
     assert builder.harness.name() == "native"
 
 
+@pytest.mark.unit
 def test_harness_default_failure_does_not_change_builder(monkeypatch):
     builder = AgentConfigBuilder().harness.options({"requestTimeout": 1})
     original = AgentConfigBuilder(builder)
@@ -359,6 +391,7 @@ def test_harness_default_failure_does_not_change_builder(monkeypatch):
 
 
 @pytest.mark.parametrize("field", ["workspace", "paths", "env_vals", "mode", "name"])
+@pytest.mark.unit
 def test_harness_default_rejects_changes_outside_its_scope(monkeypatch, tmp_path, field):
     builder = AgentConfigBuilder().harness.options({"original": True})
     original = AgentConfigBuilder(builder)
@@ -383,6 +416,7 @@ def test_harness_default_rejects_changes_outside_its_scope(monkeypatch, tmp_path
         original.harness.name(), original.harness.options(), original.model())
 
 
+@pytest.mark.unit
 def test_harness_default_commits_overwrite_values(monkeypatch, tmp_path):
     spec = ProviderSpec("p", ApiFormat.OPENAI, "https://example.test", "key")
     builder = AgentConfigBuilder().env.env_vals({"A": "B"}).provider.providers([spec])
@@ -399,9 +433,10 @@ def test_harness_default_commits_overwrite_values(monkeypatch, tmp_path):
     assert builder.provider.providers() == {}
 
 
+@pytest.mark.unit
 def test_load_rejects_legacy_and_duplicate_json(tmp_path):
     target = tmp_path / "blueprint.json"
-    target.write_text('{"env": {}, "env": {}}')
+    target.write_text('{"env": {}, "env": {}}', encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate"):
         AgentConfigBuilder.load(target)
     target.write_text(json.dumps({
@@ -409,11 +444,12 @@ def test_load_rejects_legacy_and_duplicate_json(tmp_path):
         "harness": {"name": "native", "options": {}},
         "provider_config": {"p": {"gateway": "https://example.test", "api_key": "x"}},
         "model": None,
-    }))
+    }), encoding="utf-8")
     with pytest.raises(ValueError):
         AgentConfigBuilder.load(target)
 
 
+@pytest.mark.unit
 def test_gateway_discovery_and_verification(monkeypatch):
     import agentrig.utils.configbuilder as module
 

@@ -22,7 +22,7 @@ def test_shared_result_collects_and_reports_context_turns():
 def test_failures_and_invalid_values():
     result = AgentResult().markFailed("failed")
     assert result.status is AgentResultStatus.FAILED and not result.complete
-    assert not hasattr(result, "error_kind")
+    assert result.error == "failed" and not hasattr(result, "error_kind")
     assert result.markUnsupported("no projection").status == "unsupported"
     assert result.markCancelled().error is None
     with pytest.raises(ValueError):

@@ -46,7 +46,7 @@ class Execution:
             raise TypeError("Execution requires an AgentConfig")
         if cfg.env.mode not in {"host", "sandbox"}:
             raise ValueError("Invalid execution mode")
-        self._cfg = cfg
+        self.cfg = cfg
         self._active_process = None
         self._cancel_requested = Event()
         self._process_lock = Lock()
@@ -70,7 +70,7 @@ class Execution:
             raise RuntimeError("Execution is closed")
 
     def _command(self, argv, workspace, paths):
-        if self._cfg.env.mode == "host":
+        if self.cfg.env.mode == "host":
             return list(argv)
         backend = shutil.which("bwrap")
         if backend is None:
@@ -111,9 +111,9 @@ class Execution:
                 raise RuntimeError("Execution already has an active process")
             if self._cancel_requested.is_set():
                 return ExecutionResult("cancelled", None)
-            workspace = self._cfg.env.runtime_workspace
-            paths = self._cfg.env.runtime_paths
-            values = dict(self._cfg.env.runtime_env_vals())
+            workspace = self.cfg.env.runtime_workspace
+            paths = self.cfg.env.runtime_paths
+            values = dict(self.cfg.env.runtime_env_vals())
             values.update(overrides)
             try:
                 command = self._command(argv, workspace, paths)
@@ -186,7 +186,7 @@ class Execution:
                     status = "cancelled"
             stdout = output["stdout"].decode("utf-8", errors="replace")
             stderr = output["stderr"].decode("utf-8", errors="replace")
-            if self._cfg.env.mode == "sandbox" and status == "exited" and process.returncode and stderr.startswith("bwrap:"):
+            if self.cfg.env.mode == "sandbox" and status == "exited" and process.returncode and stderr.startswith("bwrap:"):
                 status, error = "failed", stderr.strip()
         except Exception as exc:
             status, error = "failed", str(exc)

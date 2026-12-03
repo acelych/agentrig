@@ -89,7 +89,16 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
     assert tool_parts[0]["state"]["input"] == {"command": "pytest -q"}
 
     # OpenCode bash output replays cleanly in Native (with input=None).
-    oc_tool = BashToolCall("c2", ToolStatus.SUCCEEDED, "ls -la", "files\n", "", input=None, exit_code=0)
+    exported = opencode.serialize(AgentContext(turns=[Prompt("list")]), tmp_path)
+    exported.readExport({"info": {"id": exported.session_id}, "messages": [{
+        "info": {"id": "reply", "role": "assistant"}, "parts": [{
+            "id": "part", "type": "tool", "tool": "bash", "callID": "c2",
+            "state": {"status": "completed", "input": {"command": "ls -la"},
+                      "output": "files\n", "metadata": {"output": "files\n", "exit": 0, "truncated": False}},
+        }],
+    }]})
+    oc_tool, = opencode.deserialize(exported)
+    assert isinstance(oc_tool, BashToolCall)
     replayed_native = native.serialize(AgentContext(turns=[Prompt("list"), oc_tool, Prompt("next")]), tmp_path)
     assert json.loads(replayed_native.messages[2]["tool_calls"][0]["function"]["arguments"]) == {"argv": ["ls", "-la"]}
 

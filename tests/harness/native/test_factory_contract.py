@@ -2,8 +2,7 @@
 
 import pytest
 
-from agentrig.harness.native import NativeHarnessFactory
-from agentrig.harness.native.model import NativeProtocol, NativeProtocolError
+from agentrig.harness.native import NativeHarnessFactory, NativeSerializer
 from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
 
@@ -62,12 +61,12 @@ def test_factory_default_preserves_explicit_provider_and_model():
 def test_stop_cannot_contain_tool_calls():
     body = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": None,
             "tool_calls": [{"id": "1", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}]}}]}
-    with pytest.raises(NativeProtocolError, match="unresolved tool calls"):
-        NativeProtocol.parseCompletion(body)
+    with pytest.raises(ValueError, match="unresolved tool calls"):
+        NativeSerializer.parseCompletion(body)
 
 
 def test_unsupported_assistant_payload_fails_closed():
     body = {"choices": [{"finish_reason": "stop", "message": {
         "role": "assistant", "content": "answer", "refusal": "refused"}}]}
-    with pytest.raises(NativeProtocolError, match="Unsupported assistant field"):
-        NativeProtocol.parseCompletion(body)
+    with pytest.raises(ValueError, match="Unsupported assistant field"):
+        NativeSerializer.parseCompletion(body)

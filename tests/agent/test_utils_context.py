@@ -9,18 +9,19 @@ from agentrig.utils.context import (
     AgentContext, Answer, BashToolCall, CustomToolCall, EditToolCall,
     GrepToolCall, PersistContext, ProjectContext, Prompt, ReadToolCall,
     Reasoning, ReasoningState, SystemContext, ToolStatus, TurnContext,
+    WriteToolCall, GlobToolCall, WebFetchToolCall, SubagentToolCall,
 )
 
 pytestmark = pytest.mark.unit
 
 
 def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
-    context = AgentContext("ctx", persist=PersistContext(
+    context = AgentContext(persist=PersistContext(
         SystemContext("meta", "tools", {"skill": ("cue", "~/skill")}),
         ProjectContext(["project"], ["../project.md"]),
     ))
     context.turns.extend([
-        Prompt.fromInput(("work", ["./input.md"])),
+        Prompt.fromInput(("work", ["./input.md"], ["skill"])),
         Reasoning(ReasoningState.SUMMARY, "thinking"), Answer("answer"),
         ReadToolCall("read", ToolStatus.SUCCEEDED, "src/a", "body", False),
         EditToolCall("edit", ToolStatus.SUCCEEDED, "src/a", 1, "a", "b"),
@@ -28,11 +29,17 @@ def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
         GrepToolCall("grep", ToolStatus.SUCCEEDED, "x", [{"line": 1}], False),
         BashToolCall("bash", ToolStatus.SUCCEEDED, "true", "", "", exit_code=0),
         CustomToolCall("custom", ToolStatus.FAILED, "product", "tool", {"x": [1]}, {"reason": "bad"}, error="bad"),
+        WriteToolCall("write", "succeeded", "a", "body", True),
+        GlobToolCall("glob", "succeeded", "*.py", matches=["a.py"]),
+        WebFetchToolCall("web", "succeeded", "https://example.test", content="body"),
+        SubagentToolCall("subagent", "succeeded", "worker", "desc", "task"),
     ])
     document = json.loads(json.dumps(context.toJson()))
     restored = AgentContext.fromJson(document)
     assert restored.toJson() == document
     assert restored.persist.system.skills["skill"][1] == Path("~/skill")
+    assert restored.turns[0].skills == ["skill"]
+    assert restored.turns[-3].matches == (Path("a.py"),)
     assert restored.turns[4].call_id == restored.turns[5].call_id
     restored.turns.reverse()
     restored.turns.pop()
@@ -44,13 +51,13 @@ def test_defaults_and_prompt_input():
     prompt = Prompt.fromInput("hello")
     assert Prompt.fromInput(prompt) is prompt
     assert Prompt.fromInput(("hello", ["~/file"])).files == [Path("~/file")]
-    for invalid in (None, ["x", []], ("x", None), ("x", [42]), ("x", None, []), ("x", [], None)):
+    for invalid in (None, ["x", []], ("x", None), ("x", [42]), ("x", None, []), ("x", [], None), ("x", [], [""])):
         with pytest.raises((TypeError, ValueError)):
             Prompt.fromInput(invalid)
 
 
 def test_strict_documents_and_mutable_list_validation():
-    context = AgentContext("ctx", turns=[Prompt("one")])
+    context = AgentContext(turns=[Prompt("one")])
     document = context.toJson()
     document["persist"]["system"]["extra"] = 1
     with pytest.raises(ValueError):

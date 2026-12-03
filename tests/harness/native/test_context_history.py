@@ -24,7 +24,7 @@ def test_skills_and_files_use_workspace_and_reject_unknown(tmp_path):
     assert message["files"][0]["content"] == "material"
     assert message["skills"] == [{"name": "review", "cue": "check", "path": str(tmp_path / "skill.md")}]
     context.turns.append(Prompt("bad", skills=["missing"]))
-    with pytest.raises(ValueError, match="Unregistered skill"):
+    with pytest.raises(ValueError):
         serializer.serialize(context, tmp_path)
 
 

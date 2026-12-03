@@ -657,7 +657,7 @@ stateDiagram-v2
     Closed --> Closed: close 幂等
 ```
 
-`Agent(builder)` 构造成功后持有冻结 cfg、Harness 与常驻 Execution。工作线程只发布完成 turn；同步流阻塞等待队列，异步流由 thread-safe 通知驱动，不轮询。异步流取消或提前关闭时，进程终止和 worker join 通过工作线程执行，事件循环继续排空 turn；重复 `CancelledError` 只记录待重抛，不取消同一清理任务。清理完成后释放 Agent/context 锁并传播取消。同步 cancel/stream 语义不变。
+`Agent(builder)` 构造成功后持有冻结 cfg、Harness 与常驻 Execution。工作线程只发布完成 turn；同步流阻塞等待队列，异步流由 thread-safe 通知驱动，不轮询。异步流取消或提前关闭时，进程终止和 worker join 通过工作线程执行，事件循环继续排空 turn；重复 `CancelledError` 只记录待重抛，不取消同一清理任务。清理完成后释放 Agent 锁并传播取消。同步 cancel/stream 语义不变。
 
 关闭流表示主动放弃结果：收尾保留 turns 并释放锁，但不产出最终 `AgentResult`。若需要权威的 cancelled／failed 结果，应调用 `agent.cancel()` 并继续消费到流末的 `AgentResult`；`closing`／`aclosing` 用于有意放弃结果的提前退出。
 

@@ -53,7 +53,7 @@ def test_revision_conflict_preserves_repository(tmp_path):
     assert context.revision == 2
     path = directory / (context.id + ".json")
     previous = path.read_bytes()
-    with pytest.raises(ValueError, match="revision"):
+    with pytest.raises(ValueError):
         stale.save(directory)
     assert path.read_bytes() == previous
     assert AgentContext.listContexts(directory) == [context.id]

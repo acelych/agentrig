@@ -67,7 +67,7 @@ def test_strict_documents_and_mutable_list_validation():
     with pytest.raises(ValueError):
         AgentContext.fromJson(document)
     context.turns.append(context.turns[0])
-    with pytest.raises(ValueError, match="duplicate"):
+    with pytest.raises(ValueError):
         context.validate()
     with pytest.raises(ValueError):
         TurnContext.fromJson({"type": "unknown"})

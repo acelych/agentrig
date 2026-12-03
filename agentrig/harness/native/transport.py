@@ -1,6 +1,7 @@
 """Isolated standard-library adapter for one Native HTTP request."""
 
 import json
+import math
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import (
@@ -31,7 +32,8 @@ if __name__ == "__main__":
                 or not isinstance(messages, list) or not isinstance(tools, list)
                 or apiKey is not None and (not isinstance(apiKey, str) or not apiKey)
                 or reasoningEffort is not None and (not isinstance(reasoningEffort, str) or not reasoningEffort.strip())
-                or isinstance(requestTimeout, bool) or not isinstance(requestTimeout, (int, float)) or requestTimeout <= 0):
+                or isinstance(requestTimeout, bool) or not isinstance(requestTimeout, (int, float))
+                or not math.isfinite(requestTimeout) or requestTimeout <= 0):
             raise ValueError
         body = {"model": model, "messages": messages, "stream": False}
         if tools:

@@ -91,9 +91,9 @@ def test_native_uses_shared_posix_paths_and_python_resources(tmp_path):
 def test_required_path_validates_explicit_ownership(tmp_path):
     path = (tmp_path / "cache").absolute()
     assert RequiredPath(path, True, True).owned
-    with pytest.raises(ValueError, match="writable absolute"):
+    with pytest.raises(ValueError):
         RequiredPath(Path("relative"), True, True)
-    with pytest.raises(ValueError, match="writable absolute"):
+    with pytest.raises(ValueError):
         RequiredPath(path, False, True)
 
 

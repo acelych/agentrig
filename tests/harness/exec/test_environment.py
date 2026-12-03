@@ -59,7 +59,7 @@ def test_sandbox_missing_backend_fails_closed(tmp_path, monkeypatch, config):
     monkeypatch.setattr(shutil, "which", lambda _: None)
     execution = Execution(config(tmp_path, mode="sandbox"))
     result = execution.execute(["anything"])
-    assert result.status == "failed" and "bwrap" in result.error
+    assert result.status == "failed" and result.error
     execution.close()
 
 

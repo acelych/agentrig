@@ -130,7 +130,7 @@ def parse_positive_int(raw: str, label: str) -> int | None:
     return int(text)
 
 
-def parse_effects(raw: str) -> tuple[str, ...]:
+def parse_efforts(raw: str) -> tuple[str, ...]:
     text = raw.strip()
     if not text or text.lower() in ("none", "null", "-"):
         return ()
@@ -392,11 +392,11 @@ class ConfigManager:
             )
             if spec.models:
                 render_table(
-                    ["Model", "Effects", "Context", "Max Tokens"],
+                    ["Model", "Efforts", "Context", "Max Tokens"],
                     [
                         [
                             m.name,
-                            ",".join(m.effects) if m.effects else "-",
+                            ",".join(m.efforts) if m.efforts else "-",
                             str(m.context_window) if m.context_window is not None else "-",
                             str(m.max_tokens) if m.max_tokens is not None else "-",
                         ]
@@ -460,8 +460,8 @@ class ConfigManager:
                 provider=name,
                 api_format=api_format,
                 name=m.name,
-                effects=m.effects,
-                effect=m.effect,
+                efforts=m.efforts,
+                effort=m.effort,
                 context_window=m.context_window,
                 max_tokens=m.max_tokens,
             )
@@ -485,8 +485,8 @@ class ConfigManager:
                 provider=current_default.provider,
                 api_format=api_format,
                 name=current_default.name,
-                effects=current_default.effects,
-                effect=current_default.effect,
+                efforts=current_default.efforts,
+                effort=current_default.effort,
                 context_window=current_default.context_window,
                 max_tokens=current_default.max_tokens,
             ).toJson()
@@ -506,8 +506,8 @@ class ConfigManager:
                 f"Models for '{name}'",
                 [
                     Option("fetch", "Fetch from /models & import", "merge selected remote models", shortcut="1"),
-                    Option("add", "Add model manually", "specify name, effects, context/max tokens", shortcut="2"),
-                    Option("edit", "Edit existing model", "update effects, context_window, max_tokens", shortcut="3", disabled=not spec.models),
+                    Option("add", "Add model manually", "specify name, efforts, context/max tokens", shortcut="2"),
+                    Option("edit", "Edit existing model", "update efforts, context_window, max_tokens", shortcut="3", disabled=not spec.models),
                     Option("remove", "Remove models", "multi-select models to remove", shortcut="4", disabled=not spec.models),
                     Option("back", "Back", "", shortcut="q"),
                 ],
@@ -524,16 +524,34 @@ class ConfigManager:
                 selected = self._pick_models_multi(fetched, preselected=set(existing_by_name))
                 if selected is None:
                     continue
-                merged = list(spec.models)
+                selected_by_name = {m.name: m for m in selected}
+                merged = []
+                changed = 0
+                for existing_model in spec.models:
+                    fetched_model = selected_by_name.get(existing_model.name)
+                    if fetched_model is not None and not existing_model.efforts and fetched_model.efforts:
+                        merged.append(
+                            ModelSpec(
+                                provider=existing_model.provider,
+                                api_format=existing_model.api_format,
+                                name=existing_model.name,
+                                efforts=fetched_model.efforts,
+                                effort=existing_model.effort,
+                                context_window=existing_model.context_window,
+                                max_tokens=existing_model.max_tokens,
+                            )
+                        )
+                        changed += 1
+                    else:
+                        merged.append(existing_model)
                 seen = set(existing_by_name)
-                added = 0
                 for model in selected:
                     if model.name not in seen:
                         merged.append(model)
                         seen.add(model.name)
-                        added += 1
-                if added == 0:
-                    status_info("no new models selected")
+                        changed += 1
+                if changed == 0:
+                    status_info("no new models or efforts to update")
                     continue
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, tuple(merged))
                 self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
@@ -546,7 +564,7 @@ class ConfigManager:
             elif choice == "edit":
                 picked = select_one(
                     "Select model to edit",
-                    [Option(m, m.name, f"effects={','.join(m.effects) or '-'}") for m in spec.models],
+                    [Option(m, m.name, f"efforts={','.join(m.efforts) or '-'}") for m in spec.models],
                     allow_cancel=True,
                 )
                 if not isinstance(picked, ModelSpec):
@@ -589,15 +607,15 @@ class ConfigManager:
             if model_name is None:
                 return None
 
-        effects_default = ",".join(existing.effects) if existing and existing.effects else ""
-        effects_raw = prompt_text(
-            "Supported reasoning effects (comma-separated, optional)",
-            default=effects_default,
+        efforts_default = ",".join(existing.efforts) if existing and existing.efforts else ""
+        efforts_raw = prompt_text(
+            "Supported reasoning efforts (comma-separated, optional)",
+            default=efforts_default,
             hint="e.g. low,medium,high (or leave blank / 'none')",
         )
-        if effects_raw is None:
+        if efforts_raw is None:
             return None
-        effects = parse_effects(effects_raw)
+        efforts = parse_efforts(efforts_raw)
 
         ctx_default = str(existing.context_window) if existing and existing.context_window is not None else ""
         ctx_raw = prompt_text(
@@ -624,8 +642,8 @@ class ConfigManager:
                 provider=provider,
                 api_format=api_format,
                 name=model_name,
-                effects=effects,
-                effect=None,
+                efforts=efforts,
+                effort=None,
                 context_window=context_window,
                 max_tokens=max_tokens,
             )
@@ -636,14 +654,16 @@ class ConfigManager:
     def _fetch_provider_models(
         self, name: str, api_format: ApiFormat, gateway: str, api_key: str,
     ) -> tuple[ModelSpec, ...] | None:
-        status_info(f"fetching {gateway.rstrip('/')}/models ...")
+        status_info(f"fetching {gateway.rstrip('/')}/models (probing reasoning efforts) ...")
         try:
             spec = ProviderSpec(name, api_format, gateway, api_key)
-            models = ProviderConfigBuilder.getProvidedModelList(spec)
+            models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
         except Exception as error:
             status_err(f"model discovery failed: {error}")
             return None
-        status_ok(f"discovered {len(models)} model(s)")
+        with_efforts = sum(1 for m in models if m.efforts)
+        suffix = f" ({with_efforts} with probed efforts)" if with_efforts else ""
+        status_ok(f"discovered {len(models)} model(s){suffix}")
         return models
 
     def _pick_models_multi(
@@ -655,7 +675,7 @@ class ConfigManager:
         by_name = {m.name: m for m in models}
         picked_names = select_many(
             "Select models to include",
-            [Option(m.name, m.name) for m in models],
+            [Option(m.name, m.name, f"efforts={','.join(m.efforts) or '-'}") for m in models],
             preselected=preselected,
         )
         if picked_names is None:
@@ -792,7 +812,7 @@ class ConfigManager:
             picked = select_one(
                 "Select model",
                 [
-                    Option(m, m.format(), f"{m.api_format.value} · effects={','.join(m.effects) or '-'}")
+                    Option(m, m.format(), f"{m.api_format.value} · efforts={','.join(m.efforts) or '-'}")
                     for m in declared_models
                 ],
                 allow_cancel=True,
@@ -812,7 +832,7 @@ class ConfigManager:
                 return
             picked = select_one(
                 "Select fetched model",
-                [Option(m, m.name, m.api_format.value) for m in fetched],
+                [Option(m, m.name, f"{m.api_format.value} · efforts={','.join(m.efforts) or '-'}") for m in fetched],
                 allow_cancel=True,
             )
             chosen = picked if isinstance(picked, ModelSpec) else None
@@ -834,7 +854,7 @@ class ConfigManager:
             picked = select_one(
                 f"Select model from {factory.name}",
                 [
-                    Option(m, m.format(), f"{m.api_format.value} · effects={','.join(m.effects) or '-'}")
+                    Option(m, m.format(), f"{m.api_format.value} · efforts={','.join(m.efforts) or '-'}")
                     for m in catalog
                 ],
                 allow_cancel=True,
@@ -854,18 +874,18 @@ class ConfigManager:
         if chosen is None:
             return
 
-        if chosen.effects:
-            effect_choice = select_one(
-                f"Select reasoning effect for {chosen.name}",
+        if chosen.efforts:
+            effort_choice = select_one(
+                f"Select reasoning effort for {chosen.name}",
                 [
                     Option("__none__", "None (provider/model default)", ""),
-                    *[Option(eff, eff, "") for eff in chosen.effects],
+                    *[Option(eff, eff, "") for eff in chosen.efforts],
                 ],
                 allow_cancel=True,
             )
-            if effect_choice is None:
+            if effort_choice is None:
                 return
-            chosen = chosen.selectEffect(None if effect_choice == "__none__" else str(effect_choice))
+            chosen = chosen.selectEffort(None if effort_choice == "__none__" else str(effort_choice))
 
         self.apply_patch(builder, {"default_model": chosen.toJson()})
 

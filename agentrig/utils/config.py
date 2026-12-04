@@ -25,8 +25,8 @@ class ModelSpec:
     provider: str
     api_format: ApiFormat
     name: str
-    effects: tuple[str, ...] = ()
-    effect: str | None = None
+    efforts: tuple[str, ...] = ()
+    effort: str | None = None
     context_window: int | None = None
     max_tokens: int | None = None
 
@@ -38,37 +38,37 @@ class ModelSpec:
             raise ValueError("Invalid model api_format") from error
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Model name must be a nonempty string")
-        if not isinstance(self.effects, (tuple, list)):
-            raise ValueError("Model effects must be a sequence")
-        effects = tuple(self.effects)
-        if any(not isinstance(item, str) or not item.strip() for item in effects):
-            raise ValueError("Model effects must be nonempty strings")
-        if len(set(effects)) != len(effects):
-            raise ValueError("Model effects must be unique")
-        object.__setattr__(self, "effects", effects)
-        if self.effect is not None and (not isinstance(self.effect, str) or self.effect not in effects):
-            raise ValueError("Model effect must belong to effects")
+        if not isinstance(self.efforts, (tuple, list)):
+            raise ValueError("Model efforts must be a sequence")
+        efforts = tuple(self.efforts)
+        if any(not isinstance(item, str) or not item.strip() for item in efforts):
+            raise ValueError("Model efforts must be nonempty strings")
+        if len(set(efforts)) != len(efforts):
+            raise ValueError("Model efforts must be unique")
+        object.__setattr__(self, "efforts", efforts)
+        if self.effort is not None and (not isinstance(self.effort, str) or self.effort not in efforts):
+            raise ValueError("Model effort must belong to efforts")
         for name in ("context_window", "max_tokens"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
                 raise ValueError(f"Model {name} must be a positive integer or None")
 
-    def selectEffect(self, effect):
-        return replace(self, effect=effect)
+    def selectEffort(self, effort):
+        return replace(self, effort=effort)
 
     def format(self):
-        return f"{self.provider}/{self.name}" + (f" ({self.effect})" if self.effect is not None else "")
+        return f"{self.provider}/{self.name}" + (f" ({self.effort})" if self.effort is not None else "")
 
     def toJson(self):
         return {"provider": self.provider, "api_format": self.api_format.value,
-                "name": self.name, "effects": list(self.effects), "effect": self.effect,
+                "name": self.name, "efforts": list(self.efforts), "effort": self.effort,
                 "context_window": self.context_window, "max_tokens": self.max_tokens}
 
     @classmethod
     def fromJson(cls, value):
-        fields = {"provider", "api_format", "name", "effects", "effect", "context_window", "max_tokens"}
-        if not isinstance(value, Mapping) or set(value) != fields or not isinstance(value["effects"], list):
-            raise ValueError("ModelSpec requires exactly seven fields and an effects array")
+        fields = {"provider", "api_format", "name", "efforts", "effort", "context_window", "max_tokens"}
+        if not isinstance(value, Mapping) or set(value) != fields or not isinstance(value["efforts"], list):
+            raise ValueError("ModelSpec requires exactly seven fields and an efforts array")
         return cls(**value)
 
 

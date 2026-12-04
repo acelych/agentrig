@@ -72,7 +72,7 @@
 不替调用方撒谎，不替底层掩盖限制，绝不把确定性契约寄托在概率性组件或隐式魔法上。
 - **认知分工**：模型承担理解、归纳与语义生成；程序承担类型、格式、资源授权、生命周期与协议终态等确定性约束。底层 OS 进程退出码为 0 不能等同于会话正常完成，具体 Harness 必须核验产品真实终态。
 - **路径与隔离诚实**：公共路径入口只接受 `str | Path` 原样转为 `Path`，不做隐式 `expanduser`、`resolve`、`abspath` 或 `base` 拼接；沙箱**只做原路径白名单隔离，不做 source→target 虚拟映射**，不建隐藏目录；`sandbox` 不可用直接失败，不静默退回 `host`；非交互运行包统一在 `validate()` 拒绝 `"ask"`，绝不静默继承宿主交互式 `"ask"`，也不默认全放开 `"allow"`。
-- **能力与故障诚实（Fail-Closed）**：`tokenUsage` 无法可靠纳入产品内置提示或原生历史时坦诚返回 `None`，不用粗略估算冒充真实值；产品无法把 `model.effect` 真实透传给模型请求时在 `validate()` 明确拒绝，绝不用空配置静默空转；产品无法无损表达某段 `TurnContext` 序列或遇到未注册 `Prompt.skills` 时由 `Serializer` 当场报错，不静默删改；`Agent.close()` 释放失败时绝不提前置 `_closed = True` 粉饰太平，而是保留剩余句柄进入可重试的 `CLOSING`；单文件原子替换只承诺单文件，不夸大成跨文件事务。
+- **能力与故障诚实（Fail-Closed）**：`tokenUsage` 无法可靠纳入产品内置提示或原生历史时坦诚返回 `None`，不用粗略估算冒充真实值；产品无法把 `model.effort` 真实透传给模型请求时在 `validate()` 明确拒绝，绝不用空配置静默空转；产品无法无损表达某段 `TurnContext` 序列或遇到未注册 `Prompt.skills` 时由 `Serializer` 当场报错，不静默删改；`Agent.close()` 释放失败时绝不提前置 `_closed = True` 粉饰太平，而是保留剩余句柄进入可重试的 `CLOSING`；单文件原子替换只承诺单文件，不夸大成跨文件事务。
 - **对调用方保持事实边界**：AgentRig 只承诺公开执行契约，不把调用方目标或进度伪装成执行状态，也不用包装、底层捷径或伪造的中间态遮蔽实际执行结果。
 
 #### 3. 语义显式建模，而非容器编程
@@ -152,7 +152,7 @@
 ### 2.6 规范化入口与一类两用值对象
 
 - **`Prompt.fromInput(value)`**：`Agent.run` / `stream` / `arun` / `astream` 统一接收 `Prompt` 概念，同时兼容 `"message..."`、`("message...", [files])` 与 `("message...", [files], [skills])` 三种对人友好的简易构造，兼顾调用轻盈与结构严谨。
-- **`ModelSpec` 一类两用**：同一个 7 字段不可变值对象，发现阶段以 `effect=None` 描述模型能力，调用 `selectEffect(effect)` 后成为选定配置，并自带 `format()` / `toJson()` / `fromJson()`，彻底替代分散的 `ModelEntry`、selector 字符串与 `Harness.formatModel`。
+- **`ModelSpec` 一类两用**：同一个 7 字段不可变值对象，发现阶段以 `effort=None` 描述模型能力，调用 `selectEffort(effort)` 后成为选定配置，并自带 `format()` / `toJson()` / `fromJson()`，彻底替代分散的 `ModelEntry`、selector 字符串与 `Harness.formatModel`。
 
 ---
 

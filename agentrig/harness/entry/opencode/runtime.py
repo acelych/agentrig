@@ -102,9 +102,9 @@ class OpenCodeHarness(Harness):
                     limit["output"] = item.max_tokens
                 if limit:
                     entry["limit"] = limit
-                effects = [effect for effect in item.effects if effect in {"none", "minimal", "low", "medium", "high", "xhigh"}]
-                if effects:
-                    entry["variants"] = {effect: {"reasoningEffort": effect} for effect in effects}
+                efforts = [effort for effort in item.efforts if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}]
+                if efforts:
+                    entry["variants"] = {effort: {"reasoningEffort": effort} for effort in efforts}
                 projected[item.name] = entry
             overlay.setdefault("provider", {})[model.provider] = {
                 "npm": "@ai-sdk/openai" if model.api_format == ApiFormat.OPENAI else "@ai-sdk/openai-compatible",
@@ -203,8 +203,8 @@ class OpenCodeHarness(Harness):
             command.extend(["--agent", agent])
         if model:
             command.extend(["--model", f"{model.provider}/{model.name}"])
-            if model.effect:
-                command.extend(["--variant", model.effect])
+            if model.effort:
+                command.extend(["--variant", model.effort])
         command.append(context.message)
         return command
 
@@ -357,7 +357,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
                         selected = next((item for item in cls._providedModelList(discovery_env)
                                          if item.provider == provider and item.name == name), None)
                         if selected is not None and variant is not None:
-                            selected = selected.selectEffect(variant)
+                            selected = selected.selectEffort(variant)
                     except (ValueError, TypeError, RuntimeError, OSError):
                         selected = None
                 if selected is None:
@@ -384,10 +384,10 @@ class OpenCodeHarnessFactory(HarnessFactory):
         format; without providers OpenCode may use its native configuration.
         Options are agent (nonempty text), promptMode (append or replace), and
         permissions (allow/deny or recursively nested native objects).
-        With an explicit provider, selected effects must be one of none,
-        minimal, low, medium, high or xhigh so the overlay can rebuild them as
+        With an explicit provider, selected efforts must be one of none,
+        minimal, low, medium, high, xhigh or max so the overlay can rebuild them as
         reasoningEffort. Without providers, OpenCode resolves the selected
-        effect from its native catalog and receives it through --variant.
+        effort from its native catalog and receives it through --variant.
         Environment PATH selects the executable; OPENCODE_CONFIG and
         OPENCODE_DB identify explicit native resources.
         """
@@ -427,9 +427,9 @@ class OpenCodeHarnessFactory(HarnessFactory):
             invalid.append("model")
         elif providers and (model.provider not in providers or providers[model.provider].api_format != model.api_format):
             invalid.extend(("model.provider", "model.api_format"))
-        if model is not None and model.effect is not None and providers:
-            if model.effect not in {"none", "minimal", "low", "medium", "high", "xhigh"}:
-                invalid.append("model.effect")
+        if model is not None and model.effort is not None and providers:
+            if model.effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+                invalid.append("model.effort")
 
     @classmethod
     def _validateExecutable(cls, builder, provided, invalid):

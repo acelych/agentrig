@@ -66,7 +66,7 @@ def test_default_reads_explicit_config_and_selects_model_variant(isolatedOpenCod
 
     assert builder.harness.name() == "opencode"
     assert builder.harness.options() == {"agent": "build", "permissions": "allow"}
-    assert builder.model() == model.selectEffect("high")
+    assert builder.model() == model.selectEffort("high")
     assert seen[0]["OPENCODE_CONFIG"] == str(path)
 
 
@@ -431,7 +431,7 @@ def test_models_parse_metadata_and_skip_unsupported(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="vendor/model\n" + json.dumps(data, indent=2) + "\n")
     monkeypatch.setattr("agentrig.harness.entry.opencode.runtime.subprocess.run", run)
     model, = OpenCodeHarnessFactory.getProvidedModelList()
-    assert (model.api_format, model.effects, model.context_window, model.max_tokens) == (ApiFormat.OPENAI, ("high",), 8192, 512)
+    assert (model.api_format, model.efforts, model.context_window, model.max_tokens) == (ApiFormat.OPENAI, ("high",), 8192, 512)
     assert calls[0][0][0][0] == "/opt/opencode"
     assert calls[0][1]["env"] == dict(os.environ)
     unsupported = {"id": "other", "providerID": "vendor", "api": {"npm": "unknown"}}

@@ -1,7 +1,8 @@
 """Unit tests for configuration values, publication and factory discovery."""
+import io
 import json
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -57,14 +58,14 @@ def provider_document():
 
 
 @pytest.mark.unit
-def test_model_roundtrip_and_effect_validation():
-    selected = model().selectEffect("high")
+def test_model_roundtrip_and_effort_validation():
+    selected = model().selectEffort("high")
     assert ModelSpec.fromJson(selected.toJson()) == selected
-    assert selected.effect == "high" and model().effect is None
+    assert selected.effort == "high" and model().effort is None
     with pytest.raises(ValueError):
-        model().selectEffect("unknown")
+        model().selectEffort("unknown")
     document = selected.toJson()
-    del document["effect"]
+    del document["effort"]
     with pytest.raises(ValueError):
         ModelSpec.fromJson(document)
     with pytest.raises(ValueError):
@@ -492,3 +493,76 @@ def test_gateway_discovery_and_verification(monkeypatch):
     with pytest.raises(RuntimeError) as error:
         ProviderConfigBuilder.getProvidedModelList(spec)
     assert "secret" not in str(error.value)
+
+
+@pytest.mark.unit
+def test_provider_discovery_try_efforts_best_effort(monkeypatch):
+    import agentrig.utils.configbuilder as module
+
+    class Response:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, size=-1):
+            return self._payload if size < 0 else self._payload[:size]
+
+    def make_http_error(url, code, body):
+        return HTTPError(url, code, "Bad Request", {}, io.BytesIO(body.encode("utf-8")))
+
+    seen_requests = []
+
+    def open_url(request, timeout):
+        seen_requests.append((request.full_url, request.data))
+        if request.full_url.endswith("/models"):
+            return Response(b'{"data":[{"id":"gpt-6"},{"id":"plain"},{"id":"unrelated"},{"id":"offline"}]}')
+        payload = json.loads(request.data.decode("utf-8"))
+        name = payload["model"]
+        if name == "gpt-6":
+            body = json.dumps({
+                "error": {
+                    "code": "invalid_value",
+                    "message": "Invalid value: '__agentrig_probe__'. Supported values are: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', and 'max'.",
+                    "param": "reasoning.effort",
+                    "type": "invalid_request_error",
+                }
+            })
+            raise make_http_error(request.full_url, 400, body)
+        if name == "plain":
+            return Response(b'{"id":"ok"}')
+        if name == "unrelated":
+            body = json.dumps({
+                "error": {
+                    "message": "Invalid value: 'foo'. Supported values are: 'text', 'image'.",
+                    "param": "modalities",
+                }
+            })
+            raise make_http_error(request.full_url, 400, body)
+        raise URLError("timeout")
+
+    monkeypatch.setattr(module, "urlopen", open_url)
+
+    openai_spec = ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")
+    discovered = ProviderConfigBuilder.getProvidedModelList(openai_spec, try_efforts=True)
+    assert discovered == (
+        ModelSpec("vendor", ApiFormat.OPENAI, "gpt-6", ("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+        ModelSpec("vendor", ApiFormat.OPENAI, "plain"),
+        ModelSpec("vendor", ApiFormat.OPENAI, "unrelated"),
+        ModelSpec("vendor", ApiFormat.OPENAI, "offline"),
+    )
+    probe_urls = {url for url, data in seen_requests if data is not None}
+    assert probe_urls == {"https://example.test/v1/responses"}
+
+    seen_requests.clear()
+    compat_spec = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")
+    compat_discovered = ProviderConfigBuilder.getProvidedModelList(compat_spec, try_efforts=True)
+    assert compat_discovered[0].efforts == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+    assert {url for url, data in seen_requests if data is not None} == {"https://example.test/v1/chat/completions"}
+
+    with pytest.raises(TypeError):
+        ProviderConfigBuilder.getProvidedModelList(openai_spec, try_efforts="yes")

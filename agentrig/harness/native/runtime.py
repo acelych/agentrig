@@ -33,7 +33,7 @@ class NativeHarnessFactory(HarnessFactory):
         interpreter must be executable and transport.py readable. Options are
         requestTimeout (finite positive seconds, default 60) and allowedTools
         (an array containing only run_command, default empty).
-        A selected model.effect must be nonblank and is sent as the
+        A selected model.effort must be nonblank and is sent as the
         OpenAI-compatible reasoning_effort request field.
         """
         model = builder.model()
@@ -53,8 +53,8 @@ class NativeHarnessFactory(HarnessFactory):
                     invalid.append("provider.api_format")
             if model.api_format != ApiFormat.OPENAI_COMPATIBLE:
                 invalid.append("model.api_format")
-            if model.effect is not None and not model.effect.strip():
-                invalid.append("model.effect")
+            if model.effort is not None and not model.effort.strip():
+                invalid.append("model.effort")
         executable = Path(sys.executable)
         if executable.is_file() and os.access(executable, os.X_OK):
             supplied.append("sys.executable")
@@ -167,8 +167,8 @@ class NativeHarness(Harness):
                 payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
                            "apiKey": provider.api_key, "model": model.name,
                            "messages": context.messages, "tools": tools, "requestTimeout": timeout}
-                if model.effect is not None:
-                    payload["reasoning_effort"] = model.effect
+                if model.effort is not None:
+                    payload["reasoning_effort"] = model.effort
                 process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],
                                             stdin=json.dumps(payload, ensure_ascii=False), timeout=timeout)
                 if process.status == "cancelled":

@@ -167,17 +167,33 @@ def test_interactive_permissions_are_rejected(monkeypatch, permissions):
 
 
 @pytest.mark.unit
-def test_selected_unknown_effect_fails_closed(monkeypatch):
+def test_selected_unknown_effort_fails_closed(monkeypatch):
     model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("custom",), "custom")
     builder = AgentConfigBuilder().harness.name("opencode").model(model)
     builder.provider.providers({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")})
     monkeypatch.setattr("shutil.which", lambda *args, **kwargs: None)
-    with pytest.raises(ValueError, match="model.effect"):
+    with pytest.raises(ValueError, match="model.effort"):
         OpenCodeHarnessFactory.validate(builder)
 
 
 @pytest.mark.unit
-def test_native_catalog_effect_is_forwarded_without_provider_overlay(monkeypatch):
+def test_max_effort_is_accepted_with_provider_overlay(monkeypatch):
+    model = ModelSpec("vendor", ApiFormat.OPENAI, "model", ("high", "max"), "max")
+    builder = AgentConfigBuilder().harness.name("opencode").model(model)
+    builder.provider.providers({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")})
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "executable",
+        staticmethod(lambda env: Path("/opt/opencode")),
+    )
+    monkeypatch.setattr(
+        "agentrig.harness.entry.opencode.runtime.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="1.19.4", stderr=""),
+    )
+    OpenCodeHarnessFactory.validate(builder)
+
+
+@pytest.mark.unit
+def test_native_catalog_effort_is_forwarded_without_provider_overlay(monkeypatch):
     model = ModelSpec("native", ApiFormat.OPENAI, "model", ("custom",), "custom")
     builder = AgentConfigBuilder().harness.name("opencode").model(model)
     monkeypatch.setattr(

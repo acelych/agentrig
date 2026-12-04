@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from urllib.error import HTTPError, URLError
@@ -67,6 +69,13 @@ class EnvConfigBuilder:
 
 
 class ProviderConfigBuilder:
+    _EFFORT_PROBE_VALUE = "__agentrig_probe__"
+    _EFFORT_SUPPORTED_RE = re.compile(
+        r"(?:supported\s+values\s+are|must\s+be\s+one\s+of|expected\s+one\s+of)\s*:\s*([^.\n]+)",
+        re.IGNORECASE,
+    )
+    _EFFORT_TOKEN_RE = re.compile(r"['\"`]([^'\"`\s]+)['\"`]")
+
     def __init__(self, root):
         self.root = root
         self._providers = {}
@@ -77,10 +86,84 @@ class ProviderConfigBuilder:
         self._providers = dict(ProviderConfig(value).providers)
         return self.root
 
+    @classmethod
+    def _parseSupportedEfforts(cls, body):
+        if not isinstance(body, str) or not body:
+            return ()
+        message = body
+        param = ""
+        try:
+            document = json.loads(body)
+        except ValueError:
+            document = None
+        if isinstance(document, dict) and isinstance(document.get("error"), dict):
+            error = document["error"]
+            if isinstance(error.get("message"), str):
+                message = error["message"]
+            if isinstance(error.get("param"), str):
+                param = error["param"]
+        if cls._EFFORT_PROBE_VALUE not in message and "effort" not in param.lower():
+            return ()
+        match = cls._EFFORT_SUPPORTED_RE.search(message)
+        if match is None:
+            return ()
+        values = [
+            token for token in cls._EFFORT_TOKEN_RE.findall(match.group(1))
+            if token and token != cls._EFFORT_PROBE_VALUE
+        ]
+        return tuple(dict.fromkeys(values))
+
+    @classmethod
+    def _probeModelEfforts(cls, spec, model_name):
+        gateway = spec.gateway.rstrip("/")
+        if spec.api_format is ApiFormat.OPENAI:
+            url = gateway + "/responses"
+            payload = {
+                "model": model_name,
+                "input": "hi",
+                "store": False,
+                "reasoning": {"effort": cls._EFFORT_PROBE_VALUE},
+            }
+        else:
+            url = gateway + "/chat/completions"
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "reasoning_effort": cls._EFFORT_PROBE_VALUE,
+            }
+        request = Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": "Bearer " + spec.api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "agentrig/0.1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=10) as response:
+                response.read(1024)
+            return ()
+        except HTTPError as error:
+            if error.code not in (400, 422):
+                return ()
+            try:
+                body = error.read(65536).decode("utf-8", "replace")
+            except (OSError, ValueError):
+                return ()
+            return cls._parseSupportedEfforts(body)
+        except (URLError, OSError, TimeoutError, ValueError):
+            return ()
+
     @staticmethod
-    def getProvidedModelList(spec):
+    def getProvidedModelList(spec, try_efforts=False):
         if not isinstance(spec, ProviderSpec):
             raise TypeError("Provider must be a ProviderSpec")
+        if type(try_efforts) is not bool:
+            raise TypeError("try_efforts must be a bool")
         request = Request(
             spec.gateway.rstrip("/") + "/models",
             headers={
@@ -100,7 +183,7 @@ class ProviderConfigBuilder:
             raise ValueError("Provider model discovery returned invalid JSON") from None
         if not isinstance(document, dict) or not isinstance(document.get("data"), list):
             raise ValueError("Provider model discovery returned an invalid model list")
-        result = []
+        model_names = []
         names = set()
         for item in document["data"]:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
@@ -108,8 +191,15 @@ class ProviderConfigBuilder:
             if item["id"] in names:
                 raise ValueError("Provider model discovery returned duplicate model names")
             names.add(item["id"])
-            result.append(ModelSpec(spec.name, spec.api_format, item["id"]))
-        return tuple(result)
+            model_names.append(item["id"])
+        if not try_efforts or not model_names:
+            return tuple(ModelSpec(spec.name, spec.api_format, name) for name in model_names)
+        with ThreadPoolExecutor(max_workers=min(8, len(model_names))) as executor:
+            probed = list(executor.map(lambda name: ProviderConfigBuilder._probeModelEfforts(spec, name), model_names))
+        return tuple(
+            ModelSpec(spec.name, spec.api_format, name, efforts)
+            for name, efforts in zip(model_names, probed)
+        )
 
     @staticmethod
     def verified(spec, model=None):

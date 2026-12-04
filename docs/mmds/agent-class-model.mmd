@@ -63,11 +63,11 @@ classDiagram
             +provider : String
             +api_format : ApiFormat
             +name : String
-            +effects : Tuple~String~
-            +effect : Optional~String~
+            +efforts : Tuple~String~
+            +effort : Optional~String~
             +context_window : Optional~int~
             +max_tokens : Optional~int~
-            +selectEffect(effect) ModelSpec
+            +selectEffort(effort) ModelSpec
             +format() String
             +toJson() Mapping
             +fromJson(value) ModelSpec$
@@ -275,7 +275,7 @@ classDiagram
             +root : AgentConfigBuilder
             -_providers : Dict~String,ProviderSpec~
             +providers(value)
-            +getProvidedModelList(spec) Tuple~ModelSpec~$
+            +getProvidedModelList(spec, try_efforts=False) Tuple~ModelSpec~$
             +verified(spec, model=None) bool$
         }
         class EnvConfigBuilder {

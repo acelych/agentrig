@@ -75,7 +75,8 @@ python -m pytest -q
 
 ## 文档
 
-- [使用指南](docs/GUIDE.md)：配置构建、沙箱、流式／异步观测、上下文管理与扩展新 Harness。
+- [使用指南](docs/guide/README.md)：按真实工程目标组织的实务教程（配置、执行与流式观测、沙箱隔离、上下文复用与扩展 Harness）。
+- [类型与结构参考手册](docs/guide/reference/README.md)：五大板块覆盖全部 50 个建模类的完整契约、设计亮点与边界红线。
 - [设计契约](docs/AGENT.md)：参与者、依赖规则、配置管理、上下文与两套产品的完整规格。
 - [设计哲学与模式](docs/PHILOSOPHY.md)：软件本体论、五种对象范畴、模式取舍与反模式红线。
 - [类模型](docs/mmds/agent-class-model.mmd)：Mermaid UML 结构基线。

@@ -1,0 +1,184 @@
+# 01. 配置与模型发现
+
+> 完整签名与校验规则见手册：[01. 配置构建器](reference/01-builders.md) 与 [02. 配置值与模型规格](reference/02-config-values.md)。
+
+写 Agent 程序时，配置很容易变成一团乱麻：环境变量里写了一个密钥，本地配置文件里写了一个默认模型，代码里又改了一半参数。等到线上出问题，往往连“这一次到底连向哪个网关”都要翻半天日志。
+
+AgentRig 把所有静态配置收归同一个对象 `AgentConfigBuilder`，并约定了一条简单的规则：**后写入的值覆盖先写入的值**。每个子配置项都是同一个可调用方法：不传参数时读取当前值，传入参数时写入并返回根 `AgentConfigBuilder`，方便连续书写。
+
+---
+
+## 四种准备配置的方法
+
+为了得到一份可以传给 `Agent(builder)` 的配置，有四种常用路径，分别对应不同的使用场景。
+
+| 做法 | 入口 | 数据来源 | 适用场景 |
+| --- | --- | --- | --- |
+| 读取全局默认配置 | `AgentConfigBuilder.default()` | `~/.agents/agentrig/config.json` | 个人开发机，已经配好默认产品和模型 |
+| 只读供应商并在线查模型 | `AgentConfigBuilder.getProviderList()` + `ProviderConfigBuilder` | 全局供应商列表 + 远端 `/models` 接口 | 服务端或多角色脚本，不想受全局默认模型影响 |
+| 导入本机产品默认配置 | `builder.harness.default(target)` | 本机已安装产品的配置，如 `opencode.json` | 想直接沿用本机调好的 OpenCode 配置或 Native 默认选项 |
+| 读写独立蓝图文件 | `builder.save(path)` / `AgentConfigBuilder.load(path)` | 任意指定路径的 JSON 文件 | 团队共享预设，按角色保存固定配置 |
+
+### 方法一：读取全局默认配置
+
+如果你已经用仓库里的 `./scripts/config.py` 配好了本机全局配置，直接调用 `AgentConfigBuilder.default()` 是最快的方式：
+
+```python
+from agentrig import Agent, AgentConfigBuilder, AgentContext
+
+with Agent(AgentConfigBuilder.default()) as agent:
+    result = agent.run(AgentContext(), "梳理当前工作区的入口模块")
+    print(result.text)
+```
+
+`default()` 会加载全局文件里的四个字段：供应商列表（`provider_config`）、默认 Harness（`default_harness`）、默认模型（`default_model`）以及该 Harness 的默认选项（`default_options`，如 `allowedTools` 或 `permissions`）。如果文件里省略了 `default_harness` 或写为 `null`，有效产品默认为 `native`。这四项决定了“连哪家模型、由哪个后端执行”，统一收口在一处后，下游脚本和业务任务就能直接调用 `default()` 拿到就跑，不必在每个项目里重复填写密钥、网关和模型选择。
+
+加载之后，可以继续在内存里覆盖任意字段，原文件不会被改动：
+
+```python
+builder = (
+    AgentConfigBuilder.default()
+    .harness.name("native")
+    .env.mode("sandbox")
+    .env.workspace("./repo")
+)
+```
+
+### 方法二：只取供应商，动态探测远端模型
+
+在后台服务或批处理脚本里，通常不希望机器上的全局默认模型偷偷渗进业务任务。这时可以用 `AgentConfigBuilder.getProviderList()`。
+
+它只读取全局配置里的供应商列表，返回 `list[ProviderSpec]`；哪怕全局文件里的默认模型已经失效，也不会影响读取。拿到 `ProviderSpec` 后，可以直接测试连通性并拉取远端模型目录：
+
+```python
+from agentrig import AgentConfigBuilder, ProviderConfigBuilder
+
+providers = {spec.name: spec for spec in AgentConfigBuilder.getProviderList()}
+spec = providers["corp-gateway"]
+
+if not ProviderConfigBuilder.verified(spec):
+    raise RuntimeError("供应商网关不可达")
+
+remote_models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
+selected = remote_models[0]
+
+# 如果本地为该供应商登记了带推理强度档位的模型，或探测到了 efforts，可以选定具体档位再核对
+if spec.models:
+    candidate = spec.models[0].selectEffort("high")
+    if ProviderConfigBuilder.verified(spec, candidate):
+        selected = candidate
+
+builder = (
+    AgentConfigBuilder()
+    .provider.providers([spec])
+    .harness.name("native")
+    .harness.options({"allowedTools": ["run_command"], "requestTimeout": 60})
+    .model(selected)
+)
+```
+
+上面这段代码里，有两处细节值得顺着看下去。
+
+第一处是 `try_efforts=True`。标准 OpenAI 的 `/models` 接口只返回模型名称，并不附带推理强度档位和上下文窗口；因此 `getProvidedModelList(spec)` 默认只发一次 `GET /models`，返回的 `ModelSpec` 只有 `(provider, api_format, name)`。如果你希望顺手拿到每个模型支持的推理档位，可以把 `try_efforts=True` 打开：库会对列出的模型额外发一次带非法值的请求，网关在参数校验层就会返回 `400` 或 `422`，不会进入模型推理，也不产生推理费用。只要报错里列出了合法值，库就会解析并填入 `efforts`；遇到不返回枚举或直接忽略参数的网关，则保持空元组，不会让查询失败。
+
+第二处是方法名本身。稍后阅读接口时，你会发现 `OpenCodeHarnessFactory` 上也有一个同名方法 `OpenCodeHarnessFactory.getProvidedModelList()`，而且不收任何参数。两者同名，是因为它们都返回 `tuple[ModelSpec, ...]`，但询问的对象不同：`ProviderConfigBuilder.getProvidedModelList(spec)` 问的是**你指定的 HTTP 网关**，而 `HarnessFactory.getProvidedModelList()` 问的是**这个执行产品自己在本机维护了哪些模型**。`NativeHarnessFactory` 不自带模型库，返回空元组 `()`；`OpenCodeHarnessFactory` 则读取本机 OpenCode 的模型目录（含内置能力表与 `opencode.json` 中的声明），因此可以直接带出 `efforts`、`context_window` 与 `max_tokens`。
+
+### 方法三：导入本机产品的默认配置
+
+开始之前，先分清 `harness.name(...)` 与 `harness.default(...)` 的区别。`harness.name(...)` 只决定最后启动哪一个 Harness，以及这份配置由哪一家工厂校验；空白构建器的初始值是 `"native"`，它不会替你填写任何默认配置。`harness.default(...)` 则多走一步：在指定目标 Harness 的同时，还会按该产品的规则把默认选项、模型与供应商一并载入。
+
+如果你本机安装了 OpenCode 并且已经调好了配置，可以直接调用 `builder.harness.default(...)`，传入产品名字符串或对应的工厂类。若省略参数，它会沿用构建器当前的 `harness.name()`，空白构建器下即落到 `"native"`：
+
+```python
+from agentrig import AgentConfigBuilder
+from agentrig.harness import OpenCodeHarnessFactory
+
+# 沿用本机 OpenCode 的全部默认配置
+local_oc = (
+    AgentConfigBuilder()
+    .env.workspace("./repo")
+    .harness.default(OpenCodeHarnessFactory)
+)
+
+# 复用本机 OpenCode 的选项，但改用自己的供应商和模型
+custom_oc = (
+    AgentConfigBuilder()
+    .env.workspace("./repo")
+    .harness.default("opencode")
+    .provider.providers([spec])
+    .model(selected)
+)
+```
+
+注意第二段代码里的书写顺序：`.provider.providers(...).model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。如果本机配置里出现了交互式权限 `"ask"`，导入过程会自动将其收紧为 `"deny"` 并发出告警。
+
+另外，`harness.default(...)` 是在临时副本上执行的。一旦读取失败，或者产品代码试图篡改 `env` 下的工作区和沙箱设置，原 `builder` 会保持原样，不会改到一半就报错退出。
+
+### 方法四：保存和加载独立的预设文件
+
+全局配置文件 `~/.agents/agentrig/config.json` 之所以只存供应商列表、默认 Harness、默认模型和默认 Harness 选项（`default_options`），是因为这四项属于跨任务共用的模型与后端基线，统一维护后就能让下游任务拿到就跑；而 `workspace`、`paths`、`env_vals` 和 `mode` 随具体任务变化，放在全局文件里反而容易互相干扰，因此刻意不写入其中。
+
+如果你需要把某个具体角色（比如只读代码审查员）的完整配置存下来反复使用，应该用 `save(path)` 和 `load(path)`：
+
+```python
+from pathlib import Path
+from agentrig import AgentConfigBuilder
+
+reviewer = (
+    AgentConfigBuilder.default()
+    .harness.name("native")
+    .harness.options({"allowedTools": ["run_command"], "requestTimeout": 45})
+    .env.mode("sandbox")
+    .env.paths([(Path("./repo"), False)])
+)
+
+reviewer.save("./presets/reviewer.json")
+restored = AgentConfigBuilder.load("./presets/reviewer.json")
+```
+
+保存时以原子方式写入，权限设为 `0600`。文件里只记录四部分：`env`、`harness`、`provider_config`、`model`，不包含本机的数据根目录路径，换一台机器也能直接加载。
+
+---
+
+## 修改默认数据目录
+
+默认情况下，全局配置文件、对话上下文和产品缓存分别存放在 `~/.agents/agentrig` 及其 `contexts`、`cache` 子目录下，对应 `EnvConfigBuilder` 的三个类常量：
+
+- `EnvConfigBuilder.HOME`
+- `EnvConfigBuilder.HOME_CONTEXTS`
+- `EnvConfigBuilder.HOME_CACHE`
+
+当你需要为测试套件或独立服务指定一套单独的数据目录时，在构建配置前调用 `EnvConfigBuilder.home(path)`，三个常量会同时更新为对应的 `Path`：
+
+```python
+from agentrig import EnvConfigBuilder
+
+EnvConfigBuilder.home("/srv/review-bot/agentrig")
+assert EnvConfigBuilder.HOME_CONTEXTS == EnvConfigBuilder.HOME / "contexts"
+assert EnvConfigBuilder.HOME_CACHE == EnvConfigBuilder.HOME / "cache"
+```
+
+不要单独改写其中一个常量。`validate()` 和 `build()` 会检查三者是否保持父子关系，一旦不一致就会直接报错。已经构建好的 `AgentConfig` 会把构建瞬间的值冻结在自身内部，不受后续切换影响。
+
+---
+
+## 从已有配置或运行中的 Agent 派生
+
+经常会遇到这种情况：刚用一套配置跑完分析，接下来想换个模型或者切到沙箱再跑一遍，但不想把原来的配置对象改坏。有两种安全的派生方式：
+
+1. **从草稿派生**：`AgentConfigBuilder(base)` 会深拷贝静态字段，后续修改不影响原 `base`。
+2. **从活着的 `Agent` 派生**：`agent.cfg.toBuilder()` 会还原出干净的原始配置草稿，自动剥离运行期创建的临时工作区、沙箱自动补充的系统路径和运行中动态改过的环境变量。
+
+```python
+next_builder = (
+    agent.cfg.toBuilder()
+    .harness.name("opencode")
+    .harness.options({"permissions": {"bash": "allow"}})
+)
+```
+
+如果更换了产品名，`harness.name(...)` 会自动清空之前设置的 `options`，防止把 Native 的选项错误地带进 OpenCode。
+
+---
+
+下一篇：[02. 执行、流式输出与取消](02-execution.md) ｜ 返回：[指南首页](README.md)

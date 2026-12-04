@@ -1,0 +1,246 @@
+# 五、Harness 扩展契约与内置产品
+
+本节涵盖产品适配层的全部 14 个类，分成三组：
+
+- **通用扩展契约**：`RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`（导出于 `agentrig.harness`）
+- **内置 Native 产品**：`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`（位于 `agentrig.harness.native`）
+- **内置 OpenCode 产品**：`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext`（位于 `agentrig.harness.entry.opencode`）
+
+---
+
+## 一、通用扩展契约
+
+### 1. `RequiredPath`
+
+**入口**：`from agentrig.harness import RequiredPath`（定义于 `agentrig/harness/base.py`）
+
+#### 契约
+
+不可变数据类（`@dataclass(frozen=True)`），供 `HarnessFactory.getRequiredPaths()` 向 `AgentConfigBuilder.build()` 声明沙箱路径需求与资源归属。
+
+- **字段**
+  - `path: Path`：目标路径，自动将非空字符串转为 `Path`。
+  - `writable: bool = False`：沙箱内是否可写（严格 `bool`）。
+  - `owned: bool = False`：是否由本次构建的 `AgentConfig` 预创建、独占拥有并在关闭时删除（严格 `bool`）。
+- **构造校验**：`owned=True` 时，必须同时满足 `writable=True`、`path.is_absolute()` 且路径组件中不含 `".."`。
+
+#### 为什么这样设计
+
+外部 CLI 在沙箱里既需要只读的系统依赖（动态库、CA 证书、可执行文件），也需要独占的可写缓存目录。`RequiredPath` 用三个字段把权限和生命周期归属一次表达清楚，方便 `AgentConfigBuilder.build()` 统一预建和回滚，退出时由 `EnvConfig` 统一删除。
+
+#### 用法
+
+```python
+from pathlib import Path
+from agentrig.harness import RequiredPath
+
+ro_bin = RequiredPath(Path("/usr/bin/my-agent"), writable=False, owned=False)
+owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owned=True)
+```
+
+#### 明确不做什么
+
+- 禁止 `writable=False` 且 `owned=True` 的组合。
+- 不直接执行 `mkdir` 或 `rmtree`，目录生命周期归 `build()` 与 `AgentConfig.close()`。
+
+---
+
+### 2. `HarnessFactory`
+
+**入口**：`from agentrig.harness import HarnessFactory`（定义于 `agentrig/harness/base.py`）
+
+#### 契约
+
+无状态抽象工厂基类（`ABC`），所有接口均为类方法，不在运行期被实例化或长期持有。
+
+- **类属性**：`name: str = ""`，产品唯一标识名。
+- **必须实现的类方法**
+  - `validate(cls, builder: AgentConfigBuilder) -> None`：校验产品所需的选项、供应商、模型兼容度与运行环境；不符合时直接报错，且错误信息只列字段名不泄露密钥值。
+  - `default(cls, builder: AgentConfigBuilder) -> None`：向 `builder` 写入本产品的默认配置；不得改动 `builder.env` 下的字段。
+  - `createHarness(cls, config: AgentConfig) -> Harness`：根据已冻结的 `AgentConfig` 创建对应的 `Harness`。
+- **可选覆写的类方法**
+  - `getProvidedModelList(cls) -> tuple[ModelSpec, ...]`：默认返回 `()`。
+  - `getHarnessOptions(cls) -> Mapping[str, object] | None`：默认返回 `None`。
+  - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[RequiredPath, ...]`：仅在 `"sandbox"` 模式下由 `build()` 调用，默认返回 `()`。
+- **内置共享工具类方法**
+  - `getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]`：为外部二进制自动收集只读依赖路径，包括目标可执行文件及其真实路径、multiarch 共享库目录、ELF 动态链接器、默认 SSL/TLS CA 证书及 DNS 配置文件（`/etc/resolv.conf`、`/etc/hosts`、`/etc/nsswitch.conf`、`/etc/gai.conf`），自动过滤 `/`、`/proc`、`/dev` 与 `Path.home()`。
+
+#### 为什么这样设计
+
+工厂保持无状态且只通过 `agentrig.harness.__all__` 显式发现，避免了隐式全局注册表带来的加载顺序和隐蔽副作用。共享的 `getPosixRuntimePaths()` 让每个新产品不必重复排查 Linux 沙箱依赖，同时统一守住不暴露宿主家目录的底线。
+
+#### 明确不做什么
+
+- 不进入 `AgentConfig`，也不由 `Agent` 长期持有。
+- 不在 `getRequiredPaths()` 里把整个 `home_cache` 根目录直接声明为可写挂载，应只声明当前 Agent 的独占子目录。
+
+---
+
+### 3. `Harness` 与 4. `HarnessState`
+
+**入口**：`from agentrig.harness import Harness, HarnessState`（定义于 `agentrig/harness/base.py`）
+
+#### 契约
+
+- **`HarnessState(str, Enum)`**：`READY = "ready"`、`RUNNING = "running"`、`CLOSING = "closing"`、`CLOSED = "closed"`、`FAULTED = "faulted"`。
+- **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
+  - 属性：`cfg: AgentConfig`、`state -> HarnessState`、`serializer -> HarnessSerializer`。
+  - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> AgentResult`**  
+    统一执行参数检查、非阻塞锁检查（拒绝重入）、状态检查（仅 `READY` 可运行）、`context.validate()`、调用 `self._serializer.serialize(context, self.cfg.env.runtime_workspace)`（若抛出 `NotImplementedError` 则直接 `result.markUnsupported(...)`）、置位 `result.markRunning()` 并调用受保护钩子 `self._run(execution, product, result, on_turn=on_turn)`，检查终态合法性并在结束时恢复 `READY`。
+  - **抽象保护方法 `_run(execution: Execution, context: HarnessContext, result: AgentResult, on_turn=None) -> AgentResult`**  
+    注意第二个参数是已经过 `serialize()` 得到的 `HarnessContext`，而非原始 `AgentContext`。具体产品只需在这里完成协议交互、通过 `on_turn` 推送新轮次并设置 `result` 终态。
+  - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
+    在持锁且 `READY` 状态下校验上下文，先调 `self._serializer.serialize(context, self.cfg.env.runtime_workspace)`，再把得到的 `HarnessContext` 传给 `self._serializer.tokenUsage(product, unit)`。
+  - **`close() -> None`**  
+    运行中调用抛出 `RuntimeError`；空闲时幂等将状态切至 `CLOSED`。
+
+#### 为什么这样设计
+
+把运行锁、状态机、输入校验、序列化前置检查和异常收口都放在 `Harness.run()` 模板方法里，各个具体产品就不会漏掉锁检查或状态恢复。同时基类刻意不在 `finally` 里代替子类调用 `deserialize()`，让不同协议的产品按自身节奏决定何时增量反序列化。
+
+#### 明确不做什么
+
+- 不允许具体产品覆写公开的 `run()`；扩展点只在 `_run()`。
+- 不保存独立于 `AgentConfig` 的环境变量副本。
+
+---
+
+### 5. `HarnessSerializer` 与 6. `HarnessContext`
+
+**入口**：`from agentrig.harness import HarnessSerializer, HarnessContext`（定义于 `agentrig/harness/serializer.py`）
+
+#### 契约
+
+- **`HarnessContext(ABC)`**：产品私有上下文标记基类，仅在 `Harness` 与 `HarnessSerializer` 内部传递。
+- **`HarnessSerializer(ABC)`**
+  - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。
+  - `deserialize(source: HarnessContext) -> list[TurnContext]`（抽象）：从产品原生上下文提取尚未提交的标准 `TurnContext` 列表。
+  - `tokenUsage(context: HarnessContext, unit: str) -> int | None`（抽象）：基于已投影的原生上下文计算指定单位的用量；无法准确计算时返回 `None`。
+
+#### 为什么这样设计
+
+把协议翻译从执行循环里拆出来，使编解码规则可以在无网络、无子进程的单元测试里直接验证，也防止单个 `Harness` 类承担过多职责。
+
+#### 明确不做什么
+
+- `deserialize()` 必须返回标准 `list[TurnContext]`，不引入产品私有的事件类型。
+
+---
+
+## 二、内置 Native 产品
+
+`Native` 是纯 Python 标准库直连 OpenAI 兼容 `/chat/completions` 接口的内置产品，零外部 CLI 依赖，只提供一个受 `Execution` 约束的命令执行工具 `run_command`。
+
+### 7. `NativeHarnessFactory`
+
+**入口**：`from agentrig.harness import NativeHarnessFactory`（定义于 `agentrig/harness/native/runtime.py`）
+
+- **`name`**：`"native"`。
+- **`default(builder)`**：将 `harness.name` 设为 `"native"`，并将 `harness.options` 设为 `{"requestTimeout": 60, "allowedTools": []}`。不读写全局 `config.json`，也不清空已有供应商。
+- **`validate(builder)`**
+  - 要求已选定 `model` 且所属 `provider` 存在；
+  - `provider.api_format` 与 `model.api_format` 必须均为 `ApiFormat.OPENAI_COMPATIBLE`；
+  - 若设置了 `model.effort`，要求非纯空白字符串（运行时将透传为请求体里的 `reasoning_effort` 字段）；
+  - 校验当前 `sys.executable` 可执行且 `transport.py` 可读；
+  - `harness.options` 只允许两个键：`requestTimeout`（有限正数，默认 `60` 秒，作用于单次 HTTP 请求）和 `allowedTools`（字符串列表，默认 `[]`，只接受 `NativeHarness.KNOWN_TOOLS` 中的成员）。
+- **`getProvidedModelList()`**：返回 `()`。
+- **`getHarnessOptions()`**：返回 `{"allowedTools": ["run_command"]}`。
+- **`getRequiredPaths(env_vals, home_cache)`**：组合 `getPosixRuntimePaths(sys.executable)` 与当前 Python 标准库、库目录及 `transport.py` 的只读路径；不请求任何可写或 `owned` 目录。
+- **`createHarness(config)`**：返回 `NativeHarness(config, NativeSerializer())`。
+
+### 8. `NativeHarness`
+
+**定义位置**：`agentrig/harness/native/runtime.py`（继承 `Harness`）
+
+- **类常量与辅助方法**
+  - `RUN_COMMAND = "run_command"`
+  - `KNOWN_TOOLS = (RUN_COMMAND,)`
+  - `DEFINITIONS`：`run_command` 的 function schema 定义。
+  - `definitions(allowed) -> list[dict]`（类方法）：按白名单返回暴露给模型的工具 schema 列表。
+- **`_run(execution, context, result, on_turn=None)`**
+  1. 通过独立子进程 `agentrig/harness/native/transport.py` 经 `execution.execute(...)` 发起单次 HTTP 请求，既受 `requestTimeout` 控制，也能随时响应 `Execution.cancel()`；
+  2. 用 `NativeSerializer.parseCompletion()` 校验响应终态（拒绝 `"length"`、`"content_filter"` 与空答复）；
+  3. 若模型请求工具调用：未知工具或非法参数记为 `REJECTED`/`FAILED` 并回传；合法 `run_command` 交由 `execution.execute(argv, stdin=input)` 在当前 `host`/`sandbox` 环境中执行，生成 `BashToolCall` 经 `on_turn` 推送并继续下一轮；
+  4. 收到终态文本后提交 `Reasoning`（如有）和 `Answer`，标记 `SUCCEEDED` 并写入 `result.text`。
+- **为什么这样设计**：只保留无 shell 的 `run_command(argv, input)` 一个工具，既保留了 POSIX 命令行的表达力，又让命令执行隔离边界集中在 `Execution` 一处。
+
+### 9. `NativeSerializer`
+
+**定义位置**：`agentrig/harness/native/serializer.py`（继承 `HarnessSerializer`）
+
+- `serialize(context, workspace) -> NativeContext`：把 `persist` 与历史 `turns` 投影为 OpenAI `messages` 列表；若历史中包含 `Native` 不支持的工具类型，抛出 `NotImplementedError`。
+- `deserialize(source: NativeContext) -> list[TurnContext]`：将单次响应消息还原为标准 `TurnContext` 列表。
+- `tokenUsage(context: NativeContext, unit: str) -> int | None`：当前返回 `None`。
+- **严格解析方法**
+  - `parseStrictJson(text)`：拒绝重复键、`NaN`/`Infinity` 和非有限浮点；
+  - `parseToolArguments(arguments)`：要求工具参数为严格 JSON 对象；
+  - `validateRunCommand(arguments)`：只允许 `argv`（非空无 `\0` 的 UTF-8 字符串数组）和可选 `input`（无 `\0` 的 UTF-8 字符串）；
+  - `partialAssistantMessage(body)`：在部分失败响应中安全提取已有的 `reasoning_content` / `content`；
+  - `parseCompletion(body)`：校验 `choices[0]`、`finish_reason`（仅 `"stop"` 或 `"tool_calls"`）、禁止未知非空字段、禁止 `"stop"` 伴随未决工具调用、禁止无工具调用却无有效文本。
+
+### 10. `NativeContext`
+
+**定义位置**：`agentrig/harness/native/serializer.py`（继承 `HarnessContext`）
+
+- **构造方法与属性**：`NativeContext(messages)`，仅保存 `self.messages: list[dict]`。
+- **为什么这样设计**：`Native` 是无状态 HTTP 请求循环，不需要在原生上下文里维护游标或去重表，保持纯粹的 `messages` 投影就足够清晰。
+
+---
+
+## 三、内置 OpenCode 产品
+
+`OpenCode` 将本机安装的 `opencode` CLI 接入 AgentRig 的统一上下文、沙箱隔离和非交互约束，也是接入外部 Agent CLI 的完整参考实现。
+
+### 11. `OpenCodeHarnessFactory`
+
+**入口**：`from agentrig.harness import OpenCodeHarnessFactory`（定义于 `agentrig/harness/entry/opencode/runtime.py`）
+
+- **`name`**：`"opencode"`。
+- **类常量与定位方法**
+  - `VERSION_PATTERN`：匹配 `opencode --version` 的语义化版本正则 `v?(\d+)\.(\d+)\.(\d+)`。
+  - `executable(env_vals=None) -> Path | None`（类方法）：按给定环境的 `PATH` 解析 `opencode` 可执行文件路径。
+- **支持的 `harness.options`**
+  - `agent: str`：可选 OpenCode agent 名称，默认 `"build"`；
+  - `promptMode: "append" | "replace"`：系统提示词注入方式，默认 `"append"`；
+  - `permissions: "allow" | "deny" | Mapping[str, ...]`：非交互权限策略，默认 `"deny"`；`validate()` 严格拒绝 `"ask"`，不静默继承宿主交互权限。
+- **`default(builder)`**：按 `OPENCODE_CONFIG`、`XDG_CONFIG_HOME/opencode/opencode.json`、`HOME/.config/opencode/opencode.json` 顺序读取本机配置；把其中出现的 `"ask"` 权限降级为 `"deny"` 并发出告警；清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型与 `options`（`sandbox` 模式下跳过调用外部 `opencode` 做模型发现）。
+- **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射，以及选定 `model.effort` 是否属于 OpenCode 支持的档位集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`）。
+- **`getRequiredPaths(env_vals, home_cache)`**：返回 `getPosixRuntimePaths(executable)` 加上一个位于 `home_cache / "opencode" / "agent-<uuid>"` 的 `RequiredPath(..., writable=True, owned=True)` 独占子目录，用于承载该实例隔离的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。
+- **`createHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
+
+### 12. `OpenCodeHarness`
+
+**定义位置**：`agentrig/harness/entry/opencode/runtime.py`（继承 `Harness`）
+
+- **`_run(execution, context, result, on_turn=None)`** 按三步驱动外部 CLI：
+  1. **准备隔离运行目录并导入会话**：在当前 Agent 的缓存目录内创建临时 `run-*` 子目录，生成配置 overlay（含供应商、模型与权限）和导出格式会话文件，通过 `execution.execute(["opencode", "import", ...])` 导入；
+  2. **流式执行**：执行 `opencode run --format json ...`，在 `on_stdout` 中逐行喂给 `OpenCodeContext.readEvent(line)`，并即时调用 `OpenCodeSerializer.deserialize(context)` 将完成的新轮次通过 `on_turn` 推送出去；
+  3. **导出核对与终态裁定**：运行结束后调用 `opencode export <session_id>`，经 `OpenCodeContext.readExport(doc)` 核对所有已流式消费的 part 未遗漏也未被篡改，再做最终增量反序列化；结合 `event_error`、进程退出状态与会话完成态裁定 `SUCCEEDED`、`FAILED` 或 `CANCELLED`，并在 `finally` 中清理临时 `run-*` 目录。
+- **为什么这样设计**：流式消费解决实时响应，结束时的 `export` 全量核对堵住了流式事件可能丢段或静默失败的缺口。
+
+### 13. `OpenCodeSerializer`
+
+**定义位置**：`agentrig/harness/entry/opencode/serializer.py`（继承 `HarnessSerializer`）
+
+- `serialize(context, workspace) -> OpenCodeContext`：把 `persist` 和历史 `turns` 编码为 OpenCode 可导入的会话文档；若包含 OpenCode 无法表达的字段（如非空 `BashToolCall.input` 或 `stderr`），抛出 `NotImplementedError`。
+- `deserialize(source: OpenCodeContext) -> list[TurnContext]`：仅消费尚未进入 `source.consumed` 且已完成的 part，映射为 `Reasoning`、`Answer`、8 种标准 `ToolCall` 或带 `harness_name="opencode"` 的 `CustomToolCall`。
+- `tokenUsage(context: OpenCodeContext, unit: str) -> int | None`：当前返回 `None`。
+
+### 14. `OpenCodeContext`
+
+**定义位置**：`agentrig/harness/entry/opencode/serializer.py`（继承 `HarnessContext`）
+
+- **构造方法**：`OpenCodeContext(document, message, system, workspace)`。
+- **属性**
+  - `document: dict`：当前会话文档（含 `info` 与 `messages`）；
+  - `message: str`：本轮发给 `opencode run` 的用户消息；
+  - `system: str`：整理后的系统提示词；
+  - `workspace: Path`：工作区路径；
+  - `session_id: str`：会话 ID；
+  - `existing_ids: set[str]`：运行前已存在的历史消息 ID，避免重复反序列化；
+  - `consumed: set[tuple[str, str]]`：已反序列化并提交的 `(message_id, part_id)` 集合；
+  - `event_error: bool`：流式输出中是否收到 `"type": "error"` 事件。
+- **状态方法**
+  - `readEvent(line: str) -> None`：校验并合并单行 NDJSON 事件（`text`、`reasoning`、`tool_use`、`step_start`、`step_finish`、`error`）；
+  - `readExport(document: dict) -> None`：校验并合并 `opencode export` 完整文档，确认已消费的 part 全部存在且内容未变化，否则抛出 `ValueError`。
+- **为什么这样设计**：与无状态的 `NativeContext` 相对，`OpenCodeContext` 是一个带去重与一致性检查的长生命周期容器。两套截然不同的实现共用同一个 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 签名而无需妥协，验证了扩展契约本身的适用性。

@@ -22,9 +22,9 @@
 - **构造方法**：`AgentContext(*, persist: PersistContext | None = None, turns: Sequence[TurnContext] | None = None)`  
   自动生成带毫秒时间戳前缀的唯一 `id`（格式 `"{unix_ms}-{uuid4_hex_6}"`），初始化 `revision = 0`、`persist`（默认空 `PersistContext()`）、`turns` 列表以及公开实例锁 `lock = Lock()`。
 - **属性**：`id: str`、`revision: int`、`persist: PersistContext`、`turns: list[TurnContext]`、`lock: threading.Lock`。
-- **分叉与拷贝限制**
+- **分叉与拷贝**
   - `fork() -> AgentContext`：非阻塞获取 `self.lock`（已被占用时抛出 `RuntimeError`），校验 `self.validate()` 后深拷贝 `persist` 与 `turns`，返回带有全新 `id`、`revision = 0` 和独立 `lock` 的新 `AgentContext`，释放 `self.lock`。
-  - `__copy__()` / `__deepcopy__(memo)`：直接抛出 `TypeError`，禁止隐式拷贝以免产生共享同一 `id` 与 `revision` 的影子副本，引导调用方使用 `fork()`。
+  - `__copy__() -> AgentContext` / `__deepcopy__(memo) -> AgentContext`：直接委托 `fork()`，确保 `copy.copy(ctx)` 与 `copy.deepcopy(ctx)` 同样产出全新 `id`、`revision = 0` 与独立 `lock` 的安全副本（不会产生同 `id` 影子对象）。
 - **校验与 JSON 转换**
   - `validate() -> None`：检查 `id` 非空、`revision` 为非负整数（拒绝 `bool`）、`persist` 合法、`turns` 中每项均为合法 `TurnContext` 且 `turn.id` 互不重复。
   - `toJson() -> dict[str, JsonValue]`：先校验，再导出含 `id`、`revision`、`persist`、`turns` 的字典。
@@ -52,7 +52,7 @@ restored = AgentContext.load(ctx.id)
 
 #### 明确不做什么
 
-- 不提供 `setRevision()`，也不允许隐式 `copy` / `deepcopy`。
+- 不提供 `setRevision()`。
 - 不自动截断或压缩 `turns` 列表；上下文裁剪策略交由上层业务决定。
 
 ---
@@ -303,6 +303,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
   - `REJECTED = "rejected"`：被权限策略、白名单或安全边界拒绝。
 - **`ToolCall(call_id: str, status: ToolStatus | str, error: str | None = None, *, id: str | None = None)`**
   - 属性：`call_id: str`（非空关联 ID）、`status: ToolStatus`、`error: str | None`。
+  - 静态方法：`validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点、非字符串键及非 JSON 对象），供 `GrepToolCall` 与 `CustomToolCall` 共用。
   - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；`FAILED` 或 `REJECTED` 时必须给出非空 `error`。
 
 #### 为什么这样设计
@@ -370,7 +371,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 #### 20. `CustomToolCall`
 - **入口**：`from agentrig import CustomToolCall`（JSON `"type"` 为 `"custom_tool_call"`）
 - **签名**：`CustomToolCall(call_id, status, harness_name, name, request, response, error=None, *, id=None)`
-- **专属字段与方法**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: JsonValue`、`response: JsonValue`；静态方法 `validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点和非字符串键）。
+- **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: JsonValue`、`response: JsonValue`（复用基类 `ToolCall.validateJsonValue` 校验）。
 - **为什么这样设计**：遇到某家产品私有工具或 MCP 工具时，硬塞进上述 8 个标准类型会扭曲含义，直接丢弃又会损失历史。`CustomToolCall` 带 `harness_name` 命名空间和严格 JSON 校验，在不污染标准工具集的前提下保留完整原始输入输出。
 - **明确不做什么**：不应用来替代本可归入 8 个标准 `ToolCall` 的常见操作，也不接受不可序列化的 Python 对象。
 

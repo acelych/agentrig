@@ -59,8 +59,6 @@ with base.build() as cfg:
 
 `EnvConfig` 将“用户当初填的蓝图”和“运行期实际生效的目录与环境变量”拆开存放。
 
-- **类常量**
-  - `MODES: frozenset[str] = frozenset({"host", "sandbox"})`
 - **构造方法**
   - `EnvConfig(workspace=None, paths=(), env_vals=None, mode="host", *, runtime_paths=None, owned_paths=(), home, home_contexts, home_cache)`  
     `home`、`home_contexts`、`home_cache` 为必填关键字参数，严格校验 `home_contexts == home / "contexts"` 与 `home_cache == home / "cache"`。`owned_paths` 中每条路径必须唯一且在 `runtime_paths` 中标记为可写。
@@ -302,4 +300,4 @@ JsonValue: TypeAlias = (
 )
 ```
 
-运行期的严格 JSON 检查（禁止 `NaN`/`Infinity`、要求字符串字典键）由各所属对象分别落实，包括 `HarnessConfig._checkJson`、`CustomToolCall.validateJsonValue` 与 `NativeSerializer.parseStrictJson`。
+运行期的严格 JSON 检查（禁止 `NaN`/`Infinity`、要求字符串字典键）由各所属对象分别落实，包括 `HarnessConfig._checkJson`、`ToolCall.validateJsonValue` 与 `NativeSerializer.parseStrictJson`。

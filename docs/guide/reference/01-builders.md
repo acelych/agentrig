@@ -14,8 +14,6 @@
 
 `AgentConfigBuilder` 是所有运行配置的起点，聚合 `env`、`harness`、`provider` 三个子构建器以及选定的模型 `model`，并负责蓝图读写与最终构建。
 
-- **类常量**
-  - `CONFIG_FILENAME: str = "config.json"`：全局默认配置文件名。
 - **构造方法**
   - `AgentConfigBuilder(source: AgentConfigBuilder | AgentConfig | None = None)`  
     `source` 为 `None` 时创建空白蓝图，默认 `env.mode` 为 `"host"`。传入已有 `AgentConfigBuilder` 或 `AgentConfig` 时深拷贝其静态蓝图字段，不携带临时工作区或动态环境变量修改。
@@ -38,9 +36,9 @@
     将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。
 - **类方法**
   - `default() -> AgentConfigBuilder`  
-    无参数。读取 `EnvConfigBuilder.HOME / CONFIG_FILENAME`，加载全局的供应商列表（`provider_config`）、默认 Harness（`default_harness`）、默认模型（`default_model`）和默认 Harness 选项（`default_options`）。文件缺失或内容非法时直接报错，不静默回退为空白配置。
+    无参数。读取 `EnvConfigBuilder.HOME / "config.json"`，加载全局的供应商列表（`provider_config`）、默认 Harness（`default_harness`）、默认模型（`default_model`）和默认 Harness 选项（`default_options`）。文件缺失或内容非法时直接报错，不静默回退为空白配置。
   - `getProviderList() -> list[ProviderSpec]`  
-    无参数。只读取 `EnvConfigBuilder.HOME / CONFIG_FILENAME` 中的 `provider_config` 并返回 `ProviderSpec` 列表，不受全局 `default_*` 字段是否损坏的影响。
+    无参数。只读取 `EnvConfigBuilder.HOME / "config.json"` 中的 `provider_config` 并返回 `ProviderSpec` 列表，不受全局 `default_*` 字段是否损坏的影响。
   - `load(path: str | Path) -> AgentConfigBuilder`  
     读取由 `save(path)` 生成的独立蓝图 JSON 文件并还原为新的 `AgentConfigBuilder`。
 

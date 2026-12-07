@@ -58,6 +58,8 @@ classDiagram
             +close()
             +__enter__() AgentConfig
             +__exit__(exc_type, exc_val, exc_tb) bool
+            +__copy__()
+            +__deepcopy__(memo)
         }
         class ModelSpec {
             +provider : String
@@ -125,8 +127,8 @@ classDiagram
             +AgentContext(*, persist=None, turns=None)
             +validate()
             +fork() AgentContext
-            +__copy__()
-            +__deepcopy__(memo)
+            +__copy__() AgentContext
+            +__deepcopy__(memo) AgentContext
             +defaultDirectory() Path$
             +save(directory=None)
             +load(id, directory=None) AgentContext$
@@ -190,6 +192,7 @@ classDiagram
             +call_id : String
             +status : ToolStatus
             +error : Optional~String~
+            +validateJsonValue(value)$
         }
         class ToolStatus {
             <<enumeration>>
@@ -257,7 +260,6 @@ classDiagram
             +name : String
             +request : Mapping
             +response : Mapping
-            +validateJsonValue(value)$
         }
     }
     namespace Construction {
@@ -343,6 +345,7 @@ classDiagram
             +serialize(context : AgentContext, workspace : Path) HarnessContext*
             +deserialize(source : HarnessContext) List~TurnContext~*
             +tokenUsage(context : HarnessContext, unit) Optional~int~*
+            #_file(path : Path, workspace : Path, optional=False) Optional~String~$
         }
         class HarnessContext {
             <<abstract product>>

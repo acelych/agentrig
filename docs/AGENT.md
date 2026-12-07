@@ -497,7 +497,7 @@ AgentContext 组合 persist 与调用方可编辑的 turns，不承载 environme
 
 | 类型 | 字段／职责 |
 | --- | --- |
-| AgentContext | 自动生成的公开 id、由持久化操作维护的公开 revision、persist、`list[TurnContext]` 与公开实例锁 `lock`（`threading.Lock`）；组合 persist、聚合 turns。id/revision 不作为构造输入，turns 可使用普通列表操作任意编辑；`Agent` 执行与 `fork()` 均以非阻塞方式获取 `context.lock`，禁止同一上下文同时被多个运行中的 `Agent` 占用，调用方也可共用 `context.lock` 协调外部编辑或保存；`fork()` 返回全新 id、`revision=0`、深拷贝的 persist/turns 与独立 `lock`，并禁止隐式 `copy`／`deepcopy` 避免产生同 id 影子副本。Context 不建立外部资源索引，也不拥有路径指向的文件。 |
+| AgentContext | 自动生成的公开 id、由持久化操作维护的公开 revision、persist、`list[TurnContext]` 与公开实例锁 `lock`（`threading.Lock`）；组合 persist、聚合 turns。id/revision 不作为构造输入，turns 可使用普通列表操作任意编辑；`Agent` 执行与 `fork()` 均以非阻塞方式获取 `context.lock`，禁止同一上下文同时被多个运行中的 `Agent` 占用，调用方也可共用 `context.lock` 协调外部编辑或保存；`fork()` 返回全新 id、`revision=0`、深拷贝的 persist/turns 与独立 `lock`，`__copy__` 与 `__deepcopy__` 直接委托 `fork()`。Context 不建立外部资源索引，也不拥有路径指向的文件。 |
 | PersistContext | 常驻上下文，组合必需的 SystemContext 和 ProjectContext。SystemContext 保存 meta、tools 及 `Mapping[str, tuple[str, Path]]` 类型的 skills；ProjectContext 保存 `list[str]` texts 与 `list[Path]` files，构造时默认列入相对路径 AGENTS.md／CLAUDE.md。 |
 | TurnContext | 抽象 turn，只有稳定 id 和文档转换合同。Prompt、Reasoning、Answer、ToolCall 都是其子类；一次 run 通常从一个 Prompt 开始，并可按实际执行经过任意数量的 Reasoning、Answer 与 ToolCall。AgentContext 不用额外 run 对象包裹这些元素。 |
 | Prompt／Reasoning／Answer | Prompt 保存本次 `content`、`list[Path]` `files` 与本轮引用技能名列表 `list[str]` `skills`；Reasoning 以 ReasoningState 的 full／summary／unavailable 区分产品实际公开的推理正文、摘要或不可用占位；Answer 保存模型可见正文，不隐含“最终答案”语义。 |

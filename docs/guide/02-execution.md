@@ -52,63 +52,135 @@ with Agent(AgentConfigBuilder.default()) as agent:
 每当模型产出一个完整的 `Reasoning`、`ToolCall` 或 `Answer`，`Agent` 会先把它追加到 `ctx.turns`，再立刻通过 `stream()` 把这个 `TurnContext` 对象交给你；流的最后一项一定是本次运行的 `AgentResult`。
 
 ```python
-from contextlib import closing
 from agentrig import AgentResult, Answer, Reasoning, ToolCall
 
-with closing(agent.stream(ctx, "定位并修复失败的单元测试")) as stream:
-    for item in stream:
-        if isinstance(item, Reasoning):
-            print(f"[思考:{item.state.value}] {item.content or ''}")
-        elif isinstance(item, ToolCall):
-            print(f"[工具] {type(item).__name__} -> {item.status.value}")
-        elif isinstance(item, Answer):
-            print(f"[回复] {item.content}")
-        elif isinstance(item, AgentResult):
-            print(f"[结束] status={item.status.value}, 新增轮次={item.turns}")
+for item in agent.stream(ctx, "定位并修复失败的单元测试"):
+    if isinstance(item, Reasoning):
+        print(f"[思考:{item.state.value}] {item.content or ''}")
+    elif isinstance(item, ToolCall):
+        print(f"[工具] {type(item).__name__} -> {item.status.value}")
+    elif isinstance(item, Answer):
+        print(f"[回复] {item.content}")
+    elif isinstance(item, AgentResult):
+        print(f"[结束] status={item.status.value}, 新增轮次={item.turns}")
 ```
 
 你在循环里收到的每一个 `TurnContext`，和 `ctx.turns` 中保存的是同一个对象引用。而且写入动作始终发生在调用方线程，不会出现后台线程一边写 `ctx.turns`、主线程一边读的并发冲突。
 
-### 异步调用与异步流式：`arun` 与 `astream`
+注意 `stream()` 返回的是标准 Python 生成器，本身不支持 `with agent.stream(...)`。如果你会把循环完整跑完，直接像上面这样 `for` 就足够；只有可能在中途 `break` 提前退出时，才需要配合 `contextlib.closing`，详见下文“中途取消任务的两种方式”。
+
+### 异步等待与流式：`arun` 与 `astream`
+
+当程序本身跑在 `asyncio` 里（如 Web 服务、聊天机器人），或者你想同时派几个 Agent 分别处理不同模块时，同步 `run` 会阻塞事件循环，这时改用 `arun` 和 `astream`。它们的入参、返回值与同步版本一一对应，只是在 `async def` 中配合 `await` 和 `async for` 使用，`Agent` 本身仍用普通的 `with Agent(builder) as agent:` 管理生命周期：
 
 ```python
-from contextlib import aclosing
-from agentrig import AgentResult, ToolCall
+import asyncio
+from agentrig import Agent, AgentConfigBuilder, AgentContext, AgentResult, ToolCall
 
-async def inspect_repo(agent, ctx):
-    summary = await agent.arun(ctx, "先通读 README 与目录结构")
-    if not summary.complete:
-        return summary
+async def inspect_repo():
+    builder = AgentConfigBuilder.default()
+    ctx = AgentContext()
 
-    async with aclosing(agent.astream(ctx, "逐项检查并发隐患")) as stream:
-        async for item in stream:
+    with Agent(builder) as agent:
+        summary = await agent.arun(ctx, "先通读 README 与目录结构")
+        if not summary.complete:
+            return summary
+
+        async for item in agent.astream(ctx, "逐项检查并发隐患"):
             if isinstance(item, ToolCall):
                 print("实时工具:", type(item).__name__, item.status.value)
             elif isinstance(item, AgentResult):
                 return item
+
+result = asyncio.run(inspect_repo())
 ```
 
-当异步调用被取消时，终止子进程（先发 `SIGTERM`，等待宽限后再发 `SIGKILL`）与回收工作线程都会在后台线程里完成，不会把 `asyncio` 事件循环卡死。
+异步最常见的用法是并发调度多个任务。由于单个 `Agent` 实例不支持重叠执行，不要把同一个 `agent` 同时传给多个 `asyncio.gather` 任务（后发起的调用会抛出 `RuntimeError`），而应当从同一份 `AgentConfigBuilder` 创建多个独立的 `Agent` 和 `AgentContext`，各自持有自己的运行锁与临时工作区，互不干扰：
+
+```python
+import asyncio
+from agentrig import Agent, AgentConfigBuilder, AgentContext
+
+async def run_one(base_builder: AgentConfigBuilder, task: str):
+    builder = AgentConfigBuilder(base_builder)
+    ctx = AgentContext()
+    with Agent(builder) as agent:
+        result = await agent.arun(ctx, task)
+        return task, result
+
+async def main():
+    base = AgentConfigBuilder.default()
+    tasks = [
+        "检查 agentrig/agent.py 的锁与关闭逻辑",
+        "检查 agentrig/exec/execution.py 的沙箱挂载边界",
+        "检查 agentrig/utils/context.py 的序列化校验",
+    ]
+    results = await asyncio.gather(*(run_one(base, t) for t in tasks))
+    for task, res in results:
+        print(f"{task} -> {res.status.value}")
+
+asyncio.run(main())
+```
 
 ---
 
 ## 中途取消任务的两种方式
 
-如果一个任务跑得太久，或者前端用户点了停止，有两种方式可以打断它，区别在于你是否还需要拿到最终的 `AgentResult`。
+如果一个任务跑得太久，或者用户主动点了停止，有两种方式可以打断它，区别在于你是否还需要拿到末尾的 `AgentResult`。
 
 | 做法 | 具体写法 | 会不会收到末尾 `AgentResult` | 适用场景 |
 | --- | --- | --- | --- |
-| 请求取消并把流读完 | 在另一线程调用 `agent.cancel()`，原循环继续消费到结束 | 会。通常为 `CANCELLED`；若取消前已刚好结束则为 `SUCCEEDED` | 需要拿到权威终态和本次新增的轮次清单 |
-| 直接关闭流或取消协程 | 在 `closing` / `aclosing` 内提前 `break`，或取消异步 `Task` | 不会。但底层同样会终止子进程并释放运行锁 | 调用方已经放弃结果，例如 HTTP 连接断开 |
+| 请求取消并把流读完 | 在另一线程或协程调用 `agent.cancel()`，原循环继续消费到结束 | 会。通常为 `CANCELLED`；若取消前已刚好结束则为 `SUCCEEDED` | 需要拿到终态和本次新增的轮次清单 |
+| 直接关闭流或取消协程 | 在 `closing` / `aclosing` 内提前 `break`，或取消异步 `Task` | 不会。但底层同样会终止子进程并释放运行锁 | 调用方已经放弃结果，例如 HTTP 连接断开或上层超时 |
+
+当存在提前 `break` 的逻辑时，用标准库的 `contextlib.closing`（同步）或 `contextlib.aclosing`（异步）包住生成器，保证跳出代码块时立刻关闭流并回收子进程：
+
+```python
+from contextlib import aclosing, closing
+from agentrig import ToolCall
+
+# 同步流提前退出
+with closing(agent.stream(ctx, "运行全量测试并逐项排查")) as stream:
+    for item in stream:
+        if isinstance(item, ToolCall) and item.status.value == "failed":
+            break  # 退出 with 时立刻关闭生成器、终止子进程并释放锁
+
+# 异步流提前退出
+async def stop_on_first_failure(agent, ctx):
+    async with aclosing(agent.astream(ctx, "运行全量测试并逐项排查")) as stream:
+        async for item in stream:
+            if isinstance(item, ToolCall) and item.status.value == "failed":
+                break
+```
+
+在 `asyncio` 中，也可以直接取消正在运行 `arun` 或 `astream` 的协程任务（例如配合 `asyncio.wait_for` 设置业务时限）：
+
+```python
+import asyncio
+from agentrig import Agent, AgentConfigBuilder, AgentContext
+
+async def run_with_budget():
+    ctx = AgentContext()
+    with Agent(AgentConfigBuilder.default()) as agent:
+        task = asyncio.create_task(agent.arun(ctx, "分析整个仓库的测试覆盖情况"))
+        try:
+            return await asyncio.wait_for(task, timeout=30)
+        except TimeoutError:
+            # wait_for 超时后会自动取消 task；Agent 内部会安全终止子进程并释放锁
+            print(f"已超时中止，当前上下文已保留 {len(ctx.turns)} 条记录")
+            return None
+```
+
+异步取消时，底层终止子进程（先发 `SIGTERM`，等待宽限后再发 `SIGKILL`）以及等待工作线程退出，都会卸载到后台线程完成，不会阻塞事件循环，同一进程里的其他协程可以继续正常响应。
 
 > [!IMPORTANT]
-> 单纯写一个 `break` 并不保证 Python 立刻关闭生成器。只要存在提前跳出循环的可能，都应当把流包在 `contextlib.closing(agent.stream(...))` 或 `contextlib.aclosing(agent.astream(...))` 里，避免子进程继续在后台运行并占住运行锁。
+> 单纯写一个 `break` 并不保证 Python 立刻关闭生成器。只要存在提前跳出循环的可能，都应当包在 `closing(...)` 或 `aclosing(...)` 中，避免子进程继续在后台运行并占住运行锁。
 
 取消一次运行不会让 `Agent` 报废。下一次调用开始时，内部会自动重置取消标记，你可以立刻在同一个工作区里发起下一轮任务。
 
 ---
 
-## 失败以后，对话历史还干净吗
+## 失败边界与上下文一致性
 
 失败发生的时机不同，对 `ctx.turns` 的影响也完全不同。AgentRig 把边界划在“是否真正开始执行”这一瞬间：
 
@@ -122,11 +194,71 @@ async def inspect_repo(agent, ctx):
 
 ---
 
-## 实例的并发与关闭
+## 多 Agent 并发协作与关闭
 
-单个 `Agent` 实例只支持串行执行。如果一次调用还在运行，此时再发起新的 `run`/`stream`、查询 `tokenUsage()` 或者调用 `close()`，都会直接抛出 `RuntimeError`。需要并行跑多个任务时，应当从同一份蓝图派生出多个独立的 `Agent` 实例。
+AgentRig 不内置多 Agent 编排引擎（消息总线、任务状态机与路由归上层应用），但通过明确的锁与所有权边界，让你可以直接用标准 `asyncio` 搭出可靠的多 Agent 协作。
 
-正常使用推荐一律配合 `with Agent(builder) as agent:`。如果退出时某项资源清理失败（例如某个临时目录被外部进程锁住），异常会向外抛出，已经释放的资源不会重复处理；问题解除后可以再次调用 `agent.close()` 重试。全部清理完成后，再调 `close()` 没有任何副作用。
+### 三种常见的多 Agent 协作方式
+
+1. **串行接力，共享同一上下文**：当任务分阶段推进（例如审查员先读代码并指出问题，修复员接着在同一段对话里修改），两个 `Agent` 按顺序共享同一个 `AgentContext` 即可。前一个调用结束后自动释放 `ctx.lock`，下一个 `Agent` 可以立刻接手。
+
+2. **从同一历史分叉，并行探索**：如果你已经用 `AgentContext` 积累了一段背景分析，接下来想让两个 `Agent` 各自尝试不同方案，调用 `ctx.fork()` 派生独立分支。`fork()` 会深拷贝 `persist` 与 `turns`，同时生成新的 `id`、`revision = 0` 与全新的 `lock`，两个分支可以安全并发运行并各自独立落盘，互不冲突：
+
+   ```python
+   import asyncio
+   from agentrig import Agent, AgentConfigBuilder, AgentContext
+
+   async def compare_approaches(base_builder: AgentConfigBuilder, base_ctx: AgentContext):
+       branch_a = base_ctx.fork()
+       branch_b = base_ctx.fork()
+
+       async def run_branch(ctx: AgentContext, prompt: str):
+           with Agent(AgentConfigBuilder(base_builder)) as agent:
+               return await agent.arun(ctx, prompt)
+
+       return await asyncio.gather(
+           run_branch(branch_a, "按方案 A 重构并跑单测"),
+           run_branch(branch_b, "按方案 B 重构并跑单测"),
+       )
+   ```
+
+3. **各自持有独立上下文，通过队列互发消息**：当两个 `Agent` 需要同时存活并多轮来回交互（例如实现者与评审者循环对答）时，各自持有独立的 `Agent` 与 `AgentContext`，由上层协程通过 `asyncio.Queue` 传递本轮结论即可：
+
+   ```python
+   import asyncio
+   from agentrig import Agent, AgentConfigBuilder, AgentContext
+
+   async def review_loop(base: AgentConfigBuilder):
+       coder_ctx, reviewer_ctx = AgentContext(), AgentContext()
+       to_reviewer: asyncio.Queue[str] = asyncio.Queue()
+       to_coder: asyncio.Queue[str] = asyncio.Queue()
+
+       with Agent(AgentConfigBuilder(base)) as coder, Agent(AgentConfigBuilder(base)) as reviewer:
+           await to_coder.put("实现一个纯标准库的 TTL 缓存并附带单测")
+
+           for _ in range(3):
+               task = await to_coder.get()
+               draft = await coder.arun(coder_ctx, task)
+               await to_reviewer.put(draft.text)
+
+               feedback = await reviewer.arun(reviewer_ctx, await to_reviewer.get())
+               if "APPROVED" in feedback.text:
+                   return draft, feedback
+               await to_coder.put(f"请按以下评审意见修改：\n{feedback.text}")
+   ```
+
+### 并发使用时的四条边界
+
+- **单个 `Agent` 实例严格串行**：运行中再次调用 `run`、`stream`、`arun`、`astream`、`tokenUsage()`、`copyWorkspace()` 或 `close()` 都会立即抛出 `RuntimeError`。需要并行跑多个任务时，必须创建多个独立的 `Agent` 实例。
+- **同一个 `AgentContext` 不可并发运行**：`AgentContext` 公开了实例锁 `ctx.lock`（`threading.Lock`）。`Agent` 在执行期间会以非阻塞方式持有 `ctx.lock`；如果两个并发 `Agent` 同时传入同一个 `ctx`，后发起者会立刻抛出 `RuntimeError`，不会静默交叉改写 `ctx.turns`。外部多线程或协程读写、保存同一个 `ctx` 时，也可以直接复用 `ctx.lock` 做协同。
+- **多个 `Agent` 指向同一显式工作区时无文件锁保护**：如果多个写手同时修改同一个宿主机目录，彼此会产生文件或 Git 竞争。并发场景下，只读角色建议使用临时工作区配合只读白名单 `env.paths([(repo, False)])`，多写手建议分配独立目录或各自的 `git worktree`。
+- **数据根目录常量只在启动期设置**：`EnvConfigBuilder.home()` 修改的是进程级类常量，应在程序初始化时设置一次，不要在多线程并发构建期间动态切换。
+
+### 协同停机与可重试关闭
+
+协调者可以跨线程或跨协程调用 `agent.cancel()` 打断某个正在运行的 `Agent`，但**不能在运行中直接调用 `agent.close()`**（会立即抛出 `RuntimeError`）。正确的外部停机顺序是：先触发 `agent.cancel()` 或取消对应异步 `Task`，等待执行函数退出并释放 `ctx.lock` 与 `Agent` 运行锁后，再调用 `agent.close()`。
+
+正常使用推荐一律配合 `with Agent(builder) as agent:`，退出代码块时自动关闭且不吞业务异常。如果 `close()` 中途某项资源释放失败（例如临时目录被外部进程占住），异常会向外抛出，已释放的资源不会重复处理，禁止发起新任务，问题解除后可以再次调用 `agent.close()` 重试。全部释放完成后，再次调用 `close()` 幂等。
 
 ---
 

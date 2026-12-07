@@ -121,8 +121,12 @@ classDiagram
             +revision : int
             +persist : PersistContext
             +turns : List~TurnContext~
+            +lock : Lock
             +AgentContext(*, persist=None, turns=None)
             +validate()
+            +fork() AgentContext
+            +__copy__()
+            +__deepcopy__(memo)
             +defaultDirectory() Path$
             +save(directory=None)
             +load(id, directory=None) AgentContext$

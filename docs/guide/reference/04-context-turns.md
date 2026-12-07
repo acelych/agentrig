@@ -20,8 +20,11 @@
 #### 契约
 
 - **构造方法**：`AgentContext(*, persist: PersistContext | None = None, turns: Sequence[TurnContext] | None = None)`  
-  自动生成带毫秒时间戳前缀的唯一 `id`（格式 `"{unix_ms}-{uuid4_hex_6}"`），初始化 `revision = 0`、`persist`（默认空 `PersistContext()`）与 `turns` 列表。
-- **属性**：`id: str`、`revision: int`、`persist: PersistContext`、`turns: list[TurnContext]`。
+  自动生成带毫秒时间戳前缀的唯一 `id`（格式 `"{unix_ms}-{uuid4_hex_6}"`），初始化 `revision = 0`、`persist`（默认空 `PersistContext()`）、`turns` 列表以及公开实例锁 `lock = Lock()`。
+- **属性**：`id: str`、`revision: int`、`persist: PersistContext`、`turns: list[TurnContext]`、`lock: threading.Lock`。
+- **分叉与拷贝限制**
+  - `fork() -> AgentContext`：非阻塞获取 `self.lock`（已被占用时抛出 `RuntimeError`），校验 `self.validate()` 后深拷贝 `persist` 与 `turns`，返回带有全新 `id`、`revision = 0` 和独立 `lock` 的新 `AgentContext`，释放 `self.lock`。
+  - `__copy__()` / `__deepcopy__(memo)`：直接抛出 `TypeError`，禁止隐式拷贝以免产生共享同一 `id` 与 `revision` 的影子副本，引导调用方使用 `fork()`。
 - **校验与 JSON 转换**
   - `validate() -> None`：检查 `id` 非空、`revision` 为非负整数（拒绝 `bool`）、`persist` 合法、`turns` 中每项均为合法 `TurnContext` 且 `turn.id` 互不重复。
   - `toJson() -> dict[str, JsonValue]`：先校验，再导出含 `id`、`revision`、`persist`、`turns` 的字典。
@@ -34,7 +37,7 @@
 
 #### 为什么这样设计
 
-把 `AgentContext` 做成调用方自建的纯数据容器，不挂在 `Agent` 上，也不内置运行锁，有三个直接好处：不启动 `Agent` 就能读写会话列表；带时间戳前缀的 ID 让文件名顺序就是时间顺序；乐观 `revision` 校验防止多处打开同一份会话时彼此静默覆盖。
+把 `AgentContext` 做成脱离 `Agent` 存活的独立记录，同时自带公开实例锁 `lock` 与显式 `fork()`，带来四个直接好处：不启动 `Agent` 就能读写会话列表；带时间戳前缀的 ID 让文件名顺序就是时间顺序；乐观 `revision` 校验防止多处打开同一份会话时彼此静默覆盖；公开 `lock` 既能让 `Agent` 在运行时拦截同一上下文的并发冲突，又能供调用方在外部读写时共用，而 `fork()` 则安全解决多 Agent 从同一历史分叉并行的需求。
 
 #### 用法
 
@@ -42,13 +45,14 @@
 from agentrig import AgentContext, PersistContext, SystemContext
 
 ctx = AgentContext(persist=PersistContext(system=SystemContext(meta="仅使用标准库。")))
+branch = ctx.fork()  # 新 id、revision=0、独立 lock，与 ctx 互不影响
 path = ctx.save()
 restored = AgentContext.load(ctx.id)
 ```
 
 #### 明确不做什么
 
-- 不提供 `setRevision()` 或内置并发锁。
+- 不提供 `setRevision()`，也不允许隐式 `copy` / `deepcopy`。
 - 不自动截断或压缩 `turns` 列表；上下文裁剪策略交由上层业务决定。
 
 ---

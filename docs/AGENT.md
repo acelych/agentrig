@@ -497,7 +497,7 @@ AgentContext 组合 persist 与调用方可编辑的 turns，不承载 environme
 
 | 类型 | 字段／职责 |
 | --- | --- |
-| AgentContext | 自动生成的公开 id、由持久化操作维护的公开 revision、persist 与 `list[TurnContext]`；组合 persist、聚合 turns。id/revision 不作为构造输入，turns 可使用普通列表操作任意编辑；Context 不建立运行锁或外部资源索引，也不拥有路径指向的文件。 |
+| AgentContext | 自动生成的公开 id、由持久化操作维护的公开 revision、persist、`list[TurnContext]` 与公开实例锁 `lock`（`threading.Lock`）；组合 persist、聚合 turns。id/revision 不作为构造输入，turns 可使用普通列表操作任意编辑；`Agent` 执行与 `fork()` 均以非阻塞方式获取 `context.lock`，禁止同一上下文同时被多个运行中的 `Agent` 占用，调用方也可共用 `context.lock` 协调外部编辑或保存；`fork()` 返回全新 id、`revision=0`、深拷贝的 persist/turns 与独立 `lock`，并禁止隐式 `copy`／`deepcopy` 避免产生同 id 影子副本。Context 不建立外部资源索引，也不拥有路径指向的文件。 |
 | PersistContext | 常驻上下文，组合必需的 SystemContext 和 ProjectContext。SystemContext 保存 meta、tools 及 `Mapping[str, tuple[str, Path]]` 类型的 skills；ProjectContext 保存 `list[str]` texts 与 `list[Path]` files，构造时默认列入相对路径 AGENTS.md／CLAUDE.md。 |
 | TurnContext | 抽象 turn，只有稳定 id 和文档转换合同。Prompt、Reasoning、Answer、ToolCall 都是其子类；一次 run 通常从一个 Prompt 开始，并可按实际执行经过任意数量的 Reasoning、Answer 与 ToolCall。AgentContext 不用额外 run 对象包裹这些元素。 |
 | Prompt／Reasoning／Answer | Prompt 保存本次 `content`、`list[Path]` `files` 与本轮引用技能名列表 `list[str]` `skills`；Reasoning 以 ReasoningState 的 full／summary／unavailable 区分产品实际公开的推理正文、摘要或不可用占位；Answer 保存模型可见正文，不隐含“最终答案”语义。 |
@@ -511,7 +511,7 @@ AgentContext.validate() 只维护公共类型、稳定 id 和 ToolCall 对内完
 
 AgentContext 不设 base。调用方直接创建并编辑 persist 和 turns。列表编辑可以暂时产生不完整状态；`context.save(directory=None)`、tokenUsage 和 run 在边界重新校验结构，Serializer 再校验文件和产品投影。
 
-`agent.tokenUsage(context, unit="tokens") -> int | None` 复用所选 Serializer 规则。上下文持久化通过 `save(directory=None)`、`load(id, directory=None)` 与 `listContexts(directory=None)` 完成；省略目录时读取 `EnvConfigBuilder.HOME_CONTEXTS`，显式目录可传 `cfg.env.home_contexts` 或任意 contexts 目录。run 不自动保存；revision 冲突检测、0700/0600 与原子替换规则保持不变，并发编辑或保存由调用方协调。
+`agent.tokenUsage(context, unit="tokens") -> int | None` 复用所选 Serializer 规则。上下文持久化通过 `save(directory=None)`、`load(id, directory=None)` 与 `listContexts(directory=None)` 完成；省略目录时读取 `EnvConfigBuilder.HOME_CONTEXTS`，显式目录可传 `cfg.env.home_contexts` 或任意 contexts 目录。run 不自动保存；revision 冲突检测、0700/0600 与原子替换规则保持不变，调用方可配合公开 `context.lock` 协调外部并发编辑或保存。需要从同一段历史分叉出独立分支并行运行时，调用 `context.fork()` 生成新 id 与 `revision=0` 的独立副本。
 
 ### 4.3 调用方内容边界
 
@@ -657,7 +657,7 @@ stateDiagram-v2
     Closed --> Closed: close 幂等
 ```
 
-`Agent(builder)` 构造成功后持有冻结 cfg、Harness 与常驻 Execution。工作线程只发布完成 turn；同步流阻塞等待队列，异步流由 thread-safe 通知驱动，不轮询。异步流取消或提前关闭时，进程终止和 worker join 通过工作线程执行，事件循环继续排空 turn；重复 `CancelledError` 只记录待重抛，不取消同一清理任务。清理完成后释放 Agent 锁并传播取消。同步 cancel/stream 语义不变。
+`Agent(builder)` 构造成功后持有冻结 cfg、Harness 与常驻 Execution。单次执行在取得 Agent 运行锁后同时非阻塞获取 `context.lock`（占用中立即抛出 `RuntimeError`），收尾时一并释放。工作线程只发布完成 turn；同步流阻塞等待队列，异步流由 thread-safe 通知驱动，不轮询。异步流取消或提前关闭时，进程终止和 worker join 通过工作线程执行，事件循环继续排空 turn；重复 `CancelledError` 只记录待重抛，不取消同一清理任务。清理完成后释放 `context.lock` 与 Agent 锁并传播取消。同步 cancel/stream 语义不变。
 
 关闭流表示主动放弃结果：收尾保留 turns 并释放锁，但不产出最终 `AgentResult`。若需要权威的 cancelled／failed 结果，应调用 `agent.cancel()` 并继续消费到流末的 `AgentResult`；`closing`／`aclosing` 用于有意放弃结果的提前退出。
 

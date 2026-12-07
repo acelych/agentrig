@@ -44,13 +44,6 @@ class Agent:
             self._closed = True
             raise
 
-    def _releaseHarness(self) -> None:
-        self._harness.close()
-
-    def _releaseConfiguration(self) -> None:
-        """Release config-owned resources; the Agent is their sole owner."""
-        self._cfg.close()
-
     @property
     def cfg(self) -> AgentConfig:
         return self._cfg
@@ -101,7 +94,19 @@ class Agent:
                 )
                 return None
             target = Path(destination)
-            self._validateWorkspaceDestination(target, workspace)
+            resolvedSource = workspace.resolve()
+            resolvedTarget = target.resolve()
+            if (
+                resolvedTarget == resolvedSource
+                or resolvedTarget.is_relative_to(resolvedSource)
+            ):
+                raise ValueError(
+                    "copyWorkspace destination must not be inside the Agent workspace"
+                )
+            if resolvedSource.is_relative_to(resolvedTarget):
+                raise ValueError(
+                    "copyWorkspace destination must not contain the Agent workspace"
+                )
             existing = target.exists()
             if existing and not target.is_dir():
                 raise NotADirectoryError(target)
@@ -111,23 +116,6 @@ class Agent:
             return target
         finally:
             self._run_lock.release()
-
-    @staticmethod
-    def _validateWorkspaceDestination(destination: Path, workspace: Path) -> None:
-        """Keep an export destination from overlapping the owned workspace."""
-        resolvedSource = workspace.resolve()
-        resolvedTarget = destination.resolve()
-        if (
-            resolvedTarget == resolvedSource
-            or resolvedTarget.is_relative_to(resolvedSource)
-        ):
-            raise ValueError(
-                "copyWorkspace destination must not be inside the Agent workspace"
-            )
-        if resolvedSource.is_relative_to(resolvedTarget):
-            raise ValueError(
-                "copyWorkspace destination must not contain the Agent workspace"
-            )
 
     def _acquireOperation(self, context, prompt):
         if not isinstance(context, AgentContext):
@@ -143,18 +131,29 @@ class Agent:
             except BaseException:
                 self._run_lock.release()
                 raise
+        context_locked = False
         try:
+            if not context.lock.acquire(blocking=False):
+                raise RuntimeError("AgentContext is already in use")
+            context_locked = True
             context.validate()
             before = {turn.id for turn in context.turns}
             if prompt.id in before:
                 raise ValueError("duplicate turn id")
             return prompt
         except BaseException:
-            self._run_lock.release()
+            try:
+                if context_locked:
+                    context.lock.release()
+            finally:
+                self._run_lock.release()
             raise
 
-    def _releaseOperation(self):
-        self._run_lock.release()
+    def _releaseOperation(self, context):
+        try:
+            context.lock.release()
+        finally:
+            self._run_lock.release()
 
     def _startOperation(self, context, prompt, notify=None, requestCancel=None):
         result = AgentResult()
@@ -320,6 +319,13 @@ class Agent:
         prompt = self._acquireOperation(context, prompt)
         operation = None
         released = False
+
+        def releaseOperation():
+            nonlocal released
+            if not released:
+                released = True
+                self._releaseOperation(context)
+
         try:
             operation, worker = self._startOperation(context, prompt)
             for item in operation:
@@ -328,16 +334,14 @@ class Agent:
                     try:
                         operation.close()
                     finally:
-                        self._releaseOperation()
-                        released = True
+                        releaseOperation()
                 yield item
         finally:
             try:
                 if operation is not None:
                     operation.close()
             finally:
-                if not released:
-                    self._releaseOperation()
+                releaseOperation()
 
     def run(
         self, context: AgentContext,
@@ -363,8 +367,8 @@ class Agent:
         def releaseOperation():
             nonlocal released
             if not released:
-                self._releaseOperation()
                 released = True
+                self._releaseOperation(context)
 
         def requestCancel():
             nonlocal cleanup
@@ -470,12 +474,12 @@ class Agent:
                     return
                 self._closing = True
                 if self._harness is not None:
-                    self._releaseHarness()
+                    self._harness.close()
                     self._harness = None
                 if self._execution is not None:
                     self._execution.close()
                     self._execution = None
-                self._releaseConfiguration()
+                self._cfg.close()
                 self._closed = True
             finally:
                 self._run_lock.release()

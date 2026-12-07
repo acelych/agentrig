@@ -415,22 +415,12 @@ class OpenCodeSerializer(HarnessSerializer):
             return None
         return None
 
-    @staticmethod
-    def _file(path, workspace, optional=False):
-        actual = path if path.is_absolute() else workspace / path
-        if optional and not actual.exists():
-            return None
-        if not actual.is_file():
-            raise ValueError(f"OpenCode context file is missing or not a regular file: {path}")
-        try:
-            text = actual.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            raise ValueError(f"OpenCode context file is not readable UTF-8: {path}") from None
-        return json.dumps({"path": str(path), "content": text}, ensure_ascii=False)
-
     @classmethod
     def _prompt(cls, turn, workspace, skills):
-        files = [cls._file(path, workspace) for path in turn.files]
+        files = [
+            json.dumps({"path": str(path), "content": cls._file(path, workspace)}, ensure_ascii=False)
+            for path in turn.files
+        ]
         selected = []
         for name in turn.skills:
             if name not in skills:
@@ -567,7 +557,11 @@ class OpenCodeSerializer(HarnessSerializer):
         workspace = Path(workspace)
         system = context.persist.system
         project = context.persist.project
-        files = [self._file(path, workspace, path in (Path("AGENTS.md"), Path("CLAUDE.md"))) for path in project.files]
+        files = [
+            {"path": str(path), "content": content}
+            for path in project.files
+            if (content := self._file(path, workspace, path in (Path("AGENTS.md"), Path("CLAUDE.md")))) is not None
+        ]
         skills = []
         for name, (cue, path) in system.skills.items():
             source = path if path.is_absolute() else workspace / path
@@ -575,7 +569,7 @@ class OpenCodeSerializer(HarnessSerializer):
                 raise ValueError(f"OpenCode skill path is missing or invalid: {path}")
             skills.append({"name": name, "cue": cue, "path": str(source)})
         guidance = json.dumps({"meta": system.meta, "tools": system.tools, "texts": project.texts,
-                               "files": [json.loads(item) for item in files if item is not None], "skills": skills}, ensure_ascii=False)
+                               "files": files, "skills": skills}, ensure_ascii=False)
         session = "ses_" + uuid4().hex
         now = int(time.time() * 1000)
         document = {"info": {"id": session, "slug": uuid4().hex, "title": "Imported context", "version": "1.19.4", "time": {"created": now, "updated": now}}, "messages": []}

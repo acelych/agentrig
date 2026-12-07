@@ -294,8 +294,6 @@ class HarnessConfigBuilder:
 
 
 class AgentConfigBuilder:
-    CONFIG_FILENAME = "config.json"
-
     def __init__(self, source=None):
         self._model = None
         self.env = EnvConfigBuilder(self)
@@ -426,12 +424,6 @@ class AgentConfigBuilder:
                                             tuple(ModelSpec.fromJson(item) for item in entry["models"]))
         return ProviderConfig(providers)
 
-    @staticmethod
-    def _providerDocument(providers):
-        return {name: {"api_format": spec.api_format.value, "gateway": spec.gateway,
-                       "api_key": spec.api_key, "models": [model.toJson() for model in spec.models]}
-                for name, spec in providers.items()}
-
     @classmethod
     def _readJsonFile(cls, target):
         if target.is_symlink() or target.is_dir():
@@ -448,7 +440,7 @@ class AgentConfigBuilder:
 
     @classmethod
     def _readDefaultDocument(cls, directory):
-        document = cls._readJsonFile(directory / cls.CONFIG_FILENAME)
+        document = cls._readJsonFile(directory / "config.json")
         allowed = {"provider_config", "default_harness", "default_model", "default_options"}
         if not isinstance(document, dict) or "provider_config" not in document or set(document) - allowed:
             raise ValueError("Invalid configuration fields")
@@ -461,7 +453,15 @@ class AgentConfigBuilder:
         providers, document = cls._readDefaultDocument(directory)
         builder = cls()
         builder.provider.providers(providers.providers)
-        builder._applyDefaults(document)
+        if "default_harness" in document:
+            value = document["default_harness"]
+            builder.harness.name("native" if value is None else value)
+        if "default_model" in document:
+            value = document["default_model"]
+            builder.model(None if value is None else ModelSpec.fromJson(value))
+        if "default_options" in document:
+            value = document["default_options"]
+            builder.harness.options({} if value is None else value)
         return builder
 
     @classmethod
@@ -515,17 +515,6 @@ class AgentConfigBuilder:
         builder.model(model)
         return builder
 
-    def _applyDefaults(self, values):
-        if "default_harness" in values:
-            value = values["default_harness"]
-            self.harness.name("native" if value is None else value)
-        if "default_model" in values:
-            value = values["default_model"]
-            self.model(None if value is None else ModelSpec.fromJson(value))
-        if "default_options" in values:
-            value = values["default_options"]
-            self.harness.options({} if value is None else value)
-
     @classmethod
     def _writeAtomicJson(cls, target, document):
         data = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
@@ -566,7 +555,15 @@ class AgentConfigBuilder:
                 "name": harness.name,
                 "options": self.harness.options(),
             },
-            "provider_config": self._providerDocument(provider_config.providers),
+            "provider_config": {
+                name: {
+                    "api_format": spec.api_format.value,
+                    "gateway": spec.gateway,
+                    "api_key": spec.api_key,
+                    "models": [item.toJson() for item in spec.models],
+                }
+                for name, spec in provider_config.providers.items()
+            },
             "model": None if model is None else model.toJson(),
         }
         self._writeAtomicJson(target, document)

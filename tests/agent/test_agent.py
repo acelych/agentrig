@@ -594,3 +594,239 @@ def test_astream_base_exception_joins_worker_before_unlock(agent, monkeypatch):
         assert (await agent.arun(context, "again")).status == "succeeded"
 
     asyncio.run(exercise())
+
+
+@pytest.fixture
+def agent_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(products, "TestFactory", Factory, raising=False)
+    monkeypatch.setattr(products, "__all__", [*products.__all__, "TestFactory"])
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", tmp_path)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", tmp_path / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", tmp_path / "cache")
+    builder = AgentConfigBuilder()
+    builder.harness.name(Factory.name)
+    first = Agent(builder)
+    second = Agent(builder)
+    try:
+        yield first, second
+    finally:
+        first.close()
+        second.close()
+
+
+@pytest.mark.unit
+def test_concurrent_agents_cannot_share_context_across_execution_modes(agent_pair, monkeypatch):
+    agent_a, agent_b = agent_pair
+    context = AgentContext()
+    started, release = Event(), Event()
+
+    def blocked_run(execution, candidate, result, on_turn=None):
+        started.set()
+        assert release.wait(3)
+        on_turn(Answer("from-a"))
+        result.markSucceeded()
+
+    monkeypatch.setattr(agent_a._harness, "run", blocked_run)
+
+    # 1. Sync run holds context.lock; second agent fails immediately across all entry points.
+    results = []
+    worker = Thread(target=lambda: results.append(agent_a.run(context, "run-a")))
+    worker.start()
+    assert started.wait(3)
+    try:
+        with pytest.raises(RuntimeError):
+            agent_b.run(context, "run-b")
+        with pytest.raises(RuntimeError):
+            next(agent_b.stream(context, "stream-b"))
+        with pytest.raises(RuntimeError):
+            asyncio.run(agent_b.arun(context, "arun-b"))
+        with pytest.raises(RuntimeError):
+            asyncio.run(anext(agent_b.astream(context, "astream-b")))
+        with pytest.raises(RuntimeError):
+            context.fork()
+        # Rejected acquisition must not leak agent_b's run lock.
+        assert agent_b.run(AgentContext(), "independent").status == "succeeded"
+    finally:
+        release.set()
+        worker.join(3)
+    assert results[0].status == "succeeded"
+    assert agent_b.run(context, "after-run").status == "succeeded"
+
+    # 2. Sync stream holds context.lock until AgentResult is yielded.
+    def live_run(execution, candidate, result, on_turn=None):
+        on_turn(Answer("step"))
+        result.markSucceeded()
+
+    monkeypatch.setattr(agent_a._harness, "run", live_run)
+    stream = agent_a.stream(context, "stream-a")
+    assert next(stream).content == "step"
+    with pytest.raises(RuntimeError):
+        agent_b.run(context, "during-stream")
+    final = next(stream)
+    assert final.status == "succeeded"
+    stream.close()
+    assert agent_b.run(context, "after-stream").status == "succeeded"
+
+    # 3. Async arun & astream hold context.lock; concurrent second agent fails immediately.
+    started.clear()
+    release.clear()
+    monkeypatch.setattr(agent_a._harness, "run", blocked_run)
+
+    async def exercise_async():
+        task = asyncio.create_task(agent_a.arun(context, "arun-a"))
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        try:
+            with pytest.raises(RuntimeError):
+                await agent_b.arun(context, "arun-b")
+            with pytest.raises(RuntimeError):
+                await anext(agent_b.astream(context, "astream-b"))
+        finally:
+            release.set()
+        assert (await task).status == "succeeded"
+        assert (await agent_b.arun(context, "after-arun")).status == "succeeded"
+
+        monkeypatch.setattr(agent_a._harness, "run", live_run)
+        astream = agent_a.astream(context, "astream-a")
+        assert (await anext(astream)).content == "step"
+        with pytest.raises(RuntimeError):
+            await anext(agent_b.astream(context, "during-astream"))
+        assert (await anext(astream)).status == "succeeded"
+        await astream.aclose()
+        assert (await agent_b.arun(context, "after-astream")).status == "succeeded"
+
+    asyncio.run(exercise_async())
+
+
+@pytest.mark.unit
+def test_external_context_lock_blocks_agent_without_leaking_agent_lock(agent_pair):
+    agent_a, _ = agent_pair
+    context = AgentContext()
+
+    with context.lock:
+        with pytest.raises(RuntimeError):
+            agent_a.run(context, "blocked-run")
+        with pytest.raises(RuntimeError):
+            next(agent_a.stream(context, "blocked-stream"))
+        with pytest.raises(RuntimeError):
+            asyncio.run(agent_a.arun(context, "blocked-arun"))
+        with pytest.raises(RuntimeError):
+            asyncio.run(anext(agent_a.astream(context, "blocked-astream")))
+        assert agent_a.run(AgentContext(), "other-context").status == "succeeded"
+
+    assert agent_a.run(context, "unblocked").status == "succeeded"
+
+
+@pytest.mark.unit
+def test_context_lock_released_after_all_exit_paths(agent_pair, monkeypatch):
+    agent_a, agent_b = agent_pair
+    original_run = agent_a._harness.run
+    original_serialize = agent_a._harness.serializer.serialize
+    context = AgentContext()
+
+    def assert_context_usable(label):
+        forked = context.fork()
+        assert forked.id != context.id
+        assert agent_b.run(context, f"handoff-{label}").status == "succeeded"
+
+    # 1. Normal completion.
+    assert agent_a.run(context, "normal").status == "succeeded"
+    assert_context_usable("normal")
+
+    # 2. Pre-run validation failure (duplicate prompt.id and invalid turns).
+    existing_prompt = context.turns[0]
+    with pytest.raises(ValueError):
+        agent_a.run(context, existing_prompt)
+    assert_context_usable("dup-prompt")
+
+    context.turns.append("invalid-turn")
+    with pytest.raises(ValueError):
+        agent_a.run(context, "bad-context")
+    context.turns.pop()
+    assert_context_usable("bad-context")
+
+    # 3. Pre-execution serialize failure (UNSUPPORTED).
+    def unsupported(ctx, workspace):
+        raise NotImplementedError("unsupported")
+
+    monkeypatch.setattr(agent_a._harness.serializer, "serialize", unsupported)
+    assert agent_a.run(context, "unsupported").status == "unsupported"
+    monkeypatch.setattr(agent_a._harness.serializer, "serialize", original_serialize)
+    assert_context_usable("unsupported")
+
+    # 4. Runtime Exception (FAILED) and BaseException (SystemExit).
+    def fail_runtime(execution, candidate, result, on_turn=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(agent_a._harness, "run", fail_runtime)
+    assert agent_a.run(context, "runtime-error").status == "failed"
+    assert_context_usable("runtime-error")
+
+    def fail_fatal(execution, candidate, result, on_turn=None):
+        raise SystemExit("fatal")
+
+    monkeypatch.setattr(agent_a._harness, "run", fail_fatal)
+    with pytest.raises(SystemExit):
+        agent_a.run(context, "fatal-error")
+    assert_context_usable("fatal-error")
+
+    # 5. Mid-run cancellation via agent.cancel().
+    started, cancelled = Event(), Event()
+
+    def cancellable_run(execution, candidate, result, on_turn=None):
+        started.set()
+        assert cancelled.wait(3)
+        result.markCancelled()
+
+    monkeypatch.setattr(agent_a._harness, "run", cancellable_run)
+    monkeypatch.setattr(agent_a.exe, "cancel", cancelled.set)
+    results = []
+    worker = Thread(target=lambda: results.append(agent_a.run(context, "cancel-me")))
+    worker.start()
+    assert started.wait(3)
+    agent_a.cancel()
+    worker.join(3)
+    assert results[0].status == "cancelled"
+    assert_context_usable("cancelled")
+
+    # 6. Early close of sync stream via closing().
+    cancelled.clear()
+
+    def stream_until_cancel(execution, candidate, result, on_turn=None):
+        on_turn(Answer("live"))
+        assert cancelled.wait(3)
+        result.markCancelled()
+
+    monkeypatch.setattr(agent_a._harness, "run", stream_until_cancel)
+    with closing(agent_a.stream(context, "early-close")) as stream:
+        for item in stream:
+            assert item.content == "live"
+            break
+    assert_context_usable("early-stream-close")
+
+    # 7. Early close of async stream (aclosing) and Task.cancel() on arun.
+    async def exercise_async_exits():
+        cancelled.clear()
+        async with aclosing(agent_a.astream(context, "early-aclose")) as astream:
+            async for item in astream:
+                assert item.content == "live"
+                break
+        forked = context.fork()
+        assert forked.id != context.id
+        assert (await agent_b.arun(context, "after-aclose")).status == "succeeded"
+
+        started.clear()
+        cancelled.clear()
+        monkeypatch.setattr(agent_a._harness, "run", cancellable_run)
+        task = asyncio.create_task(agent_a.arun(context, "cancel-task"))
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        forked2 = context.fork()
+        assert forked2.id != context.id
+        assert (await agent_b.arun(context, "after-task-cancel")).status == "succeeded"
+
+    asyncio.run(exercise_async_exits())
+    monkeypatch.setattr(agent_a._harness, "run", original_run)

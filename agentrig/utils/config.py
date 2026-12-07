@@ -227,8 +227,6 @@ class HarnessConfig:
 
 
 class EnvConfig:
-    MODES = frozenset({"host", "sandbox"})
-
     def __init__(self, workspace=None, paths=(), env_vals=None, mode="host", *,
                  runtime_paths=None, owned_paths=(), home, home_contexts, home_cache):
         self._home = self._path(home, "home")
@@ -291,9 +289,9 @@ class EnvConfig:
             raise ValueError("Environment must be a mapping")
         return {cls._envName(key): cls._envValue(value) for key, value in values.items()}
 
-    @classmethod
-    def _modeValue(cls, value):
-        if not isinstance(value, str) or value not in cls.MODES:
+    @staticmethod
+    def _modeValue(value):
+        if not isinstance(value, str) or value not in {"host", "sandbox"}:
             raise ValueError("EnvConfig mode must be host or sandbox")
         return value
 

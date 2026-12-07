@@ -149,7 +149,7 @@ class ConfigManager:
 
     def __init__(self, root: Path | None) -> None:
         self.directory = EnvConfigBuilder.home(root) if root is not None else EnvConfigBuilder.home()
-        self.config_file = self.directory / AgentConfigBuilder.CONFIG_FILENAME
+        self.config_file = self.directory / "config.json"
 
     def _load_builder(self) -> AgentConfigBuilder:
         return AgentConfigBuilder.default()

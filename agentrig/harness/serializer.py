@@ -28,3 +28,15 @@ class HarnessSerializer(ABC):
     @abstractmethod
     def tokenUsage(self, context: HarnessContext, unit: str) -> int | None:
         raise NotImplementedError
+
+    @staticmethod
+    def _file(path: Path, workspace: Path, optional: bool = False) -> str | None:
+        source = path if path.is_absolute() else workspace / path
+        if optional and not source.exists():
+            return None
+        if not source.is_file():
+            raise ValueError(f"Context file is missing or not a regular file: {path}")
+        try:
+            return source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raise ValueError(f"Context file is not readable UTF-8: {path}") from None

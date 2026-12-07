@@ -35,7 +35,13 @@ class OpenCodeHarness(Harness):
         if executable is None:
             return result.markFailed("OpenCode executable is unavailable")
         program = str(executable)
-        self._projectMetadata(context, agent, provider_id, model_id)
+        for message in context.document["messages"]:
+            info = message["info"]
+            info["agent"] = agent
+            if info["role"] == "user":
+                info["model"] = {"providerID": provider_id, "modelID": model_id}
+            else:
+                info.update({"mode": agent, "providerID": provider_id, "modelID": model_id})
         try:
             overlay = self._overlay(environment, options, model, agent, context)
         except (ValueError, TypeError, AttributeError):
@@ -61,7 +67,14 @@ class OpenCodeHarness(Harness):
                 return result.markFailed("Invalid OpenCode instructions")
             return self._executeSession(execution, context, result, on_turn, program, env, filename, options, agent, model)
         finally:
-            self._cleanup(run_dir)
+            if run_dir is not None:
+                try:
+                    shutil.rmtree(run_dir)
+                except OSError as error:
+                    try:
+                        warnings.warn(f"Failed to remove OpenCode run directory: {error}", ResourceWarning)
+                    except Warning:
+                        pass
             try:
                 self._emit(context, result, on_turn)
             except NotImplementedError as error:
@@ -73,16 +86,6 @@ class OpenCodeHarness(Harness):
                 result.markFailed(f"{type(error).__name__}: {error}")
                 if not isinstance(error, Exception):
                     raise
-
-    @staticmethod
-    def _projectMetadata(context, agent, provider_id, model_id):
-        for message in context.document["messages"]:
-            info = message["info"]
-            info["agent"] = agent
-            if info["role"] == "user":
-                info["model"] = {"providerID": provider_id, "modelID": model_id}
-            else:
-                info.update({"mode": agent, "providerID": provider_id, "modelID": model_id})
 
     def _overlay(self, environment, options, model, agent, context):
         overlay = json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
@@ -109,7 +112,9 @@ class OpenCodeHarness(Harness):
             overlay.setdefault("provider", {})[model.provider] = {
                 "npm": "@ai-sdk/openai" if model.api_format == ApiFormat.OPENAI else "@ai-sdk/openai-compatible",
                 "options": {"baseURL": provider.gateway, "apiKey": provider.api_key}, "models": projected}
-        permissions = self._permissions(options.get("permissions", "deny"))
+        permissions = OpenCodeHarnessFactory._normalizePermissions(
+            options.get("permissions", "deny"), default_deny=True,
+        )
         overlay["permission"] = permissions
         overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
         if options.get("promptMode", "append") == "replace":
@@ -169,10 +174,23 @@ class OpenCodeHarness(Harness):
             return result.markCancelled()
         if imported.status != "exited" or imported.returncode != 0 or imported.stdout.strip() != f"Imported session: {context.session_id}":
             return result.markFailed("OpenCode session import failed")
-        command = self._runCommand(program, context, options, agent, model)
+        command = [program, "run", "--format", "json", "--thinking", "--dir", str(context.workspace), "--session", context.session_id]
+        if "agent" in options or options.get("promptMode") == "replace":
+            command.extend(["--agent", agent])
+        if model:
+            command.extend(["--model", f"{model.provider}/{model.name}"])
+            if model.effort:
+                command.extend(["--variant", model.effort])
+        command.append(context.message)
 
         def receive(line):
-            self._receive(line, context, result, on_turn)
+            if not line.strip():
+                return
+            try:
+                context.readEvent(line)
+                self._emit(context, result, on_turn)
+            except (ValueError, TypeError, NotImplementedError):
+                context.event_error = True
 
         run = execution.execute(command, env=env, on_stdout=receive)
         if run.status == "cancelled":
@@ -196,18 +214,6 @@ class OpenCodeHarness(Harness):
             return result.markFailed("OpenCode run or session did not finish successfully")
         return result.markSucceeded()
 
-    @staticmethod
-    def _runCommand(program, context, options, agent, model):
-        command = [program, "run", "--format", "json", "--thinking", "--dir", str(context.workspace), "--session", context.session_id]
-        if "agent" in options or options.get("promptMode") == "replace":
-            command.extend(["--agent", agent])
-        if model:
-            command.extend(["--model", f"{model.provider}/{model.name}"])
-            if model.effort:
-                command.extend(["--variant", model.effort])
-        command.append(context.message)
-        return command
-
     def _emit(self, context, result, on_turn):
         while True:
             turns = self.serializer.deserialize(context)
@@ -218,36 +224,6 @@ class OpenCodeHarness(Harness):
                     result.appendText(turn.content)
                 if on_turn is not None:
                     on_turn(turn)
-
-    def _receive(self, line, context, result, on_turn):
-        if not line.strip():
-            return
-        try:
-            context.readEvent(line)
-            self._emit(context, result, on_turn)
-        except (ValueError, TypeError, NotImplementedError):
-            context.event_error = True
-
-    @staticmethod
-    def _cleanup(run_dir):
-        if run_dir is not None:
-            try:
-                shutil.rmtree(run_dir)
-            except OSError as error:
-                try:
-                    warnings.warn(f"Failed to remove OpenCode run directory: {error}", ResourceWarning)
-                except Warning:
-                    pass
-
-    @classmethod
-    def _permissions(cls, value):
-        if isinstance(value, Mapping):
-            result = {"*": "deny"}
-            result.update({key: cls._permissions(item) for key, item in value.items()})
-            return result
-        if value not in ("allow", "deny"):
-            raise ValueError("Invalid non-interactive permission")
-        return value
 
 
 class OpenCodeHarnessFactory(HarnessFactory):
@@ -277,14 +253,26 @@ class OpenCodeHarnessFactory(HarnessFactory):
         options = {"permissions": "deny"}
         if path is None:
             warnings.warn("OpenCode configuration was not found; permissions default to deny", stacklevel=2)
-
-        document = cls._readDefaultDocument(path)
+            document = {}
+        else:
+            try:
+                if not path.is_file():
+                    raise ValueError("not a regular file")
+                document = json.loads(
+                    path.read_text(encoding="utf-8"),
+                    object_pairs_hook=cls._jsonPairs,
+                    parse_constant=cls._invalidConstant,
+                )
+                if not isinstance(document, dict):
+                    raise ValueError("not an object")
+            except (OSError, UnicodeError, ValueError):
+                raise ValueError("OpenCode configuration is not a readable valid JSON object") from None
         agent = document.get("agent")
         if isinstance(agent, str) and agent.strip():
             options["agent"] = agent
         if "permission" in document:
             try:
-                options["permissions"] = cls._safePermissions(document["permission"])
+                options["permissions"] = cls._normalizePermissions(document["permission"], allow_ask=True)
             except ValueError:
                 warnings.warn("Invalid OpenCode permission; permissions default to deny", stacklevel=2)
         selected = cls._defaultModel(document, path, builder, env)
@@ -307,33 +295,22 @@ class OpenCodeHarnessFactory(HarnessFactory):
         raise ValueError("invalid JSON constant")
 
     @classmethod
-    def _readDefaultDocument(cls, path):
-        document = {}
-        if path is not None:
-            try:
-                if not path.is_file():
-                    raise ValueError("not a regular file")
-                document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=cls._jsonPairs,
-                                      parse_constant=cls._invalidConstant)
-                if not isinstance(document, dict):
-                    raise ValueError("not an object")
-            except (OSError, UnicodeError, ValueError):
-                raise ValueError("OpenCode configuration is not a readable valid JSON object") from None
-
-        return document
-
-    @classmethod
-    def _safePermissions(cls, value):
-        if isinstance(value, dict):
+    def _normalizePermissions(cls, value, *, allow_ask=False, default_deny=False):
+        if isinstance(value, Mapping):
             if any(not isinstance(key, str) or not key for key in value):
-                raise ValueError("invalid permission key")
-            return {key: cls._safePermissions(item) for key, item in value.items()}
-        if value == "ask":
+                raise ValueError("Invalid non-interactive permission key")
+            result = {"*": "deny"} if default_deny else {}
+            result.update({
+                key: cls._normalizePermissions(item, allow_ask=allow_ask, default_deny=default_deny)
+                for key, item in value.items()
+            })
+            return result
+        if allow_ask and value == "ask":
             warnings.warn("OpenCode ask permission was changed to deny", stacklevel=2)
             return "deny"
-        if value in ("allow", "deny"):
+        if isinstance(value, str) and value in ("allow", "deny"):
             return value
-        raise ValueError("invalid permission")
+        raise ValueError("Invalid non-interactive permission")
 
     @classmethod
     def _defaultModel(cls, document, path, builder, env):
@@ -394,29 +371,17 @@ class OpenCodeHarnessFactory(HarnessFactory):
         options = builder.harness.options()
         provided = ["harness.options"] if options else []
         invalid = []
-        cls._validateOptions(options, invalid)
-        cls._validateModel(builder, provided, invalid)
-        cls._validateExecutable(builder, provided, invalid)
-        if invalid:
-            raise ValueError(f"OpenCode configuration: provided fields {sorted(provided)}; missing or invalid fields {sorted(set(invalid))}")
-
-    @staticmethod
-    def _validateOptions(options, invalid):
         if set(options) - {"agent", "promptMode", "permissions"}:
             invalid.append("harness.options")
         if "agent" in options and (not isinstance(options["agent"], str) or not options["agent"].strip()):
             invalid.append("harness.options.agent")
         if "promptMode" in options and options["promptMode"] not in ("append", "replace"):
             invalid.append("harness.options.promptMode")
-        def permissions(value):
-            if isinstance(value, str):
-                return value in ("allow", "deny")
-            return isinstance(value, Mapping) and all(isinstance(k, str) and bool(k) and permissions(v) for k, v in value.items())
-        if "permissions" in options and not permissions(options["permissions"]):
-            invalid.append("harness.options.permissions")
-
-    @staticmethod
-    def _validateModel(builder, provided, invalid):
+        if "permissions" in options:
+            try:
+                cls._normalizePermissions(options["permissions"])
+            except ValueError:
+                invalid.append("harness.options.permissions")
         providers = builder.provider.providers()
         model = builder.model()
         if providers:
@@ -430,9 +395,6 @@ class OpenCodeHarnessFactory(HarnessFactory):
         if model is not None and model.effort is not None and providers:
             if model.effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
                 invalid.append("model.effort")
-
-    @classmethod
-    def _validateExecutable(cls, builder, provided, invalid):
         env = builder.env.env_vals()
         environment = dict(os.environ) if builder.env.mode() == "host" else {}
         environment.update(env)
@@ -452,6 +414,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
                         provided.append("opencode version")
                 except (OSError, subprocess.SubprocessError):
                     invalid.append("opencode version")
+        if invalid:
+            raise ValueError(f"OpenCode configuration: provided fields {sorted(provided)}; missing or invalid fields {sorted(set(invalid))}")
 
     @classmethod
     def getProvidedModelList(cls):

@@ -155,15 +155,6 @@ class NativeSerializer(HarnessSerializer):
             raise ValueError("Model response has no final text")
         return {"content": content or "", "tool_calls": tuple(calls), "reasoning": reasoning}
 
-    @staticmethod
-    def _file(path, workspace, optional=False):
-        source = path if path.is_absolute() else workspace / path
-        if optional and not source.exists():
-            return None
-        if not source.is_file():
-            raise ValueError(f"Context file is missing or not a regular file: {path}")
-        return {"path": str(source), "content": source.read_text(encoding="utf-8")}
-
     def serialize(self, context, workspace):
         context.validate()
         if not isinstance(workspace, (str, Path)):
@@ -171,9 +162,12 @@ class NativeSerializer(HarnessSerializer):
         workspace = Path(workspace)
         system = context.persist.system
         project = context.persist.project
-        files = [item for path in project.files if (item := self._file(
-            path, workspace, path in (Path("AGENTS.md"), Path("CLAUDE.md")),
-        )) is not None]
+        files = []
+        for path in project.files:
+            content = self._file(path, workspace, path in (Path("AGENTS.md"), Path("CLAUDE.md")))
+            if content is not None:
+                source = path if path.is_absolute() else workspace / path
+                files.append({"path": str(source), "content": content})
         skills = []
         for name, (cue, path) in system.skills.items():
             source = path if path.is_absolute() else workspace / path
@@ -186,7 +180,11 @@ class NativeSerializer(HarnessSerializer):
         last = "system"
         for turn in context.turns:
             if isinstance(turn, Prompt):
-                attachments = [item for path in turn.files if (item := self._file(path, workspace)) is not None]
+                attachments = [
+                    {"path": str(path if path.is_absolute() else workspace / path),
+                     "content": self._file(path, workspace)}
+                    for path in turn.files
+                ]
                 references = []
                 for name in turn.skills:
                     if name not in system.skills:

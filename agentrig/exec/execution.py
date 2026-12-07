@@ -1,6 +1,5 @@
 """Resident execution and original-path sandbox isolation."""
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 import os
@@ -12,7 +11,7 @@ import subprocess
 from threading import Event, Lock
 from time import monotonic
 
-from ..utils.config import AgentConfig
+from ..utils.config import AgentConfig, EnvConfig
 
 
 @dataclass(frozen=True)
@@ -52,19 +51,6 @@ class Execution:
         self._process_lock = Lock()
         self._closed = False
 
-    @staticmethod
-    def _validateEnv(values):
-        if not isinstance(values, Mapping):
-            raise TypeError("environment must be a mapping")
-        result = {}
-        for key, value in values.items():
-            if not isinstance(key, str) or not isinstance(value, str):
-                raise TypeError("environment names and values must be strings")
-            if not key or "=" in key or "\0" in key or "\0" in value:
-                raise ValueError("invalid environment name or value")
-            result[key] = value
-        return result
-
     def _requireOpen(self):
         if self._closed:
             raise RuntimeError("Execution is closed")
@@ -102,7 +88,7 @@ class Execution:
             raise ValueError("stdin must be UTF-8 encodable") from error
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be finite and positive")
-        overrides = {} if env is None else self._validateEnv(env)
+        overrides = EnvConfig._normalizeEnvVals(env)
         if any(callback is not None and not callable(callback) for callback in (on_stdout, on_stderr)):
             raise TypeError("stream callbacks must be callable")
         with self._process_lock:

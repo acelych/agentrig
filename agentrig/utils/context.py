@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Lock
 from time import time_ns
 from uuid import uuid4
 
@@ -243,6 +244,25 @@ class ToolCall(TurnContext, ABC):
         self.status = ToolStatus(status)
         self.error = error
 
+    @staticmethod
+    def validateJsonValue(value):
+        def check(item):
+            if item is None or type(item) in (str, bool, int):
+                return
+            if type(item) is float:
+                json.dumps(item, allow_nan=False)
+                return
+            if isinstance(item, list):
+                for v in item:
+                    check(v)
+                return
+            if isinstance(item, Mapping) and all(isinstance(k, str) for k in item):
+                for v in item.values():
+                    check(v)
+                return
+            raise ValueError("value must be JSON")
+        check(value)
+
     @abstractmethod
     def validate(self):
         super().validate()
@@ -319,7 +339,7 @@ class GrepToolCall(ToolCall):
         super().validate()
         if not isinstance(self.pattern, str) or (self.path is not None and not isinstance(self.path, Path)) or (self.include is not None and not isinstance(self.include, str)) or type(self.truncated) is not bool or not isinstance(self.matches, tuple) or any(not isinstance(m, Mapping) for m in self.matches):
             raise ValueError("invalid grep result")
-        CustomToolCall.validateJsonValue(list(self.matches))
+        self.validateJsonValue(list(self.matches))
 
     def toJson(self):
         return super().toJson() | {"type": "grep", "pattern": self.pattern,
@@ -402,25 +422,6 @@ class CustomToolCall(ToolCall):
         self.request, self.response = deepcopy(request), deepcopy(response)
         self.validate()
 
-    @staticmethod
-    def validateJsonValue(value):
-        def check(item):
-            if item is None or type(item) in (str, bool, int):
-                return
-            if type(item) is float:
-                json.dumps(item, allow_nan=False)
-                return
-            if isinstance(item, list):
-                for v in item:
-                    check(v)
-                return
-            if isinstance(item, Mapping) and all(isinstance(k, str) for k in item):
-                for v in item.values():
-                    check(v)
-                return
-            raise ValueError("value must be JSON")
-        check(value)
-
     def validate(self):
         super().validate()
         if not isinstance(self.harness_name, str) or not self.harness_name or not isinstance(self.name, str) or not self.name or not isinstance(self.request, Mapping) or not isinstance(self.response, Mapping):
@@ -439,7 +440,28 @@ class AgentContext:
         self.revision = 0
         self.persist = PersistContext() if persist is None else persist
         self.turns = [] if turns is None else turns
+        self.lock = Lock()
         self.validate()
+
+    def fork(self) -> AgentContext:
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError("Cannot fork AgentContext while it is locked")
+        try:
+            self.validate()
+            return AgentContext(
+                persist=PersistContext.fromJson(self.persist.toJson()),
+                turns=[TurnContext.fromJson(turn.toJson()) for turn in self.turns],
+            )
+        finally:
+            self.lock.release()
+
+    def __copy__(self):
+        return self.fork()
+
+    def __deepcopy__(self, memo):
+        forked = self.fork()
+        memo[id(self)] = forked
+        return forked
 
     def validate(self):
         if not isinstance(self.id, str) or not self.id or type(self.revision) is not int or self.revision < 0:
@@ -499,10 +521,6 @@ class AgentContext:
                 or any(c in identifier for c in ("/", "\\", "\0"))):
             raise ValueError("Invalid context id")
         return identifier
-
-    @classmethod
-    def _contextPath(cls, directory, identifier):
-        return directory / f"{cls._validateContextId(identifier)}.json"
 
     @staticmethod
     def _requireRegularFile(path, identifier):
@@ -578,7 +596,7 @@ class AgentContext:
     @classmethod
     def load(cls, id, directory=None):
         target_dir = cls.defaultDirectory() if directory is None else cls._directory(directory)
-        path = cls._contextPath(target_dir, id)
+        path = target_dir / f"{cls._validateContextId(id)}.json"
         cls._requireRegularFile(path, id)
         document = cls._readDocument(path, id)
         context = cls.fromJson(document)

@@ -84,13 +84,13 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 - **`HarnessState(str, Enum)`**：`READY = "ready"`、`RUNNING = "running"`、`CLOSING = "closing"`、`CLOSED = "closed"`、`FAULTED = "faulted"`。
 - **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
-  - 属性：`cfg: AgentConfig`、`state -> HarnessState`、`serializer -> HarnessSerializer`。
+  - 字段：`cfg: AgentConfig`、`state: HarnessState`、`serializer: HarnessSerializer`。
   - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> AgentResult`**  
-    统一执行参数检查、非阻塞锁检查（拒绝重入）、状态检查（仅 `READY` 可运行）、`context.validate()`、调用 `self._serializer.serialize(context, self.cfg.env.runtime_workspace)`（若抛出 `NotImplementedError` 则直接 `result.markUnsupported(...)`）、置位 `result.markRunning()` 并调用受保护钩子 `self._run(execution, product, result, on_turn=on_turn)`，检查终态合法性并在结束时恢复 `READY`。
+    统一执行参数检查、非阻塞锁检查（拒绝重入）、状态检查（仅 `READY` 可运行）、`context.validate()`、调用 `self.serializer.serialize(context, self.cfg.env.workspace)`（若抛出 `NotImplementedError` 则直接 `result.markUnsupported(...)`）、置位 `result.markRunning()` 并调用受保护钩子 `self._run(execution, product, result, on_turn=on_turn)`，检查终态合法性并在结束时恢复 `READY`。
   - **抽象保护方法 `_run(execution: Execution, context: HarnessContext, result: AgentResult, on_turn=None) -> AgentResult`**  
     注意第二个参数是已经过 `serialize()` 得到的 `HarnessContext`，而非原始 `AgentContext`。具体产品只需在这里完成协议交互、通过 `on_turn` 推送新轮次并设置 `result` 终态。
   - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
-    在持锁且 `READY` 状态下校验上下文，先调 `self._serializer.serialize(context, self.cfg.env.runtime_workspace)`，再把得到的 `HarnessContext` 传给 `self._serializer.tokenUsage(product, unit)`。
+    在持锁且 `READY` 状态下校验上下文，先调 `self.serializer.serialize(context, self.cfg.env.workspace)`，再把得到的 `HarnessContext` 传给 `self.serializer.tokenUsage(product, unit)`。
   - **`close() -> None`**  
     运行中调用抛出 `RuntimeError`；空闲时幂等将状态切至 `CLOSED`。
 
@@ -113,9 +113,11 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 - **`HarnessContext(ABC)`**：产品私有上下文标记基类，仅在 `Harness` 与 `HarnessSerializer` 内部传递。
 - **`HarnessSerializer(ABC)`**
-  - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。
+  - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。Serializer 在宿主侧代表调用方读取显式写入 `AgentContext` 的材料，不受沙箱子进程白名单限制。
   - `deserialize(source: HarnessContext) -> list[TurnContext]`（抽象）：从产品原生上下文提取尚未提交的标准 `TurnContext` 列表。
   - `tokenUsage(context: HarnessContext, unit: str) -> int | None`（抽象）：基于已投影的原生上下文计算指定单位的用量；无法准确计算时返回 `None`。
+  - `_readFile(path: Path, workspace: Path) -> str`（受保护静态方法）：按 `workspace` 解释相对路径，校验为普通文件并以 UTF-8 读取正文，缺失或不可读直接报 `ValueError`。
+  - `_resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]`（受保护静态方法）：`names=None` 时校验 `system.skills` 中全部路径存在且为文件或目录并解析返回元数据列表；提供 `names`（`Prompt.skills`）时校验每个名称均已注册并解析返回对应元数据列表。
 
 #### 为什么这样设计
 
@@ -196,14 +198,15 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 **入口**：`from agentrig.harness import OpenCodeHarnessFactory`（定义于 `agentrig/harness/entry/opencode/runtime.py`）
 
 - **`name`**：`"opencode"`。
-- **类常量与定位方法**
+- **类常量与定位／权限解析方法**
   - `VERSION_PATTERN`：匹配 `opencode --version` 的语义化版本正则 `v?(\d+)\.(\d+)\.(\d+)`。
-  - `executable(env_vals=None) -> Path | None`（类方法）：按给定环境的 `PATH` 解析 `opencode` 可执行文件路径。
+  - `executable(env_vals=None) -> Path | None`（静态方法）：按给定环境的 `PATH` 解析 `opencode` 可执行文件路径。
+  - `resolvePermissions(value, allow_ask=False, default_deny=False) -> object`（类方法）：递归校验并解析 OpenCode 非交互权限策略；导入默认配置时可将 `"ask"` 告警降级为 `"deny"`，运行期覆盖配置时自动补齐 `"*": "deny"` 兜底。
 - **支持的 `harness.options`**
   - `agent: str`：可选 OpenCode agent 名称，默认 `"build"`；
   - `promptMode: "append" | "replace"`：系统提示词注入方式，默认 `"append"`；
   - `permissions: "allow" | "deny" | Mapping[str, ...]`：非交互权限策略，默认 `"deny"`；`validate()` 严格拒绝 `"ask"`，不静默继承宿主交互权限。
-- **`default(builder)`**：按 `OPENCODE_CONFIG`、`XDG_CONFIG_HOME/opencode/opencode.json`、`HOME/.config/opencode/opencode.json` 顺序读取本机配置；把其中出现的 `"ask"` 权限降级为 `"deny"` 并发出告警；清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型与 `options`（`sandbox` 模式下跳过调用外部 `opencode` 做模型发现）。
+- **`default(builder)`**：只依据宿主机 `os.environ` 按 `OPENCODE_CONFIG`、`XDG_CONFIG_HOME/opencode/opencode.json`、`HOME/.config/opencode/opencode.json` 顺序读取本机配置（不消费 `builder.env.env_vals()`）；把其中出现的 `"ask"` 权限降级为 `"deny"` 并发出告警；清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型（调用无参 `getProvidedModelList()` 匹配，`sandbox` 模式下跳过调用外部 `opencode`）与 `options`。
 - **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射，以及选定 `model.effort` 是否属于 OpenCode 支持的档位集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`）。
 - **`getRequiredPaths(env_vals, home_cache)`**：返回 `getPosixRuntimePaths(executable)` 加上一个位于 `home_cache / "opencode" / "agent-<uuid>"` 的 `RequiredPath(..., writable=True, owned=True)` 独占子目录，用于承载该实例隔离的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。
 - **`createHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
@@ -224,6 +227,8 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 - `serialize(context, workspace) -> OpenCodeContext`：把 `persist` 和历史 `turns` 编码为 OpenCode 可导入的会话文档；若包含 OpenCode 无法表达的字段（如非空 `BashToolCall.input` 或 `stderr`），抛出 `NotImplementedError`。
 - `deserialize(source: OpenCodeContext) -> list[TurnContext]`：仅消费尚未进入 `source.consumed` 且已完成的 part，映射为 `Reasoning`、`Answer`、8 种标准 `ToolCall` 或带 `harness_name="opencode"` 的 `CustomToolCall`。
+- `standardToolState(turn, now) -> tuple[str, dict]`（类方法）：正向将 8 种标准工具调用投影为 OpenCode 原生 `(tool_name, state)`，同时供 `serialize()` 正向编码与 `standardToolCall()` 无损往返校验复用。
+- `standardToolCall(part, status, error) -> ToolCall | None`（类方法）：反向将 OpenCode 工具 part 还原为 8 种标准 `ToolCall` 之一（并回验 `standardToolState` 无损往返，无法无损表达时返回 `None` 交由 `deserialize()` 降级为 `CustomToolCall`）。
 - `tokenUsage(context: OpenCodeContext, unit: str) -> int | None`：当前返回 `None`。
 
 ### 14. `OpenCodeContext`
@@ -240,7 +245,9 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `existing_ids: set[str]`：运行前已存在的历史消息 ID，避免重复反序列化；
   - `consumed: set[tuple[str, str]]`：已反序列化并提交的 `(message_id, part_id)` 集合；
   - `event_error: bool`：流式输出中是否收到 `"type": "error"` 事件。
-- **状态方法**
+- **状态与辅助方法**
   - `readEvent(line: str) -> None`：校验并合并单行 NDJSON 事件（`text`、`reasoning`、`tool_use`、`step_start`、`step_finish`、`error`）；
-  - `readExport(document: dict) -> None`：校验并合并 `opencode export` 完整文档，确认已消费的 part 全部存在且内容未变化，否则抛出 `ValueError`。
+  - `readExport(document: dict) -> None`：校验并合并 `opencode export` 完整文档，确认已消费的 part 全部存在且内容未变化，否则抛出 `ValueError`；
+  - `mergePart(message: dict, part: dict) -> None`：将单个 OpenCode `part` 合并进会话消息，已消费的 part 必须与原值深相等；
+  - `jsonEqual(left, right) -> bool`（类方法）：严格 JSON 结构深相等比较（区分 `bool` 与 `int`）。
 - **为什么这样设计**：与无状态的 `NativeContext` 相对，`OpenCodeContext` 是一个带去重与一致性检查的长生命周期容器。两套截然不同的实现共用同一个 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 签名而无需妥协，验证了扩展契约本身的适用性。

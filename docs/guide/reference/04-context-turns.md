@@ -134,13 +134,13 @@ system = SystemContext(
 #### 契约
 
 - **构造方法**：`ProjectContext(texts: Sequence[str] | None = None, files: Sequence[str | Path] | None = None)`  
-  `texts` 默认为空列表；`files` 默认为 `[Path("AGENTS.md"), Path("CLAUDE.md")]`。显式传入 `files=[]` 可关闭默认项目文档。
+  `texts` 与 `files` 默认均为空列表 `[]`，不替调用方隐式添加 `AGENTS.md` 或 `CLAUDE.md`。
 - **属性**：`texts: list[str]`、`files: list[Path]`。
 - **方法**：`validate()`、`toJson()`、`fromJson(value)`（类方法）。
 
 #### 为什么这样设计
 
-多数仓库的工程规范写在 `AGENTS.md` 或 `CLAUDE.md` 里，默认列入它们可以减少重复样板；而传入 `files=[]` 就能彻底关闭，不会造成关不掉的隐式行为。
+保持所见即所得：调用方显式列出的每一个文件都是必需材料，缺失即在投影阶段明确报错；不靠文件名猜测是否可选，也不会把未声明的仓库文档偷偷塞进提示词。
 
 #### 用法
 
@@ -153,7 +153,7 @@ project = ProjectContext(files=[Path("docs/AGENT.md")])
 
 #### 明确不做什么
 
-- 默认的两个文件不存在时按各产品约定静默跳过；显式添加的文件缺失则在投影阶段报错。
+- 不隐式添加任何默认文件；列表中的文件缺失、非普通文件或不可读 UTF-8 时统一在投影阶段报错。
 
 ---
 

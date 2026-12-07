@@ -11,12 +11,12 @@ AgentRig 是纯 Python 标准库（零第三方运行依赖）的通用 Agent �
 - **单向依赖**：严格保持 `agentrig -> harness -> exec` 的分层方向与现有对象边界；配置值与上下文契约归 `agentrig.utils`，静态配置构造与持久化归 `agentrig.utils.configbuilder`。
 - **分层入口**：应用层只从根入口 `from agentrig import ...` 导入；扩展契约与具体产品工厂位于 `agentrig.harness`；系统执行设施位于 `agentrig.exec`。
 - **生命周期归属**：保持 `Agent`、`AgentConfig`、`Harness` 与 `Execution`（`agent.exe`）同构生命周期，支持 `with Agent(builder) as agent:`；`AgentContext` 始终由调用方通过 `AgentContext()` 创建并持有，不随 `Agent.close()` 消亡。
-- **唯一真相源**：运行配置与资源唯一归口 `AgentConfig`（含 build 时从 `EnvConfigBuilder.HOME`/`HOME_CONTEXTS`/`HOME_CACHE` 冻结到 `EnvConfig` 的目录值、`workspace`/`paths`/`env_vals`/`mode` 蓝图输入，以及由 `RequiredPath` 声明的 `runtime_paths`/`owned_paths` 与其他运行态）；`Agent`、`Harness`、`Execution` 均不得越过 `AgentConfig` 私藏子配置或环境变量副本；单次运行结果唯一归口共享 `AgentResult`（闭合枚举 `AgentResultStatus`，无 `error_kind`）；流式观测经 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 直出 `TurnContext`，产品可对长生命周期原生上下文增量消费，也可反序列化单次响应投影，不引入平行事件类。
+- **唯一真相源**：运行配置与资源唯一归口 `AgentConfig`（含 `env`、`harness`、`provider` 三块子配置以及构建期克隆的蓝图快照 `builder`；`EnvConfig` 冻结 `home`/`home_contexts`/`home_cache` 目录基线，并只保留运行期生效的 `workspace`/`owns_workspace`/`paths`/`owned_paths`/`mode` 与 `getEnv()` 等运行态）；`Agent`、`Harness`、`Execution` 均不得越过 `AgentConfig` 私藏子配置或环境变量副本；单次运行结果唯一归口共享 `AgentResult`（闭合枚举 `AgentResultStatus`，无 `error_kind`）；流式观测经 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 直出 `TurnContext`，产品可对长生命周期原生上下文增量消费，也可反序列化单次响应投影，不引入平行事件类。
 - **显式产品发现**：新增产品工厂直接导出到 `agentrig.harness.__all__`，按 `Factory.name` 精确匹配；禁止引入全局注册表、名称到类型映射表或外部插件加载器。`HarnessConfig` 只存 `(name, options)` 纯值，Factory 不进入 `AgentConfig`，也不由 `Agent` 长期持有。
 - **所见即所得与 Fail-Closed**：无参数 `AgentConfigBuilder.default()` / `getProviderList()` 从 `EnvConfigBuilder.HOME` 读取全局默认配置库，`load(path)` / `save(path)` 读写不含 HOME 系列类常量的 Builder 蓝图，`acb.harness.default(target)` 显式导入本机产品默认配置；`env.home` 与 `env.home_contexts` 绝不自动并入沙箱白名单，产品只能为每个 Agent 精确声明所需 cache 子目录；沙箱仅做原路径白名单不做虚拟映射，不可用时直接失败不退回 `host`；非交互包拒绝 `"ask"`，不静默继承宿主交互权限；`model.effort` 无法真实透传时在 `validate()` 拒绝；`tokenUsage` 无法准确统计时返回 `None`；按会话真实完成终态裁定 `SUCCEEDED` / `FAILED`，不等同于 OS 退出码 0。
 - **位置无关**：包内资源（如 `agentrig/prompts/*.md`）与子进程启动路径（如 `native/transport.py`）不得依赖仓库检出位置。
 - **无总超时与无预算门禁**：Agent 会话不设总运行时限，也不默认自动重试或静默裁剪必需材料；`Execution.execute` 的可选 `timeout` 仅用于版本探测、单次 HTTP、导入／导出等确定性有界操作。
-- **命名约定**：类名 `PascalCase`；字段名 `snake_case`；方法名 `lowerCamelCase`（ConfigBuilder 上与目标静态字段同名的 callable 配置方法除外，如 `env.env_vals()`；`EnvConfig.runtime_env_vals()` 为受控契约例外）。
+- **命名约定**：类名 `PascalCase`；字段名 `snake_case`；方法名 `lowerCamelCase`（ConfigBuilder 上与目标静态字段同名的 callable 配置方法除外，如 `env.env_vals()`）。
 - **图示与历史文档**：图使用 Markdown 中的 Mermaid，未经明确要求不导出图片或新增渲染验证脚本；`docs/research/` 为证据与历史分析，其中的旧路径或阶段性讨论仅作背景，当前契约以 [docs/AGENT.md](docs/AGENT.md) 与 [docs/mmds/agent-class-model.mmd](docs/mmds/agent-class-model.mmd) 为准。
 
 ---

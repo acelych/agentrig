@@ -12,26 +12,24 @@
 
 ### 契约
 
-`AgentConfigBuilder` 是所有运行配置的起点，聚合 `env`、`harness`、`provider` 三个子构建器以及选定的模型 `model`，并负责蓝图读写与最终构建。
+`AgentConfigBuilder` 是所有运行配置的起点，只聚合 `env`、`harness`、`provider` 三个子构建器，并负责蓝图读写与最终构建。
 
 - **构造方法**
   - `AgentConfigBuilder(source: AgentConfigBuilder | AgentConfig | None = None)`  
-    `source` 为 `None` 时创建空白蓝图，默认 `env.mode` 为 `"host"`。传入已有 `AgentConfigBuilder` 或 `AgentConfig` 时深拷贝其静态蓝图字段，不携带临时工作区或动态环境变量修改。
-- **只读属性**
-  - `env -> EnvConfigBuilder`：工作区、路径白名单、环境变量与隔离模式子构建器。
-  - `harness -> HarnessConfigBuilder`：执行产品与选项子构建器。
-  - `provider -> ProviderConfigBuilder`：上游供应商目录子构建器。
+    `source` 为 `None` 时创建空白蓝图，默认 `env.mode` 为 `"host"`。传入已有 `AgentConfigBuilder` 或 `AgentConfig`（复制 `source.builder`）时深拷贝其静态蓝图字段，不携带运行期临时工作区或动态环境变量修改。
+- **公开字段**
+  - `env: EnvConfigBuilder`：工作区、路径白名单、环境变量与隔离模式子构建器。
+  - `harness: HarnessConfigBuilder`：执行产品与选项子构建器。
+  - `provider: ProviderConfigBuilder`：上游供应商目录与选中模型子构建器。
 - **实例方法**
-  - `model(value: ModelSpec | None = _UNSET) -> ModelSpec | None | AgentConfigBuilder`  
-    不传参时返回当前 `ModelSpec | None`；传参时校验类型并写入，返回 `self`。
-  - `validate() -> AgentConfigBuilder`  
-    执行静态与产品级校验，通过后返回 `self`：
-    1. 检查 `harness.name` 非空、`harness.options` 为合法 JSON 对象，并在 `agentrig.harness.__all__` 中按 `Factory.name` 匹配唯一 `HarnessFactory`；
+  - `validate() -> None`  
+    执行静态与产品级校验：
+    1. 检查 `harness.name` 非空、`harness.options` 为合法 JSON 对象，并通过 `harness.resolveFactory()` 在 `agentrig.harness.__all__` 中按 `Factory.name` 匹配唯一 `HarnessFactory`；
     2. 检查 `EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 保持父子路径关系；
-    3. 检查 `workspace`、`paths`、`env_vals`、`mode` 和 `model` 的格式合法性；
+    3. 检查 `env` 与 `provider` 的静态输入格式合法性；
     4. 调用匹配工厂的 `Factory.validate(self)` 校验供应商、模型兼容度、产品选项与运行环境。
   - `build() -> AgentConfig`  
-    先调用 `validate()`。在 `"sandbox"` 模式下向 `Factory.getRequiredPaths(env_vals, home_cache)` 请求产品依赖路径，检查权限和所有权冲突，在 `home_cache` 下预创建全部 `owned=True` 的非符号链接独占目录，冻结当前 `HOME` 三个常量进 `EnvConfig`，物化 `env.runtime_workspace`，最终返回 `AgentConfig`。中途任意一步失败时，已创建的独占目录会立即回滚删除。
+    先调用 `validate()`。在 `"sandbox"` 模式下向 `Factory.getRequiredPaths(env_vals, home_cache)` 请求产品依赖路径，检查权限和所有权冲突，在 `home_cache` 下预创建全部 `owned=True` 的非符号链接独占目录，冻结当前 `HOME` 三个常量与生效运行态进 `EnvConfig`，解析选定 `ProviderConfig(spec, model)`，克隆当前蓝图快照挂入 `AgentConfig.builder`，最终返回 `AgentConfig`。中途任意一步失败时，已创建的独占目录会立即回滚删除。
   - `save(path: str | Path) -> None`  
     将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。
 - **类方法**
@@ -140,13 +138,15 @@ builder = (
 
 ### 契约
 
-`ProviderConfigBuilder` 管理蓝图中的上游供应商目录，并提供两个不依赖 `Agent` 实例的静态探测方法。
+`ProviderConfigBuilder` 管理蓝图中的上游供应商目录与选中模型，并提供两个不依赖 `Agent` 实例的静态探测方法。
 
-- **只读属性**
-  - `root -> AgentConfigBuilder`：返回所属根构建器。
+- **公开字段**
+  - `root: AgentConfigBuilder`：所属根构建器。
 - **实例方法**
   - `providers(value: Mapping[str, ProviderSpec] | Sequence[ProviderSpec] | None = _UNSET) -> dict[str, ProviderSpec] | AgentConfigBuilder`  
-    不传参时返回 `{name: ProviderSpec}` 字典副本；传参时按 `ProviderConfig` 规则校验名称与重复性后整体替换，返回 `root`；传 `None` 清空。
+    不传参时返回 `{name: ProviderSpec}` 字典副本；传参时校验名称与重复性后整体替换，返回 `root`；传 `None` 清空。
+  - `model(value: ModelSpec | None = _UNSET) -> ModelSpec | None | AgentConfigBuilder`  
+    不传参时返回当前 `ModelSpec | None`；传参时校验类型并写入，返回 `root`。
 - **静态方法**
   - `getProvidedModelList(spec: ProviderSpec, try_efforts: bool = False) -> tuple[ModelSpec, ...]`  
     向 `spec.gateway` 发起有界 HTTP `GET /models` 请求，返回规范化后的 `tuple[ModelSpec, ...]`。默认 `try_efforts=False` 只填 `(provider, api_format, name)`；传入 `try_efforts=True` 时，额外并发对每个模型发一次零推理成本的非法哨兵值请求，若网关在 `400`/`422` 校验报错中列出支持值则解析填入 `efforts`，否则静默保持 `efforts=()`，不影响模型发现本身。不自动修改任何构建器。
@@ -173,7 +173,7 @@ if models and ProviderConfigBuilder.verified(spec, models[0]):
     builder = (
         AgentConfigBuilder()
         .provider.providers([spec])
-        .model(models[0])
+        .provider.model(models[0])
         .harness.name("native")
     )
 ```
@@ -201,7 +201,9 @@ if models and ProviderConfigBuilder.verified(spec, models[0]):
   - `options(value: Mapping[str, JsonValue] | None = _UNSET) -> dict[str, JsonValue] | AgentConfigBuilder`  
     不传参时返回选项的深拷贝；传参时校验键为 `str`、值为严格 JSON 值（禁止 `NaN`/`Infinity`），替换后返回 `root`。
   - `default(target: str | type[HarnessFactory] | None = None) -> AgentConfigBuilder`  
-    在设定目标产品名称的同时，载入该产品的默认配置。`target` 省略时沿用构建器当前的 `harness.name()`（空白构建器默认为 `"native"`），随后调用目标工厂的 `default(candidate)`。操作在临时副本上执行：如果工厂试图改动 `env` 下的任何字段、未将 `harness.name` 设为自身名称，或中途报错，原 `builder` 保持不变；校验通过后才原子覆盖 `provider`、`model`、`harness.name` 与 `harness.options`，并返回 `root`。
+    在设定目标产品名称的同时，载入该产品的默认配置。`target` 省略时沿用构建器当前的 `harness.name()`（空白构建器默认为 `"native"`），随后调用目标工厂的 `default(candidate)`。操作在临时副本上执行：如果工厂试图改动 `env` 下的任何字段、未将 `harness.name` 设为自身名称，或中途报错，原 `builder` 保持不变；校验通过后才原子覆盖 `provider.providers`、`provider.model`、`harness.name` 与 `harness.options`，并返回 `root`。
+  - `resolveFactory(target: str | type[HarnessFactory] | None = None) -> type[HarnessFactory]`  
+    按产品名或工厂类（省略时取当前 `harness.name()`）从 `agentrig.harness.__all__` 精确解析唯一导出的具体 `HarnessFactory` 子类；缺失、重名或未导出时直接报错。
 
 ### 为什么这样设计
 

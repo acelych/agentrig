@@ -46,9 +46,9 @@ with Agent(builder) as agent:
 
 环境变量最容易互相串味：给某条命令加了一个临时变量，结果影响了后面所有调用；或者在测试里改了变量，顺手污染了整个 Python 进程。AgentRig 把环境变量拆成三层，作用范围互不重叠：
 
-| 层次 | 设置方法 | 作用范围 | `toBuilder()` 时是否保留 |
+| 层次 | 设置方法 | 作用范围 | 复制 `cfg.builder` 派生时是否保留 |
 | --- | --- | --- | --- |
-| 初始蓝图变量 | `builder.env.env_vals({...})` | 冻结在配置里，作为整个 `Agent` 的初始环境 | 保留 |
+| 初始蓝图变量 | `builder.env.env_vals({...})` | 保存在 `cfg.builder.env` 中，作为整个 `Agent` 的初始环境 | 保留 |
 | 运行期常驻变量 | `agent.cfg.env.setEnv` / `updateEnv` / `unsetEnv` | 仅对当前 `Agent` 后续所有执行生效 | 不保留 |
 | 单条命令覆盖 | `agent.exe.execute(..., env={...})` | 仅对这一条子进程生效 | 不保留 |
 
@@ -63,7 +63,7 @@ with Agent(builder) as agent:
     agent.cfg.env.updateEnv({"CI": "1", "LOG_LEVEL": "info"})
 
     # 线程安全的只读快照
-    snapshot = agent.cfg.env.runtime_env_vals()
+    snapshot = agent.cfg.env.getEnv()
 
     # 只对这一条命令生效，不会写进常驻环境
     probe = agent.exe.execute(
@@ -83,7 +83,7 @@ with Agent(builder) as agent:
 你不需要自己去查动态链接库或 CA 证书在哪里，路径授权分成两部分自动汇聚：
 
 1. **你声明的业务路径**：通过 `builder.env.paths([(path, writable), ...])` 指定。`False` 表示只读挂载，`True` 表示可写挂载。工作区本身自动可写，不需要重复列出。
-2. **产品需要的系统路径**：在 `sandbox` 模式下调用 `build()` 时，会自动向所选 `HarnessFactory` 查询运行所需的只读依赖（如解释器、共享库、DNS 与证书）以及产品专属缓存目录，合并进 `cfg.env.runtime_paths`。如果你的声明和产品声明对同一路径给出了冲突的读写权限，`build()` 会直接报错。
+2. **产品需要的系统路径**：在 `sandbox` 模式下调用 `build()` 时，会自动向所选 `HarnessFactory` 查询运行所需的只读依赖（如解释器、共享库、DNS 与证书）以及产品专属缓存目录，合并进生效的 `cfg.env.paths`。如果你的声明和产品声明对同一路径给出了冲突的读写权限，`build()` 会直接报错。
 
 有三条红线在任何情况下都不会放开：
 

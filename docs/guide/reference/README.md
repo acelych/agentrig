@@ -38,8 +38,6 @@
 ## 命名规则
 
 - **类名**：`PascalCase`，例如 `AgentConfigBuilder`、`BashToolCall`。
-- **字段与属性名**：`snake_case`，例如 `runtime_workspace`、`added_turn_ids`、`api_format`。
-- **方法名**：`lowerCamelCase`，例如 `toBuilder()`、`selectEffort()`、`markRunning()`、`getProvidedModelList()`。
-- **两处有意保留的例外**：
-  1. 构建器上与静态字段同名的读写方法沿用字段名，如 `env.env_vals()`。
-  2. `EnvConfig.runtime_env_vals()` 用方法而不是属性返回环境变量快照，提示调用方每次获取的都是加锁后的只读拷贝。
+- **字段名**：`snake_case`，例如 `owns_workspace`、`added_turn_ids`、`api_format`。
+- **方法名**：`lowerCamelCase`，例如 `getEnv()`、`selectEffort()`、`markRunning()`、`getProvidedModelList()`。
+- **唯一例外**：构建器上与静态字段同名的读写方法沿用字段名，如 `env.env_vals()`。

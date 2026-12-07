@@ -15,9 +15,9 @@
 - **构造方法**
   - `Agent(builder: AgentConfigBuilder)`  
     只接受 `AgentConfigBuilder`，拒绝直接传入 `AgentConfig`。内部按顺序完成四步：解析匹配的 `HarnessFactory`（仅构造期使用，不长期持有）、调用 `builder.build()` 生成 `cfg`、调用 `factory.createHarness(cfg)` 创建执行后端、创建 `Execution(cfg)`。任意一步失败时，按逆序关闭已创建对象并将自身标记为已关闭。
-- **只读属性**
-  - `cfg -> AgentConfig`：当前实例独占的运行配置。
-  - `exe -> Execution`：当前实例独占的进程执行环境。
+- **公开字段**
+  - `cfg: AgentConfig`：当前实例独占的运行配置。
+  - `exe: Execution`：当前实例独占的进程执行环境。
 - **上下文管理器**
   - `__enter__() -> Agent` / `__exit__(...) -> Literal[False]`  
     已关闭或正在关闭时再次进入 `with` 会抛出 `RuntimeError`；退出时保证执行 `close()` 且不吞异常。
@@ -29,7 +29,7 @@
   - **执行前不变量**：同一实例拒绝重叠执行（抛出 `RuntimeError`）；同时以非阻塞方式获取 `context.lock`，若该 `AgentContext` 正被另一个运行中的 `Agent` 或外部调用方持有则立即抛出 `RuntimeError`；在写入新 `Prompt` 之前先校验 `context.validate()` 并检查 `prompt.id` 未重复，避免非法输入污染历史；执行结束或任意异常退出时自动释放 `context.lock` 与运行锁。
 - **工作区导出与用量**
   - `copyWorkspace(destination: str | Path) -> Path | None`  
-    仅当 `cfg.env.workspace is None` 且自动创建了临时工作区（`owns_workspace is True`）时，将临时工作区复制到 `destination`（保留符号链接）并返回目标 `Path`。运行中或已关闭时调用抛出 `RuntimeError`；目标路径与源工作区重合或互相包含时抛出 `ValueError`；对用户显式提供的工作区发出告警并返回 `None`。
+    仅当自动创建了临时工作区（`cfg.env.owns_workspace is True` 且 `cfg.env.workspace` 存在）时，将临时工作区复制到 `destination`（保留符号链接）并返回目标 `Path`。运行中或已关闭时调用抛出 `RuntimeError`；目标路径与源工作区重合或互相包含时抛出 `ValueError`；对用户显式提供的工作区发出告警并返回 `None`。
   - `tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`  
     委托当前 `Harness` 计算实际投影用量；无法准确统计时返回 `None`。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
@@ -170,18 +170,21 @@ match result.status:
 `Execution` 为单个 `Agent` 提供命令执行、进程组级取消和 Linux `bwrap` 沙箱隔离。
 
 - **构造方法**：`Execution(cfg: AgentConfig)`，校验 `cfg` 及 `cfg.env.mode`。
-- **属性**：`cfg: AgentConfig`，每次执行都即时读取 `cfg.env.runtime_workspace`、`runtime_paths` 与 `runtime_env_vals()`。
+- **属性**：`cfg: AgentConfig`，每次执行都即时读取 `cfg.env.workspace`、`cfg.env.paths` 与 `cfg.env.getEnv()`。
 - **核心方法**
+  - `buildCommand(argv, workspace, paths) -> list[str]`  
+    在 `"host"` 模式原样返回 `argv`；在 `"sandbox"` 模式拼装 `bwrap` 原路径白名单隔离命令（按路径深度排序挂载 `workspace` 与 `paths`，拒绝挂载 `/`、`/proc`、`/dev` 及其子路径）。
   - `execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None) -> ExecutionResult`  
     在当前 `Execution` 上串行启动单个新会话组进程（`start_new_session=True`）：
     - `argv`：非空字符串序列，首项非空，任何参数不含 `\0`，不经 shell 解释；
     - `stdin`：UTF-8 字符串，非阻塞写入后关闭管道；
     - `timeout`：可选有限正数（秒），仅用于版本探测、单次 HTTP、导入导出等有界操作；超时后终止整组进程并返回 `status="timed_out"`；
-    - `env`：可选单次命令覆盖变量，叠加在 `runtime_env_vals()` 副本之上，不回写 `EnvConfig`；
+    - `env`：可选单次命令覆盖变量，叠加在 `getEnv()` 副本之上，不回写 `EnvConfig`；
     - `on_stdout` / `on_stderr`：可选实时文本回调；
-    - **沙箱模式**：查找 `bwrap`，找不到时直接返回 `ExecutionResult("failed", None, error=...)`，绝不退回 `host`。启用 `--die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --cap-drop ALL`，按路径深度顺序挂载 `runtime_workspace`（`--bind`）和 `runtime_paths`（`--bind` 或 `--ro-bind`），拒绝挂载 `/`、`/proc`、`/dev` 及其下级路径，最后加上 `--proc /proc --dev /dev --chdir <workspace> -- <argv>`。
-- **取消与关闭**
-  - `cancel() -> None`：置位取消标志；若存在活跃子进程，向整个进程组发送 `SIGTERM`，宽限超时后升级 `SIGKILL`。
+    - **沙箱模式**：查找 `bwrap`，找不到时直接返回 `ExecutionResult("failed", None, error=...)`，绝不退回 `host`。启用 `--die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --cap-drop ALL`，按路径深度顺序挂载 `workspace`（`--bind`）和 `paths`（`--bind` 或 `--ro-bind`），拒绝挂载 `/`、`/proc`、`/dev` 及其下级路径，最后加上 `--proc /proc --dev /dev --chdir <workspace> -- <argv>`。
+- **取消、终止与关闭**
+  - `terminate(process) -> None`（静态方法）：向指定进程组先发 `SIGTERM` 等待 1 秒，未退出则发 `SIGKILL` 并回收。
+  - `cancel() -> None`：置位取消标志；若存在活跃子进程，调用 `terminate` 结束整个进程组。
   - `resetCancellation() -> None`：清除取消标志，由 `Agent` 在新一轮执行前调用。
   - `cancellationRequested() -> bool`：非阻塞查询是否已请求取消。
   - `waitForCancellation(timeout: float | None = None) -> bool`：阻塞等待取消信号或超时。

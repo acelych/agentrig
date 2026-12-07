@@ -19,6 +19,8 @@ classDiagram
         +tokenUsage(context, unit) Optional~int~
         +cancel()
         +close()
+        +__del__()
+        -_startStream(context, prompt, notify=None, requestCancel=None) Tuple
     }
     namespace Utils {
         class AgentResultStatus {
@@ -50,16 +52,14 @@ classDiagram
             +setContextTurns(context_id, turn_ids) AgentResult
         }
         class AgentConfig {
+            +AgentConfig(*, harness, provider, env, builder)
             +harness : HarnessConfig
-            +provider_config : ProviderConfig
+            +provider : ProviderConfig
             +env : EnvConfig
-            +model() Optional~ModelSpec~
-            +toBuilder() AgentConfigBuilder
+            +builder : AgentConfigBuilder
             +close()
             +__enter__() AgentConfig
             +__exit__(exc_type, exc_val, exc_tb) bool
-            +__copy__()
-            +__deepcopy__(memo)
         }
         class ModelSpec {
             +provider : String
@@ -84,28 +84,26 @@ classDiagram
             +home_contexts : Path
             +home_cache : Path
             +workspace : Optional~Path~
-            +runtime_workspace : Path
             +owns_workspace : bool
             +paths : Tuple~Tuple~
-            +runtime_paths : Tuple~Tuple~
             +owned_paths : Tuple~Path~
-            +env_vals : Mapping~String,String~
             +mode : String
-            -_runtime_env_vals : Dict~String,String~
+            -_env_vals : Dict~String,String~
             -_env_lock : Lock
             -_closed : bool
-            +runtime_env_vals() Mapping~String,String~
+            +getEnv() Mapping~String,String~
             +setEnv(key, value)
             +updateEnv(values)
             +unsetEnv(key)
+            +close()
+            +__del__()
         }
         class ProviderConfig {
-            +providers : Mapping~String,ProviderSpec~
-            +get(name) Optional~ProviderSpec~
-            +require(name) ProviderSpec
-            +names() Tuple~String~
+            +spec : Optional~ProviderSpec~
+            +model : Optional~ModelSpec~
             +validateName(value) String$
             +validateGateway(value) String$
+            +__eq__(other) bool
         }
         class ProviderSpec {
             +name : String
@@ -113,6 +111,8 @@ classDiagram
             +gateway : String
             +api_key : String
             +models : Tuple~ModelSpec~
+            +toJson() Mapping
+            +fromJson(value) ProviderSpec$
         }
         class HarnessConfig {
             +name : String
@@ -268,19 +268,19 @@ classDiagram
             +env : EnvConfigBuilder
             +harness : HarnessConfigBuilder
             +provider : ProviderConfigBuilder
-            -_model : Optional~ModelSpec~
             +default() AgentConfigBuilder$
             +load(path) AgentConfigBuilder$
             +getProviderList() List~ProviderSpec~$
             +save(path)
-            +model(value)
             +validate()
             +build() AgentConfig
         }
         class ProviderConfigBuilder {
             +root : AgentConfigBuilder
             -_providers : Dict~String,ProviderSpec~
+            -_model : Optional~ModelSpec~
             +providers(value)
+            +model(value)
             +getProvidedModelList(spec, try_efforts=False) Tuple~ModelSpec~$
             +verified(spec, model=None) bool$
         }
@@ -306,6 +306,7 @@ classDiagram
             +name(value)
             +options(value)
             +default(target) AgentConfigBuilder
+            +resolveFactory(target=None) Type~HarnessFactory~
         }
     }
     namespace HarnessContracts {
@@ -345,7 +346,8 @@ classDiagram
             +serialize(context : AgentContext, workspace : Path) HarnessContext*
             +deserialize(source : HarnessContext) List~TurnContext~*
             +tokenUsage(context : HarnessContext, unit) Optional~int~*
-            #_file(path : Path, workspace : Path, optional=False) Optional~String~$
+            #_readFile(path : Path, workspace : Path) String$
+            #_resolveSkills(skills, workspace : Path, names=None) List~Mapping~$
         }
         class HarnessContext {
             <<abstract product>>
@@ -363,8 +365,12 @@ classDiagram
         class OpenCodeHarnessFactory {
             +VERSION_PATTERN : Pattern$
             +executable(env_vals) Optional~Path~$
+            +resolvePermissions(value, allow_ask=False, default_deny=False) Object$
         }
-        class OpenCodeSerializer
+        class OpenCodeSerializer {
+            +standardToolState(turn, now) Tuple$
+            +standardToolCall(part, status, error) Optional~ToolCall~$
+        }
         class OpenCodeContext {
             +document : Mapping
             +message : Optional~String~
@@ -376,6 +382,8 @@ classDiagram
             +event_error : bool
             +readExport(document)
             +readEvent(line)
+            +mergePart(message, part)
+            +jsonEqual(left, right) bool$
         }
         class OpenCodeHarness
     }
@@ -406,12 +414,14 @@ classDiagram
             -_process_lock : Lock
             -_closed : bool
             +Execution(cfg)
+            +buildCommand(argv, workspace, paths) List~String~
             +execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None) ExecutionResult
             +cancel()
             +resetCancellation()
             +cancellationRequested() bool
             +waitForCancellation(timeout=None) bool
             +close()
+            +terminate(process)$
         }
         class ExecutionResult {
             <<value object>>
@@ -434,15 +444,18 @@ classDiagram
     AgentResult --> AgentResultStatus : status
     AgentConfig *-- EnvConfig : env
     AgentConfig *-- HarnessConfig : harness
-    AgentConfig *-- ProviderConfig : provider_config
-    AgentConfig *-- "0..1" ModelSpec : 构造期固定模型
+    AgentConfig *-- ProviderConfig : provider
+    AgentConfig *-- AgentConfigBuilder : builder
+    ProviderConfig *-- "0..1" ProviderSpec : spec
+    ProviderConfig *-- "0..1" ModelSpec : model
     ModelSpec --> ApiFormat : api_format
-    ProviderConfig *-- "0..*" ProviderSpec : providers
     ProviderSpec --> ApiFormat : api_format
     ProviderSpec o-- "0..*" ModelSpec : models
     AgentConfigBuilder *-- EnvConfigBuilder : env
     AgentConfigBuilder *-- HarnessConfigBuilder : harness
     AgentConfigBuilder *-- ProviderConfigBuilder : provider
+    ProviderConfigBuilder *-- "0..*" ProviderSpec : providers
+    ProviderConfigBuilder *-- "0..1" ModelSpec : model
     AgentConfigBuilder ..> AgentConfig : 构建并移交唯一运行配置
     AgentConfigBuilder ..> HarnessFactory : 从 harness.__all__ 解析／校验
     ProviderConfigBuilder ..> ModelSpec : provider 发现／验证

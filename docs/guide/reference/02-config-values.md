@@ -12,22 +12,21 @@
 
 ### 契约
 
-- **构造与拷贝限制**
-  - 禁止直接实例化：`AgentConfig(...)` 直接抛出 `TypeError("Use AgentConfigBuilder")`，必须由 `AgentConfigBuilder.build()` 生成。
-  - 禁止拷贝：`copy.copy(cfg)` 与 `copy.deepcopy(cfg)` 均抛出 `TypeError`。需要派生新配置时调用 `toBuilder()`。
-- **只读属性与读取方法**
-  - `harness -> HarnessConfig`：冻结的产品名与只读选项树。
-  - `provider_config -> ProviderConfig`：冻结的供应商目录。
-  - `env -> EnvConfig`：冻结的环境蓝图与运行期资源状态。
-  - `model() -> ModelSpec | None`：当前选定的模型规格，与 `AgentConfigBuilder.model()` 保持同名。
-- **派生与资源释放**
-  - `toBuilder() -> AgentConfigBuilder`：从静态蓝图字段还原一份新的 `AgentConfigBuilder`，不包含运行期临时工作区和动态环境变量改动。
-  - `close() -> None`：释放 `env` 拥有的全部独占目录（`owned_paths` 与自动创建的临时工作区）并标记已关闭。如果某目录删除失败，未删项会留在列表中，支持再次调用 `close()` 重试。
-  - `__enter__() -> AgentConfig` / `__exit__(...) -> bool`：支持独立 `with builder.build() as cfg:` 用法，进入时确保 `runtime_workspace` 就绪，退出时调用 `close()`。
+- **构造方法**
+  - `AgentConfig(*, harness: HarnessConfig, provider: ProviderConfig, env: EnvConfig, builder: AgentConfigBuilder)`  
+    四个参数全部必填；生产调用方始终经 `AgentConfigBuilder.build()` 构造，由 `build()` 独立克隆当前蓝图快照并传入 `builder`。不接受 `builder=None`，也不从运行态子配置反推静态蓝图。
+- **公开字段**（均为普通公开字段，不加 `__setattr__` 拦截或 `@property` 备份槽）
+  - `harness: HarnessConfig`：选定产品名与冻结选项树。
+  - `provider: ProviderConfig`：当前生效的单个 `spec` 与 `model`。
+  - `env: EnvConfig`：运行期生效的目录、白名单与动态环境变量对象。
+  - `builder: AgentConfigBuilder`：构建期独立克隆保存的静态蓝图快照（保留全部原始输入与多 provider 候选池）。需要派生新配置、换模型或换产品时直接经 `AgentConfigBuilder(cfg.builder)` 克隆修改。
+- **资源释放**
+  - `close() -> None`：委托 `self.env.close()` 释放全部独占目录（`owned_paths` 与自动创建的临时工作区）并标记已关闭。如果某目录删除失败，未删项会留在列表中，支持再次调用 `close()` 重试。
+  - `__enter__() -> AgentConfig` / `__exit__(...) -> bool`：支持独立 `with builder.build() as cfg:` 用法，进入时检查 `not self.env._closed`（已关闭则抛 `RuntimeError`），退出时调用 `close()`。
 
 ### 为什么这样设计
 
-如果把临时工作区和产品缓存目录交给别的模块去管，一旦调用方单独调用 `builder.build()` 做预检，这些目录就成了没人清理的孤儿。把静态配置和因这份配置创建的目录绑定在同一个 `AgentConfig` 上，并且禁止拷贝，就保证了一份独占资源永远只有一个所有者。
+把临时工作区与独占 cache 归口在 `AgentConfig` / `EnvConfig` 上，同时直接挂着一份独立的 `builder` 蓝图快照，既保证独占资源有唯一清理者，又让运行态 `EnvConfig` 与 `ProviderConfig` 不必为了反推蓝图而重复存两份静态字段。
 
 ### 用法
 
@@ -37,8 +36,8 @@ from agentrig import Agent, AgentConfigBuilder
 base = AgentConfigBuilder.default()
 
 with Agent(base) as agent:
-    print(agent.cfg.model().format())
-    next_builder = agent.cfg.toBuilder().env.mode("sandbox")
+    print(agent.cfg.provider.model.format())
+    next_builder = AgentConfigBuilder(agent.cfg.builder).env.mode("sandbox")
 
 with base.build() as cfg:
     assert cfg.harness.name == "native"
@@ -47,7 +46,7 @@ with base.build() as cfg:
 ### 明确不做什么
 
 - 不持有 `HarnessFactory`、`Harness` 或任何子进程句柄。
-- 不支持原地修改已冻结的蓝图字段。
+- 不在顶层重复挂属于子配置的字段（如 `model` 归 `ProviderConfig`）。
 
 ---
 
@@ -57,43 +56,41 @@ with base.build() as cfg:
 
 ### 契约
 
-`EnvConfig` 将“用户当初填的蓝图”和“运行期实际生效的目录与环境变量”拆开存放。
+`EnvConfig` 只保存运行期真实生效的目录、白名单与动态环境变量；原始静态输入统一留在 `AgentConfig.builder.env` 中。
 
 - **构造方法**
-  - `EnvConfig(workspace=None, paths=(), env_vals=None, mode="host", *, runtime_paths=None, owned_paths=(), home, home_contexts, home_cache)`  
-    `home`、`home_contexts`、`home_cache` 为必填关键字参数，严格校验 `home_contexts == home / "contexts"` 与 `home_cache == home / "cache"`。`owned_paths` 中每条路径必须唯一且在 `runtime_paths` 中标记为可写。
-- **冻结蓝图属性**
-  - `home -> Path`、`home_contexts -> Path`、`home_cache -> Path`：构建瞬间冻结的根目录路径。
-  - `workspace -> Path | None`：用户显式指定的工作区；未指定时为 `None`。
-  - `paths -> tuple[tuple[Path, bool], ...]`：用户声明的额外白名单路径。
-  - `env_vals -> MappingProxyType[str, str]`：用户声明的静态环境变量。
-  - `mode -> str`：`"host"` 或 `"sandbox"`。
-- **运行态属性**
-  - `runtime_workspace -> Path`：实际生效的工作区目录。若 `workspace` 不为 `None` 则直接返回它；否则在首次访问时创建临时目录（`agent-workspace-*`）并将 `owns_workspace` 置为 `True`。注意 `AgentConfigBuilder.build()` 在返回前会主动访问一次该属性以完成物化。已关闭时访问抛出 `RuntimeError`。
-  - `owns_workspace -> bool`：当前运行工作区是否归本对象所有并在关闭时删除。
-  - `runtime_paths -> tuple[tuple[Path, bool], ...]`：用户 `paths` 与沙箱产品 `RequiredPath` 合并后的最终路径白名单。
-  - `owned_paths -> tuple[Path, ...]`：由构建期预创建、退出时由本对象负责删除的独占目录清单。
-- **线程安全的动态环境变量方法**
-  - `runtime_env_vals() -> MappingProxyType[str, str]`：返回当前运行期环境变量的只读拷贝。初始值在 `"host"` 模式下取 `os.environ` 副本叠加 `env_vals`，在 `"sandbox"` 模式下从空字典起步叠加 `env_vals`。
+  - `EnvConfig(workspace=None, paths=(), env_vals=None, mode="host", *, owned_paths=(), home, home_contexts, home_cache)`  
+    `home`、`home_contexts`、`home_cache` 为必填关键字参数。`workspace` 为 `None` 时在 `__init__` 末尾直接创建临时目录（`agent-workspace-*`）并将 `owns_workspace` 置为 `True`。`owned_paths` 为 `tuple[Path, ...]`，其中每条路径必须唯一且在 `paths` 中标记为可写。
+- **公开字段**
+  - `home: Path`、`home_contexts: Path`、`home_cache: Path`：构建瞬间冻结的根目录路径。
+  - `workspace: Path | None`：实际生效的工作区目录；`close()` 释放自有临时工作区后置为 `None`。
+  - `owns_workspace: bool`：当前运行工作区是否归本对象所有并在关闭时删除。
+  - `paths: tuple[tuple[Path, bool], ...]`：生效的沙箱原路径白名单（已合并用户声明与产品 `RequiredPath`）。
+  - `owned_paths: tuple[Path, ...]`：由构建期预创建、退出时由本对象负责删除的独占目录清单。
+  - `mode: str`：`"host"` 或 `"sandbox"`。
+- **动态环境变量与资源回收方法**
+  - `getEnv() -> MappingProxyType[str, str]`：加锁返回当前运行期环境变量的只读拷贝。初始值在 `"host"` 模式下取 `os.environ` 副本叠加蓝图 `env_vals`，在 `"sandbox"` 模式下从空字典起步叠加蓝图 `env_vals`。
   - `setEnv(key: str, value: str) -> None`：校验并写入单个运行期环境变量。
   - `updateEnv(values: Mapping[str, str]) -> None`：校验并批量更新。
   - `unsetEnv(key: str) -> None`：校验键名后移除，不存在时忽略。
+  - `close() -> None`：按逆序删除 `owned_paths` 和自有临时 `workspace`，全部完成后置 `_closed = True`。
+  - `__del__() -> None`：GC 兜底回收残留临时目录并发出 `ResourceWarning`。
 
 ### 为什么这样设计
 
-把 `workspace` 与 `runtime_workspace`、`paths` 与 `runtime_paths`、`env_vals` 与 `runtime_env_vals()` 一一分开，解决了一个很实际的问题：运行期需要临时目录、系统动态库挂载和临时环境变量，但用户调用 `toBuilder()` 派生下一份蓝图时，不应该把这些运行期杂质带回蓝图里。同时，`"sandbox"` 模式下动态环境从空字典起步，从源头杜绝宿主机密钥泄漏。
+静态蓝图输入统一留在 `cfg.builder.env` 中，`EnvConfig` 就可以只维护一份真实的运行态目录、白名单与带锁环境变量，不再出现 `workspace` / `runtime_workspace` 两套字段并存的冗余。同时 `"sandbox"` 模式下动态环境从空字典起步，从源头杜绝宿主机密钥泄漏。
 
 ### 用法
 
 ```python
-workdir = agent.cfg.env.runtime_workspace
+workdir = agent.cfg.env.workspace
 agent.cfg.env.setEnv("NO_COLOR", "1")
-snapshot = agent.cfg.env.runtime_env_vals()
+snapshot = agent.cfg.env.getEnv()
 ```
 
 ### 明确不做什么
 
-- 不提供修改静态蓝图 `env_vals` 的方法。
+- 不重复保存仅供反推蓝图的静态副本。
 - 不直接构造 `bwrap` 命令或启动进程，这些归 `Execution`。
 - 虽然带有 `__del__` 兜底回收并报 `ResourceWarning`，但不应依赖 GC，始终应使用 `with` 或 `close()`。
 
@@ -107,9 +104,9 @@ snapshot = agent.cfg.env.runtime_env_vals()
 
 - **构造方法**：`HarnessConfig(name: str, options: Mapping[str, JsonValue] | None = None)`  
   校验 `name` 非空且首尾无空白；校验 `options` 为合法 JSON 对象（字符串键、有限浮点），并将其递归冻结为嵌套的 `MappingProxyType` 和 `tuple`。
-- **只读属性**
-  - `name -> str`：产品名称。
-  - `options -> MappingProxyType[str, ...]`：深度冻结的只读选项树。
+- **公开字段**
+  - `name: str`：产品名称。
+  - `options: MappingProxyType[str, ...]`：深度冻结的只读选项树。
 
 ### 为什么这样设计
 
@@ -129,36 +126,35 @@ timeout = agent.cfg.harness.options.get("requestTimeout", 60)
 
 ## 4. `ProviderConfig`
 
-**入口**：`from agentrig.utils import ProviderConfig`（通常经由 `agent.cfg.provider_config` 访问，定义于 `agentrig/utils/config.py`）
+**入口**：`from agentrig.utils import ProviderConfig`（通常经由 `agent.cfg.provider` 访问，定义于 `agentrig/utils/config.py`）
 
 ### 契约
 
-- **构造方法**：`ProviderConfig(providers: Mapping[str, ProviderSpec] | Sequence[ProviderSpec] | None = None)`  
-  接受映射或序列，校验名称合法、无重名且映射键与 `spec.name` 一致，内部封装为 `MappingProxyType`。
-- **只读属性**：`providers -> MappingProxyType[str, ProviderSpec]`。
+- **构造方法**：`ProviderConfig(spec: ProviderSpec | None = None, model: ModelSpec | None = None)`  
+  校验 `spec` 为 `ProviderSpec | None`、`model` 为 `ModelSpec | None`；若二者同时存在，要求 `model.provider == spec.name` 且 `model.api_format == spec.api_format`。
+- **公开字段**
+  - `spec: ProviderSpec | None`：当前生效的单个供应商凭据；OpenCode 使用本机原生配置时可为 `None`。
+  - `model: ModelSpec | None`：当前选中的单个模型规格（含选定 `effort`）。
 - **实例方法**
-  - `get(name: str) -> ProviderSpec | None`：查找供应商，未找到返回 `None`。
-  - `require(name: str) -> ProviderSpec`：查找供应商，未找到抛出 `KeyError`。
-  - `names() -> tuple[str, ...]`：按声明顺序返回所有供应商名称。
-  - `__eq__(other) -> bool`：按值比较相等性。
+  - `__eq__(other) -> bool`：按 `(self.spec, self.model)` 比较值相等性。
 - **静态方法**
   - `validateName(value: str) -> str`：要求非空、无空白字符与控制字符。
   - `validateGateway(value: str) -> str`：要求绝对 `http://` 或 `https://` URL 且带主机名，禁止内嵌用户名密码、查询串 `?`、片段 `#`、空白和控制字符，端口在 `1..65535` 之间。
 
 ### 为什么这样设计
 
-把名称和网关的校验集中在 `ProviderConfig` 静态方法上，供 `ProviderSpec`、`ModelSpec` 和构建器共用，保证无论配置从 JSON 加载还是代码构造，都经过完全同一套边界检查。
+一个活 `Agent` 在运行期不换模型，多 provider 候选池属于蓝图阶段并完整保存在 `cfg.builder.provider` 里；运行态 `ProviderConfig` 只保留本次生效的单个 `spec` 与 `model`，把模型归属和供应商凭据统一收口在一处。
 
 ### 用法
 
 ```python
-provider = agent.cfg.provider_config.require(agent.cfg.model().provider)
-gateway = provider.gateway
+spec = agent.cfg.provider.spec
+model = agent.cfg.provider.model
 ```
 
 ### 明确不做什么
 
-- 不发起网络请求，不拼接具体 API 路径，也不记录当前选中了哪一家供应商。
+- 不保存无关的其他供应商列表，不发起网络请求，不拼接具体 API 路径。
 
 ---
 
@@ -176,6 +172,9 @@ gateway = provider.gateway
   - `gateway: str`：基础 HTTP/HTTPS 地址，须通过 `ProviderConfig.validateGateway`。
   - `api_key: str`：非空且不含控制字符的认证凭据；声明了 `field(repr=False)`，打印对象时不显示明文。
   - `models: tuple[ModelSpec, ...] = ()`：可选模型列表，传入列表自动冻结为元组。
+- **方法**
+  - `toJson() -> dict[str, JsonValue]`：导出包含 `name`、`api_format`、`gateway`、`api_key`、`models` 的自包含字典（与 `ModelSpec.toJson()` 对称）；持久化文件 `provider_config` 仍以 provider 名为外层键，不重复保存内层 `name`。
+  - `fromJson(value: Mapping) -> ProviderSpec`（类方法）：严格校验字段并还原 `ProviderSpec`。
 - **构造校验**
   - `models` 内部无重名模型；每项的 `provider` 等于 `self.name`，`api_format` 等于 `self.api_format`。
 
@@ -300,4 +299,4 @@ JsonValue: TypeAlias = (
 )
 ```
 
-运行期的严格 JSON 检查（禁止 `NaN`/`Infinity`、要求字符串字典键）由各所属对象分别落实，包括 `HarnessConfig._checkJson`、`ToolCall.validateJsonValue` 与 `NativeSerializer.parseStrictJson`。
+运行期的严格 JSON 检查（禁止 `NaN`/`Infinity`、要求字符串字典键）由各所属对象分别落实，包括 `HarnessConfig.__init__`、`ToolCall.validateJsonValue` 与 `NativeSerializer.parseStrictJson`。

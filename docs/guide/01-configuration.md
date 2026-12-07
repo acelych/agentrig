@@ -71,9 +71,9 @@ if spec.models:
 builder = (
     AgentConfigBuilder()
     .provider.providers([spec])
+    .provider.model(selected)
     .harness.name("native")
     .harness.options({"allowedTools": ["run_command"], "requestTimeout": 60})
-    .model(selected)
 )
 ```
 
@@ -106,11 +106,11 @@ custom_oc = (
     .env.workspace("./repo")
     .harness.default("opencode")
     .provider.providers([spec])
-    .model(selected)
+    .provider.model(selected)
 )
 ```
 
-注意第二段代码里的书写顺序：`.provider.providers(...).model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。如果本机配置里出现了交互式权限 `"ask"`，导入过程会自动将其收紧为 `"deny"` 并发出告警。
+注意第二段代码里的书写顺序：`.provider.providers(...).provider.model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。如果本机配置里出现了交互式权限 `"ask"`，导入过程会自动将其收紧为 `"deny"` 并发出告警。
 
 另外，`harness.default(...)` 是在临时副本上执行的。一旦读取失败，或者产品代码试图篡改 `env` 下的工作区和沙箱设置，原 `builder` 会保持原样，不会改到一半就报错退出。
 
@@ -167,11 +167,11 @@ assert EnvConfigBuilder.HOME_CACHE == EnvConfigBuilder.HOME / "cache"
 经常会遇到这种情况：刚用一套配置跑完分析，接下来想换个模型或者切到沙箱再跑一遍，但不想把原来的配置对象改坏。有两种安全的派生方式：
 
 1. **从草稿派生**：`AgentConfigBuilder(base)` 会深拷贝静态字段，后续修改不影响原 `base`。
-2. **从活着的 `Agent` 派生**：`agent.cfg.toBuilder()` 会还原出干净的原始配置草稿，自动剥离运行期创建的临时工作区、沙箱自动补充的系统路径和运行中动态改过的环境变量。
+2. **从活着的 `Agent` 派生**：`agent.cfg.builder` 保存着构建该 `Agent` 时克隆的原始静态蓝图快照（不含运行期临时工作区、沙箱自动补充的系统路径和运行中动态改过的环境变量），直接用 `AgentConfigBuilder(agent.cfg.builder)` 拷贝一份再改即可。
 
 ```python
 next_builder = (
-    agent.cfg.toBuilder()
+    AgentConfigBuilder(agent.cfg.builder)
     .harness.name("opencode")
     .harness.options({"permissions": {"bash": "allow"}})
 )

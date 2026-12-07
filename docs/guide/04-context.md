@@ -15,7 +15,7 @@
 | 层次 | 存放位置 | 生效范围 | 适合放什么 |
 | --- | --- | --- | --- |
 | 系统背景与技能目录 | `ctx.persist.system` | 整个会话持续生效 | 角色要求、输出约束、通用工具说明、技能索引 `name -> (说明, 路径)` |
-| 项目背景 | `ctx.persist.project` | 整个会话持续生效 | 项目约定文本与文档路径；默认已包含 `AGENTS.md` 与 `CLAUDE.md`，缺失时跳过 |
+| 项目背景 | `ctx.persist.project` | 整个会话持续生效 | 项目约定文本与调用方显式加入的文档路径（默认为空，不隐式加入任何文件） |
 | 单轮输入 | `Prompt(content, files, skills)` | 只针对当前这一轮 | 本轮任务指令、本轮要看的源码或日志、本轮要启用的技能名 |
 | 对话历史 | `ctx.turns` | 随多轮交互不断累积 | 每一轮的 `Prompt`、`Reasoning`、`Answer` 与各类 `ToolCall` |
 
@@ -40,7 +40,7 @@ r2 = agent.run(ctx, Prompt("结合连接池配置给出最小修复方案", file
 
 有三个细节值得记一下：
 
-- **相对路径延迟解析**：`skills`、`project.files` 和 `Prompt.files` 保存你传入的原始 `Path`，等到执行前做投影时，才以当前工作区 `runtime_workspace` 为基准去读文件。
+- **相对路径延迟解析**：`skills`、`project.files` 和 `Prompt.files` 保存你传入的原始 `Path`，等到执行前做投影时，才以当前生效工作区 `cfg.env.workspace` 为基准去读文件。
 - **技能引用必须先登记**：`Prompt.skills` 里的每个名称都必须在 `ctx.persist.system.skills` 中存在；写错名字会在执行前直接报错，不会污染 `ctx.turns`。
 - **历史列表可以直接编辑**：`ctx.turns` 就是普通的 Python `list`。你可以直接切片、过滤或删掉过长的旧输出；下一次执行或存盘前会自动重新校验完整性。
 

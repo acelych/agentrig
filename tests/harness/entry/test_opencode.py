@@ -898,11 +898,13 @@ def test_export_bool_is_not_equal_to_numeric_stream_value(tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("probe", [
-    ExecutionResult("timed_out", None, stderr="secret stderr"),
-    ExecutionResult("exited", 17, stderr="secret stderr"),
+@pytest.mark.parametrize("probe,expected", [
+    (ExecutionResult("timed_out", None, stderr="secret stderr"), "timed out after 10 seconds"),
+    (ExecutionResult("exited", 17, stderr="secret stderr"), "exited with code 17"),
+    (ExecutionResult("exited", 0, stdout="1.18.2\n", stderr="secret stderr"), "Incompatible OpenCode version 1.18.2 (requires >= 1.19.4)"),
+    (ExecutionResult("exited", 0, stdout="secret-version\n", stderr="secret stderr"), "unrecognized version (requires >= 1.19.4)"),
 ])
-def test_version_probe_reports_safe_failure(tmp_path, probe):
+def test_version_probe_reports_safe_failure(tmp_path, probe, expected):
     class FailedProbe(ScriptedExecution):
         def execute(self, argv, **kwargs):
             self.calls.append((argv, kwargs))
@@ -913,6 +915,7 @@ def test_version_probe_reports_safe_failure(tmp_path, probe):
     execution = FailedProbe()
     result = harness._run(execution, product, AgentResult())
     assert result.status == "failed" and result.error
+    assert expected in result.error
     assert "secret" not in result.error and probe.stderr not in result.error
     assert [call[0][1] for call in execution.calls] == ["--version"]
 

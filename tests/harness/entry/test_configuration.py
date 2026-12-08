@@ -207,3 +207,42 @@ def test_native_catalog_effort_is_forwarded_without_provider_overlay(monkeypatch
     )
 
     OpenCodeHarnessFactory.validate(builder)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("probe_result,expected", [
+    (SimpleNamespace(returncode=0, stdout="1.18.0\n", stderr=""), "incompatible version 1.18.0; requires >= 1.19.4"),
+    (SimpleNamespace(returncode=0, stdout="secret-junk\n", stderr=""), "unrecognized output; requires >= 1.19.4"),
+    (SimpleNamespace(returncode=2, stdout="", stderr="secret stderr"), "probe exited with code 2"),
+])
+def test_host_validation_reports_clear_version_reason_without_leaking_output(monkeypatch, probe_result, expected):
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "executable",
+        staticmethod(lambda env: Path("/opt/opencode")),
+    )
+    monkeypatch.setattr(
+        "agentrig.harness.entry.opencode.runtime.subprocess.run",
+        lambda *args, **kwargs: probe_result,
+    )
+    with pytest.raises(ValueError) as error:
+        OpenCodeHarnessFactory.validate(AgentConfigBuilder().harness.name("opencode"))
+    message = str(error.value)
+    assert expected in message
+    assert "secret" not in message
+
+
+@pytest.mark.unit
+def test_host_validation_reports_version_probe_timeout(monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "executable",
+        staticmethod(lambda env: Path("/opt/opencode")),
+    )
+
+    def raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=["/opt/opencode", "--version"], timeout=10)
+
+    monkeypatch.setattr("agentrig.harness.entry.opencode.runtime.subprocess.run", raise_timeout)
+    with pytest.raises(ValueError, match="probe timed out after 10 seconds"):
+        OpenCodeHarnessFactory.validate(AgentConfigBuilder().harness.name("opencode"))

@@ -53,7 +53,7 @@ cd agentrig
 ./scripts/config.py --root ./my-cfg     # 指定独立配置目录
 ```
 
-`scripts/setup.py` 与 `scripts/config.py` 共用纯标准库终端交互层 [scripts/_tui.py](scripts/_tui.py)；`scripts/config.py` 负责 `~/.agents/agentrig/config.json` 的交互式 CRUD（`0700`/`0600` 原子写与凭据脱敏），并复用 `ProviderSpec`/`ModelSpec`/`ProviderConfigBuilder` 校验契约。
+`./scripts/config.sh` 作为薄入口保留，与 `./scripts/config.py` 参数完全等价。`scripts/setup.py` 与 `scripts/config.py` 共用纯标准库终端交互层 [scripts/_tui.py](scripts/_tui.py)；`scripts/config.py` 负责 `~/.agents/agentrig/config.json` 的交互式 CRUD（`0700`/`0600` 原子写与凭据脱敏），并复用 `ProviderSpec`/`ModelSpec`/`ProviderConfigBuilder` 校验契约。
 
 ### 方式二：下游项目通过 Git URL 直接声明依赖
 

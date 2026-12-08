@@ -147,9 +147,13 @@ class OpenCodeHarness(Harness):
                 return result.markFailed("OpenCode version probe timed out after 10 seconds")
             if probe.status == "exited" and probe.returncode != 0:
                 return result.markFailed(f"OpenCode version probe exited with code {probe.returncode}")
-            if (probe.status != "exited" or probe.returncode != 0 or match is None
-                    or tuple(map(int, match.groups())) < (1, 19, 4)):
+            if probe.status != "exited":
                 return result.markFailed("OpenCode version probe failed")
+            if match is None:
+                return result.markFailed("OpenCode version probe returned an unrecognized version (requires >= 1.19.4)")
+            if tuple(map(int, match.groups())) < (1, 19, 4):
+                detected = ".".join(match.groups())
+                return result.markFailed(f"Incompatible OpenCode version {detected} (requires >= 1.19.4)")
             imported = execution.execute([program, "import", str(filename)], timeout=30, env=env)
             if imported.status == "cancelled":
                 return result.markCancelled()
@@ -393,12 +397,19 @@ class OpenCodeHarnessFactory(HarnessFactory):
                     probe = subprocess.run([str(executable), "--version"], capture_output=True, text=True,
                                            timeout=10, env=environment, check=False)
                     match = cls.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
-                    if probe.returncode or match is None or tuple(map(int, match.groups())) < (1, 19, 4):
-                        invalid.append("opencode version")
+                    if probe.returncode:
+                        invalid.append(f"opencode version (probe exited with code {probe.returncode})")
+                    elif match is None:
+                        invalid.append("opencode version (unrecognized output; requires >= 1.19.4)")
+                    elif tuple(map(int, match.groups())) < (1, 19, 4):
+                        detected = ".".join(match.groups())
+                        invalid.append(f"opencode version (incompatible version {detected}; requires >= 1.19.4)")
                     else:
                         provided.append("opencode version")
+                except subprocess.TimeoutExpired:
+                    invalid.append("opencode version (probe timed out after 10 seconds)")
                 except (OSError, subprocess.SubprocessError):
-                    invalid.append("opencode version")
+                    invalid.append("opencode version (probe execution failed)")
         if invalid:
             raise ValueError(f"OpenCode configuration: provided fields {sorted(provided)}; missing or invalid fields {sorted(set(invalid))}")
 

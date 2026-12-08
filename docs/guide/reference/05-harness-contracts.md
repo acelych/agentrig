@@ -177,8 +177,8 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `parseStrictJson(text)`：拒绝重复键、`NaN`/`Infinity` 和非有限浮点；
   - `parseToolArguments(arguments)`：要求工具参数为严格 JSON 对象；
   - `validateRunCommand(arguments)`：只允许 `argv`（非空无 `\0` 的 UTF-8 字符串数组）和可选 `input`（无 `\0` 的 UTF-8 字符串）；
-  - `partialAssistantMessage(body)`：在部分失败响应中安全提取已有的 `reasoning_content` / `content`；
-  - `parseCompletion(body)`：校验 `choices[0]`、`finish_reason`（仅 `"stop"` 或 `"tool_calls"`）、禁止未知非空字段、禁止 `"stop"` 伴随未决工具调用、禁止无工具调用却无有效文本。
+  - `partialAssistantMessage(body)`：在部分失败响应中安全提取已有的 `reasoning_content` / `reasoning` 与 `content`；
+  - `parseCompletion(body)`：校验 `choices[0]`、`finish_reason`（仅 `"stop"` 或 `"tool_calls"`）、兼容 `reasoning_content` 与 `reasoning`、将非空 `refusal` 明确判为模型拒答失败、拒绝非空旧版 `function_call`、宽容忽略其他无害扩展元数据，并禁止 `"stop"` 伴随未决工具调用或无工具调用却无有效文本。
 
 ### 10. `NativeContext`
 

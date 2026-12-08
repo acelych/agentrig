@@ -88,10 +88,13 @@ class NativeSerializer(HarnessSerializer):
         if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
             return None
         partial = {"role": "assistant"}
-        reasoning = message.get("reasoning_content")
+        reasoning_content = message.get("reasoning_content")
+        reasoning_alias = message.get("reasoning")
         content = message.get("content")
-        if isinstance(reasoning, str):
-            partial["reasoning_content"] = reasoning
+        if isinstance(reasoning_content, str) and (reasoning_content or not isinstance(reasoning_alias, str)):
+            partial["reasoning_content"] = reasoning_content
+        elif isinstance(reasoning_alias, str):
+            partial["reasoning_content"] = reasoning_alias
         if isinstance(content, str) and content:
             partial["content"] = content
         return partial if len(partial) > 1 else None
@@ -112,17 +115,30 @@ class NativeSerializer(HarnessSerializer):
         message = choice.get("message")
         if not isinstance(message, dict):
             raise ValueError("Model response has no assistant message")
-        if any(field not in {"role", "content", "reasoning_content", "tool_calls"}
-               and value is not None for field, value in message.items()):
-            raise ValueError("Unsupported assistant field")
         if message.get("role", "assistant") != "assistant":
             raise ValueError("Model response message is not an assistant role")
+        if message.get("function_call") is not None:
+            raise ValueError("Unsupported assistant field: function_call")
+        refusal = message.get("refusal")
+        if refusal is not None:
+            if not isinstance(refusal, str):
+                raise ValueError("Model response refusal must be text or null")
+            if refusal.strip():
+                raise ValueError(f"Model refused response: {refusal.strip()}")
         content = message.get("content")
-        reasoning = message.get("reasoning_content")
+        reasoning_content = message.get("reasoning_content")
+        reasoning_alias = message.get("reasoning")
         if content is not None and not isinstance(content, str):
             raise ValueError("Model response content must be text or null")
-        if reasoning is not None and not isinstance(reasoning, str):
+        if reasoning_content is not None and not isinstance(reasoning_content, str):
             raise ValueError("Model reasoning_content must be text or null")
+        if reasoning_alias is not None and not isinstance(reasoning_alias, str):
+            raise ValueError("Model reasoning must be text or null")
+        reasoning = (
+            reasoning_content
+            if reasoning_content
+            else (reasoning_alias if reasoning_alias is not None else reasoning_content)
+        )
         rawCalls = message.get("tool_calls")
         calls = []
         if rawCalls is not None:
@@ -130,7 +146,7 @@ class NativeSerializer(HarnessSerializer):
                 raise ValueError("Model tool calls must be an array")
             seen = set()
             for item in rawCalls:
-                if not isinstance(item, dict) or set(item) != {"id", "type", "function"}:
+                if not isinstance(item, dict) or not {"id", "type", "function"} <= set(item):
                     raise ValueError("Invalid model tool call")
                 identifier = item.get("id")
                 function = item.get("function")
@@ -139,8 +155,8 @@ class NativeSerializer(HarnessSerializer):
                 seen.add(identifier)
                 if item.get("type") != "function" or not isinstance(function, dict):
                     raise ValueError("Model tool call must contain a function")
-                if set(function) != {"name", "arguments"}:
-                    raise ValueError("Unsupported model function fields")
+                if not {"name", "arguments"} <= set(function):
+                    raise ValueError("Invalid model function")
                 name, arguments = function.get("name"), function.get("arguments")
                 if not isinstance(name, str) or not name or not isinstance(arguments, str):
                     raise ValueError("Invalid model function")

@@ -722,7 +722,7 @@ Native 的有界 HTTP worker 和 OpenCode 的版本探测在超时或非零退�
 | workspace、paths、env_vals | 来自应用构建输入；运行期动态环境变量通过 `agent.cfg.env`（`setEnv`／`updateEnv`／`unsetEnv`）维护。 |
 | requestTimeout、allowedTools | 从 `HarnessConfig.options` 读取；未配置时默认 60 秒单次 HTTP 超时和空工具授权。`requestTimeout` 只约束单次 HTTP 请求，`allowedTools` 是显式授权的工具名列表。 |
 
-模型请求只支持非流式 OpenAI-compatible chat completions。NativeSerializer 从 AgentContext 生成 NativeContext，其唯一字段 `messages` 是可发包的 API-format 投影；它不保存 AgentContext 影子、边界或消费游标。NativeHarness 在单次运行内维护请求 messages，并把每次响应所需的原生消息交给 NativeSerializer 反投影。响应缺少完整 choice、合法 finish reason 或工具调用结构时直接失败，不自动重试。无 tool_calls 的最终响应必须有非空白 content；带一个或多个合法 tool calls 的中间轮 content=None 合法，工具结果按请求顺序进入后续请求并作为完整 ToolCall 译出。
+模型请求只支持非流式 OpenAI-compatible chat completions。NativeSerializer 从 AgentContext 生成 NativeContext，其唯一字段 `messages` 是可发包的 API-format 投影；它不保存 AgentContext 影子、边界或消费游标。NativeHarness 在单次运行内维护请求 messages，并把每次响应所需的原生消息交给 NativeSerializer 反投影。响应缺少完整 choice、合法 finish reason 或工具调用结构时直接失败，不自动重试；推理字段同时兼容 `reasoning_content` 与 `reasoning`，非空 `refusal` 明确按模型拒答失败（保留拒答说明），非空旧版 `function_call` 明确报不支持字段，其余无害扩展元数据（如 `annotations`、`provider_specific_fields`、`tool_calls[].index` 等）宽容忽略。无 tool_calls 的最终响应必须有非空白 content；带一个或多个合法 tool calls 的中间轮 content=None 合法，工具结果按请求顺序进入后续请求并作为完整 ToolCall 译出。
 
 协议失败仍返回 failed；响应中可独立验证的 assistant 推理和文本会被译出并保留，格式错误或无法验证的工具调用绝不执行。
 

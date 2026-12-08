@@ -65,8 +65,64 @@ def test_stop_cannot_contain_tool_calls():
         NativeSerializer.parseCompletion(body)
 
 
-def test_unsupported_assistant_payload_fails_closed():
+def test_refusal_reports_model_refusal():
     body = {"choices": [{"finish_reason": "stop", "message": {
         "role": "assistant", "content": "answer", "refusal": "refused"}}]}
+    with pytest.raises(ValueError, match="Model refused response: refused"):
+        NativeSerializer.parseCompletion(body)
+
+    blank_refusal = {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "answer", "refusal": ""}}]}
+    assert NativeSerializer.parseCompletion(blank_refusal)["content"] == "answer"
+
+
+def test_legacy_function_call_fails_with_field_name():
+    body = {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "answer",
+        "function_call": {"name": "legacy", "arguments": "{}"}}}]}
+    with pytest.raises(ValueError, match="Unsupported assistant field: function_call"):
+        NativeSerializer.parseCompletion(body)
+
+
+def test_reasoning_alias_and_extra_metadata_fields_are_accepted():
+    body = {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant",
+        "content": "answer",
+        "reasoning": "step by step",
+        "refusal": None,
+        "annotations": [{"type": "url_citation", "url": "https://example.org"}],
+        "provider_specific_fields": {"vendor": "yellow"},
+        "reasoning_details": [{"type": "reasoning.text"}],
+    }}]}
+    parsed = NativeSerializer.parseCompletion(body)
+    assert parsed == {"content": "answer", "tool_calls": (), "reasoning": "step by step"}
+
+    both = {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "answer",
+        "reasoning_content": "primary", "reasoning": "alias"}}]}
+    assert NativeSerializer.parseCompletion(both)["reasoning"] == "primary"
+
+    tool_body = {"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None,
+        "reasoning": "plan tool",
+        "tool_calls": [{
+            "index": 0,
+            "id": "call-1",
+            "type": "function",
+            "extra_content": {"thought_signature": "sig"},
+            "function": {"name": "run_command", "arguments": "{\"argv\": [\"pwd\"]}", "extra": True},
+        }],
+    }}]}
+    parsed_tool = NativeSerializer.parseCompletion(tool_body)
+    assert parsed_tool["reasoning"] == "plan tool"
+    assert parsed_tool["tool_calls"] == ({"id": "call-1", "name": "run_command", "arguments": "{\"argv\": [\"pwd\"]}"},)
+
+
+@pytest.mark.parametrize("message", [
+    {"role": "assistant", "content": "answer", "reasoning": 123},
+    {"role": "assistant", "content": "answer", "refusal": ["nope"]},
+])
+def test_non_string_reasoning_or_refusal_is_rejected(message):
+    body = {"choices": [{"finish_reason": "stop", "message": message}]}
     with pytest.raises(ValueError):
         NativeSerializer.parseCompletion(body)

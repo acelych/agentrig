@@ -202,6 +202,7 @@ def test_protocol_failure_preserves_text_without_executing_tools(tmp_path, finis
     ({"role": "assistant", "content": ["invalid"], "reasoning_content": "valid"}, [(Reasoning, "valid")]),
     ({"role": "assistant", "content": "valid", "reasoning_content": {"invalid": True}}, [(Answer, "valid")]),
     ({"role": "assistant", "content": "valid", "refusal": "unsupported"}, [(Answer, "valid")]),
+    ({"role": "assistant", "content": None, "reasoning": "saved thinking"}, [(Reasoning, "saved thinking")]),
     ({"role": "assistant", "content": 1, "reasoning_content": []}, []),
     ({"role": "user", "content": "invalid role", "reasoning_content": "invalid role"}, []),
 ])
@@ -214,3 +215,30 @@ def test_protocol_failure_only_retains_independently_valid_fields(tmp_path, mess
     assert result.status is AgentResultStatus.FAILED
     assert [(type(turn), turn.content) for turn in turns] == expected
     assert [(type(turn), turn.content) for turn in NativeSerializer().deserialize(native)] == expected
+
+
+def test_reasoning_alias_and_extra_gateway_fields_succeed_end_to_end(tmp_path):
+    worker = ExecutionResult("exited", 0, json.dumps({"ok": True, "body": {"choices": [{
+        "finish_reason": "stop",
+        "message": {
+            "role": "assistant",
+            "content": "final answer",
+            "refusal": None,
+            "annotations": [],
+            "audio": None,
+            "function_call": None,
+            "provider_specific_fields": {},
+            "reasoning": "gateway reasoning",
+        },
+    }]}}))
+    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
+    result, turns = AgentResult().markRunning(), []
+    harness(tmp_path)._run(ScriptedExecution([worker]), native, result, on_turn=turns.append)
+    assert result.status is AgentResultStatus.SUCCEEDED
+    assert result.text == "final answer"
+    assert [(type(turn), turn.content) for turn in turns] == [
+        (Reasoning, "gateway reasoning"), (Answer, "final answer"),
+    ]
+    assert [(type(turn), turn.content) for turn in NativeSerializer().deserialize(native)] == [
+        (Reasoning, "gateway reasoning"), (Answer, "final answer"),
+    ]

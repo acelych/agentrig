@@ -21,20 +21,20 @@
 - **上下文管理器**
   - `__enter__() -> Agent` / `__exit__(...) -> Literal[False]`  
     已关闭或正在关闭时再次进入 `with` 会抛出 `RuntimeError`；退出时保证执行 `close()` 且不吞异常。
-- **四套执行入口**
-  - `run(context: AgentContext, prompt: Prompt | str) -> AgentResult`：同步阻塞执行，返回最终结果。
-  - `stream(context: AgentContext, prompt: Prompt | str) -> Iterator[TurnContext | AgentResult]`：同步流式迭代。每次产出已提交的 `TurnContext`，最后一项一定是 `AgentResult`。提前关闭生成器时会触发取消并回收后台线程。
-  - `arun(context: AgentContext, prompt: Prompt | str) -> Awaitable[AgentResult]`：异步等待结果；协程被取消时自动触发 `cancel()`。
-  - `astream(context: AgentContext, prompt: Prompt | str) -> AsyncIterator[TurnContext | AgentResult]`：异步流式迭代；进程终止与线程回收在后台线程完成，不阻塞事件循环。
-  - **执行前不变量**：同一实例拒绝重叠执行（抛出 `RuntimeError`）；同时以非阻塞方式获取 `context.lock`，若该 `AgentContext` 正被另一个运行中的 `Agent` 或外部调用方持有则立即抛出 `RuntimeError`；在写入新 `Prompt` 之前先校验 `context.validate()` 并检查 `prompt.id` 未重复，避免非法输入污染历史；执行结束或任意异常退出时自动释放 `context.lock` 与运行锁。
+- **四套执行入口**（`prompt` 均接受 `Prompt`、字符串或 `(content, files[, skills])` 元组）
+  - `run(context: AgentContext, prompt) -> AgentResult`：同步阻塞执行，返回最终结果。
+  - `stream(context: AgentContext, prompt) -> Iterator[TurnContext | AgentResult]`：同步流式迭代。每次产出已提交的 `TurnContext`，最后一项一定是 `AgentResult`。提前关闭生成器时会触发取消并回收后台线程。
+  - `arun(context: AgentContext, prompt) -> Awaitable[AgentResult]`：异步等待结果；协程被取消时自动触发 `cancel()`。
+  - `astream(context: AgentContext, prompt) -> AsyncIterator[TurnContext | AgentResult]`：异步流式迭代；进程终止与线程回收在后台线程完成，不阻塞事件循环。
+  - **执行前不变量**：同一实例拒绝重叠执行（抛出 `RuntimeError`）；同时以非阻塞方式获取 `context.lock`，若该 `AgentContext` 正被另一个运行中的 `Agent` 或外部调用方持有则立即抛出 `RuntimeError`；在写入新 `Prompt` 之前先校验 `context.validate()` 并检查 `prompt.id` 未重复，且仅在首个有效输出 `TurnContext` 到达调用方线程时才先追加 `Prompt` 再追加该输出（零输出失败或取消不污染 `context.turns`）；执行结束或任意异常退出时自动释放 `context.lock` 与运行锁。
 - **工作区导出与用量**
   - `copyWorkspace(destination: str | Path) -> Path | None`  
     仅当自动创建了临时工作区（`cfg.env.owns_workspace is True` 且 `cfg.env.workspace` 存在）时，将临时工作区复制到 `destination`（保留符号链接）并返回目标 `Path`。运行中或已关闭时调用抛出 `RuntimeError`；目标路径与源工作区重合或互相包含时抛出 `ValueError`；对用户显式提供的工作区发出告警并返回 `None`。
   - `tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`  
     委托当前 `Harness` 计算实际投影用量；无法准确统计时返回 `None`。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
-  - `cancel() -> None`：线程安全地向 `exe` 发出非阻塞取消信号。
-  - `close() -> None`：运行中调用抛出 `RuntimeError`。释放 `Execution`、`Harness` 和 `AgentConfig`；如果某步释放失败，未释放部分允许再次调用 `close()` 重试；全部完成后再次调用幂等。
+  - `cancel() -> None`：线程安全地委托 `exe.cancel()` 置位取消标志并终止活跃进程组（存在活跃子进程时同步等待进程组回收）。
+  - `close() -> None`：运行中调用抛出 `RuntimeError`。按 `Harness`、`Execution`、`AgentConfig` 顺序释放资源；如果某步释放失败，未释放部分允许再次调用 `close()` 重试；全部完成后再次调用幂等。
 
 ### 为什么这样设计
 
@@ -95,7 +95,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ### 为什么这样设计
 
-整个调用链共用同一个 `AgentResult` 实例，这样即便运行中途被取消或出错，之前已经写入的 `text`、`artifacts`、`context_id` 和 `added_turn_ids` 仍然完整保留。`started` 字段则用于准确区分“还没真正启动就前置失败”和“启动之后才被取消”，决定本轮 `Prompt` 是否应当写入 `context.turns`。
+整个调用链共用同一个 `AgentResult` 实例，这样即便运行中途被取消或出错，之前已经写入的 `text`、`artifacts`、`context_id` 和 `added_turn_ids` 仍然完整保留。`started` 字段则用于区分“前置校验/投影阶段即失败（尚未进入 `RUNNING`）”与“已经启动执行后失败或取消”；至于本轮 `Prompt` 是否写入 `context.turns`，则以是否收到至少一条有效输出 `TurnContext` 为准（可通过 `added_turn_ids` 准确判断）。
 
 ### 用法
 

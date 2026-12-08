@@ -173,7 +173,7 @@ model = agent.cfg.provider.model
   - `api_key: str`：非空且不含控制字符的认证凭据；声明了 `field(repr=False)`，打印对象时不显示明文。
   - `models: tuple[ModelSpec, ...] = ()`：可选模型列表，传入列表自动冻结为元组。
 - **方法**
-  - `toJson() -> dict[str, JsonValue]`：导出包含 `name`、`api_format`、`gateway`、`api_key`、`models` 的自包含字典（与 `ModelSpec.toJson()` 对称）；持久化文件 `provider_config` 仍以 provider 名为外层键，不重复保存内层 `name`。
+  - `toJson() -> dict[str, JsonValue]`：导出包含 `name`、`api_format`、`gateway`、`api_key`、`models` 的自包含字典（与 `ModelSpec.toJson()` 对称）；HOME 配置和 Builder 蓝图中的 `provider_config` 都直接保存这种自包含对象的数组。
   - `fromJson(value: Mapping) -> ProviderSpec`（类方法）：严格校验字段并还原 `ProviderSpec`。
 - **构造校验**
   - `models` 内部无重名模型；每项的 `provider` 等于 `self.name`，`api_format` 等于 `self.api_format`。

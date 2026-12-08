@@ -11,7 +11,7 @@ import subprocess
 from threading import Event, Lock
 from time import monotonic
 
-from ..utils.config import AgentConfig, EnvConfig
+from ..utils.config import AgentConfig
 
 
 @dataclass(frozen=True)
@@ -51,11 +51,7 @@ class Execution:
         self._process_lock = Lock()
         self._closed = False
 
-    def _requireOpen(self):
-        if self._closed:
-            raise RuntimeError("Execution is closed")
-
-    def _command(self, argv, workspace, paths):
+    def buildCommand(self, argv, workspace, paths):
         if self.cfg.env.mode == "host":
             return list(argv)
         backend = shutil.which("bwrap")
@@ -88,21 +84,32 @@ class Execution:
             raise ValueError("stdin must be UTF-8 encodable") from error
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be finite and positive")
-        overrides = EnvConfig._normalizeEnvVals(env)
+        overrides = {} if env is None else env
+        if not isinstance(overrides, dict):
+            from collections.abc import Mapping
+            if not isinstance(overrides, Mapping):
+                raise ValueError("Environment must be a mapping")
+        overrides = dict(overrides)
+        for name, value in overrides.items():
+            if not isinstance(name, str) or not name or "=" in name or "\0" in name:
+                raise ValueError("Environment names must be nonempty and contain no '=' or NUL")
+            if not isinstance(value, str) or "\0" in value:
+                raise ValueError("Environment values must be strings without NUL")
         if any(callback is not None and not callable(callback) for callback in (on_stdout, on_stderr)):
             raise TypeError("stream callbacks must be callable")
         with self._process_lock:
-            self._requireOpen()
+            if self._closed:
+                raise RuntimeError("Execution is closed")
             if self._active_process is not None:
                 raise RuntimeError("Execution already has an active process")
             if self._cancel_requested.is_set():
                 return ExecutionResult("cancelled", None)
-            workspace = self.cfg.env.runtime_workspace
-            paths = self.cfg.env.runtime_paths
-            values = dict(self.cfg.env.runtime_env_vals())
+            workspace = self.cfg.env.workspace
+            paths = self.cfg.env.paths
+            values = dict(self.cfg.env.getEnv())
             values.update(overrides)
             try:
-                command = self._command(argv, workspace, paths)
+                command = self.buildCommand(argv, workspace, paths)
                 process = subprocess.Popen(command, cwd=workspace, env=values,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     start_new_session=True)
@@ -130,7 +137,7 @@ class Execution:
                 while selector.get_map() or process.poll() is None:
                     if deadline is not None and monotonic() >= deadline and status == "exited":
                         status = "timed_out"
-                        self._terminate(process)
+                        self.terminate(process)
                         deadline = None
                     wait = 0.1 if deadline is None else max(0, min(0.1, deadline - monotonic()))
                     for key, _ in selector.select(wait):
@@ -165,7 +172,7 @@ class Execution:
                                     status, error = "failed", str(exc)
                                     callbacks = {"stdout": None, "stderr": None}
                                     deadline = None
-                                    self._terminate(process)
+                                    self.terminate(process)
                 process.wait()
             with self._process_lock:
                 if self._cancel_requested.is_set() and status != "failed":
@@ -176,11 +183,11 @@ class Execution:
                 status, error = "failed", stderr.strip()
         except Exception as exc:
             status, error = "failed", str(exc)
-            self._terminate(process)
+            self.terminate(process)
             stdout = output["stdout"].decode("utf-8", errors="replace")
             stderr = output["stderr"].decode("utf-8", errors="replace")
         except BaseException:
-            self._terminate(process)
+            self.terminate(process)
             raise
         finally:
             for stream in (process.stdin, process.stdout, process.stderr):
@@ -192,7 +199,7 @@ class Execution:
         return ExecutionResult(status, process.returncode, stdout, stderr, error)
 
     @staticmethod
-    def _terminate(process):
+    def terminate(process):
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -210,14 +217,16 @@ class Execution:
 
     def cancel(self):
         with self._process_lock:
-            self._requireOpen()
+            if self._closed:
+                raise RuntimeError("Execution is closed")
             self._cancel_requested.set()
             if self._active_process is not None:
-                self._terminate(self._active_process)
+                self.terminate(self._active_process)
 
     def resetCancellation(self):
         with self._process_lock:
-            self._requireOpen()
+            if self._closed:
+                raise RuntimeError("Execution is closed")
             if self._active_process is not None:
                 raise RuntimeError("Cannot reset cancellation while a process is active")
             self._cancel_requested.clear()
@@ -238,4 +247,4 @@ class Execution:
             self._closed = True
             self._cancel_requested.set()
             if self._active_process is not None:
-                self._terminate(self._active_process)
+                self.terminate(self._active_process)

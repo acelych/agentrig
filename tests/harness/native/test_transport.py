@@ -8,11 +8,18 @@ import pytest
 
 from agentrig.exec.execution import Execution
 from agentrig.harness.native import NativeHarnessFactory
-from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
+from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
+from agentrig.utils.configbuilder import AgentConfigBuilder
 from agentrig.utils.context import AgentContext, Prompt
 from agentrig.utils.result import AgentResult
 
 pytestmark = pytest.mark.integration
+
+
+def nativeConfig(workspace, spec, model):
+    builder = AgentConfigBuilder().env.workspace(workspace)
+    builder.provider.providers([spec]).provider.model(model)
+    return builder.build()
 
 
 def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
@@ -34,17 +41,15 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    cfg = AgentConfig._create(harness=HarnessConfig("native"),
-        provider_config=ProviderConfig({"p": ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE,
-            f"http://127.0.0.1:{server.server_port}/v1", "secret")}),
-        env=EnvConfig(tmp_path, home=tmp_path / "home",
-                      home_contexts=tmp_path / "home" / "contexts",
-                      home_cache=tmp_path / "home" / "cache"),
-        model=ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high"))
+    spec = ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE,
+        f"http://127.0.0.1:{server.server_port}/v1", "secret")
+    model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high")
+    cfg = nativeConfig(tmp_path, spec, model)
+    harness = NativeHarnessFactory.createHarness(cfg)
     execution = Execution(cfg)
     try:
         context = AgentContext(turns=[Prompt("work")])
-        result = NativeHarnessFactory.createHarness(cfg).run(
+        result = harness.run(
             execution, context, AgentResult(), on_turn=context.turns.append,
         )
         assert result.status == "succeeded" and result.text == "done"
@@ -53,7 +58,9 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
         assert requests[0][3]["reasoning_effort"] == "high"
         assert context.turns[-1].content == "done"
     finally:
+        harness.close()
         execution.close()
+        cfg.close()
         server.shutdown()
         server.server_close()
         thread.join()
@@ -81,22 +88,22 @@ def test_real_worker_does_not_follow_redirects(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    cfg = AgentConfig._create(harness=HarnessConfig("native"),
-        provider_config=ProviderConfig({"p": ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE,
-            f"http://127.0.0.1:{server.server_port}/v1", "secret")}),
-        env=EnvConfig(tmp_path, home=tmp_path / "home",
-                      home_contexts=tmp_path / "home" / "contexts",
-                      home_cache=tmp_path / "home" / "cache"),
-        model=ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m"))
+    spec = ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE,
+        f"http://127.0.0.1:{server.server_port}/v1", "secret")
+    model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m")
+    cfg = nativeConfig(tmp_path, spec, model)
+    harness = NativeHarnessFactory.createHarness(cfg)
     execution = Execution(cfg)
     try:
-        result = NativeHarnessFactory.createHarness(cfg).run(
+        result = harness.run(
             execution, AgentContext(turns=[Prompt("work")]), AgentResult(),
         )
         assert result.status == "failed" and result.error
         assert requests == [("POST", "/v1/chat/completions", "Bearer secret")]
     finally:
+        harness.close()
         execution.close()
+        cfg.close()
         server.shutdown()
         server.server_close()
         thread.join()

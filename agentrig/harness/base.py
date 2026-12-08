@@ -129,17 +129,9 @@ class Harness(ABC):
         if not isinstance(serializer, HarnessSerializer):
             raise TypeError("Harness requires a HarnessSerializer")
         self.cfg = cfg
-        self._serializer = serializer
+        self.serializer = serializer
         self._run_lock = Lock()
-        self._state = HarnessState.READY
-
-    @property
-    def state(self) -> HarnessState:
-        return self._state
-
-    @property
-    def serializer(self) -> HarnessSerializer:
-        return self._serializer
+        self.state = HarnessState.READY
 
     def run(self, execution: Execution, context: AgentContext, result: AgentResult,
             on_turn: Callable[[TurnContext], None] | None = None) -> AgentResult:
@@ -152,13 +144,13 @@ class Harness(ABC):
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Harness is already running")
         try:
-            if self._state is not HarnessState.READY:
-                raise RuntimeError(f"Harness is {self._state.value}")
+            if self.state is not HarnessState.READY:
+                raise RuntimeError(f"Harness is {self.state.value}")
             context.validate()
-            self._state = HarnessState.RUNNING
+            self.state = HarnessState.RUNNING
             try:
                 try:
-                    product = self._serializer.serialize(context, self.cfg.env.runtime_workspace)
+                    product = self.serializer.serialize(context, self.cfg.env.workspace)
                     if not isinstance(product, HarnessContext):
                         raise TypeError("serialize must return a HarnessContext")
                 except NotImplementedError as error:
@@ -176,8 +168,8 @@ class Harness(ABC):
                     raise
             return result
         finally:
-            if self._state is HarnessState.RUNNING:
-                self._state = HarnessState.READY
+            if self.state is HarnessState.RUNNING:
+                self.state = HarnessState.READY
             self._run_lock.release()
 
     def tokenUsage(self, context: AgentContext, unit: str) -> int | None:
@@ -186,13 +178,13 @@ class Harness(ABC):
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Harness is already running")
         try:
-            if self._state is not HarnessState.READY:
-                raise RuntimeError(f"Harness is {self._state.value}")
+            if self.state is not HarnessState.READY:
+                raise RuntimeError(f"Harness is {self.state.value}")
             context.validate()
-            product = self._serializer.serialize(context, self.cfg.env.runtime_workspace)
+            product = self.serializer.serialize(context, self.cfg.env.workspace)
             if not isinstance(product, HarnessContext):
                 raise TypeError("serialize must return a HarnessContext")
-            return self._serializer.tokenUsage(product, unit)
+            return self.serializer.tokenUsage(product, unit)
         finally:
             self._run_lock.release()
 
@@ -200,10 +192,10 @@ class Harness(ABC):
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Cannot close a harness while it is running")
         try:
-            if self._state is HarnessState.CLOSED:
+            if self.state is HarnessState.CLOSED:
                 return
-            self._state = HarnessState.CLOSING
-            self._state = HarnessState.CLOSED
+            self.state = HarnessState.CLOSING
+            self.state = HarnessState.CLOSED
         finally:
             self._run_lock.release()
 

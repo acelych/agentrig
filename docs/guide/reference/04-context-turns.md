@@ -19,7 +19,7 @@
 
 #### 契约
 
-- **构造方法**：`AgentContext(*, persist: PersistContext | None = None, turns: Sequence[TurnContext] | None = None)`  
+- **构造方法**：`AgentContext(*, persist: PersistContext | None = None, turns: list[TurnContext] | None = None)`
   自动生成带毫秒时间戳前缀的唯一 `id`（格式 `"{unix_ms}-{uuid4_hex_6}"`），初始化 `revision = 0`、`persist`（默认空 `PersistContext()`）、`turns` 列表以及公开实例锁 `lock = Lock()`。
 - **属性**：`id: str`、`revision: int`、`persist: PersistContext`、`turns: list[TurnContext]`、`lock: threading.Lock`。
 - **分叉与拷贝**
@@ -31,9 +31,9 @@
   - `fromJson(value: Mapping) -> AgentContext`（类方法）：严格校验字段集合与每个轮次对象后还原。
 - **文件持久化**
   - `defaultDirectory() -> Path`（类方法）：返回当前 `EnvConfigBuilder.HOME_CONTEXTS`。
-  - `save(directory: str | Path | None = None) -> Path`：校验上下文，核对目标文件现有 `revision` 防止旧副本覆盖新版本，递增 `revision`，以目录 `0700`、文件 `0600`、`fsync` + `os.replace` 原子写入 `{id}.json`（拒绝符号链接目标），返回文件路径。
+  - `save(directory: str | Path | None = None) -> None`：校验上下文，核对目标文件现有 `revision` 防止旧副本覆盖新版本，递增 `revision`，以目录 `0700`、文件 `0600`、`fsync` + `os.replace` 原子写入 `{id}.json`（拒绝符号链接目标）。
   - `load(id: str, directory: str | Path | None = None) -> AgentContext`（类方法）：拒绝包含 `/`、`\`、`..` 的非法 ID，读取 `{id}.json` 并经 `fromJson()` 还原。
-  - `listContexts(directory: str | Path | None = None) -> list[str]`（类方法）：扫描目标目录下的 `*.json` 并按文件名排序返回 ID 列表；目录不存在时返回空列表。
+  - `listContexts(directory: str | Path | None = None) -> list[str]`（类方法）：扫描目标目录下的 `*.json` 并按文件名排序返回可读上下文 ID 列表；目录不存在时返回空列表。
 
 #### 为什么这样设计
 
@@ -46,7 +46,7 @@ from agentrig import AgentContext, PersistContext, SystemContext
 
 ctx = AgentContext(persist=PersistContext(system=SystemContext(meta="仅使用标准库。")))
 branch = ctx.fork()  # 新 id、revision=0、独立 lock，与 ctx 互不影响
-path = ctx.save()
+ctx.save()
 restored = AgentContext.load(ctx.id)
 ```
 
@@ -102,8 +102,8 @@ persist = PersistContext(
   - `skills: dict[str, tuple[str, Path]]`：已登记的技能目录，映射 `技能名 -> (简短说明, 技能文件路径)`。
 - **方法**
   - `validate()`、`toJson()`、`fromJson(value)`（类方法）。
-  - `path(value: str | Path) -> Path`（静态方法）：共用的非空路径规范化辅助方法。
-  - `validateKeys(value: Mapping, keys: set[str]) -> None`（静态方法）：共用的严格 JSON 字段集合校验辅助方法。
+  - `path(value: str | Path) -> Path`（静态方法）：共用的路径类型校验与 `Path` 转换辅助方法。
+  - `validateKeys(value: Mapping, keys: Iterable[str]) -> None`（静态方法）：共用的严格 JSON 字段集合校验辅助方法。
 
 #### 为什么这样设计
 
@@ -133,7 +133,7 @@ system = SystemContext(
 
 #### 契约
 
-- **构造方法**：`ProjectContext(texts: Sequence[str] | None = None, files: Sequence[str | Path] | None = None)`  
+- **构造方法**：`ProjectContext(texts: list[str] | None = None, files: list[str | Path] | None = None)`
   `texts` 与 `files` 默认均为空列表 `[]`，不替调用方隐式添加 `AGENTS.md` 或 `CLAUDE.md`。
 - **属性**：`texts: list[str]`、`files: list[Path]`。
 - **方法**：`validate()`、`toJson()`、`fromJson(value)`（类方法）。
@@ -206,10 +206,10 @@ def renderTurn(turn: TurnContext) -> None:
 
 #### 契约
 
-- **构造方法**：`Prompt(content: str, files: Sequence[str | Path] | None = None, skills: Sequence[str] | None = None, *, id: str | None = None)`。
+- **构造方法**：`Prompt(content: str, files: Sequence[str | Path] | None = None, skills: list[str] | None = None, *, id: str | None = None)`。
 - **属性**：`content: str`、`files: list[Path]`、`skills: list[str]`。
 - **方法**
-  - `fromInput(value: Prompt | str | tuple) -> Prompt`（类方法）：将字符串、`(content, files)`、`(content, files, skills)` 或 `Prompt` 实例统一规范化为校验通过的 `Prompt`。
+  - `fromInput(value: Prompt | str | tuple) -> Prompt`（静态方法）：将字符串、`(content, files)`、`(content, files, skills)` 或 `Prompt` 实例统一规范化为校验通过的 `Prompt`。
   - `validate()`、`toJson()`、`fromJson(value)`。
 
 #### 为什么这样设计
@@ -240,7 +240,7 @@ p = Prompt("核对接口变更", files=[Path("docs/AGENT.md")], skills=["api-rev
 - **`ReasoningState(str, Enum)`**：`FULL = "full"`（完整思考正文）、`SUMMARY = "summary"`（摘要）、`UNAVAILABLE = "unavailable"`（存在思考步骤但未提供明文）。
 - **`Reasoning(state: ReasoningState | str, content: str | None = None, *, id: str | None = None)`**
   - 属性：`state: ReasoningState`、`content: str | None`。
-  - 校验规则：`state is UNAVAILABLE` 时 `content` 必须为 `None`；`state` 为 `FULL` 或 `SUMMARY` 时 `content` 必须为非空字符串。
+  - 校验规则：`state` 必须为有效 `ReasoningState`，`content` 必须为 `str` 或 `None`（部分产品如 `Native` 与 `OpenCode` 在投影时进一步要求 `FULL` 且 `content` 非 `None`）。
   - 方法：`validate()`、`toJson()`、`fromJson(value)`。
 
 #### 为什么这样设计
@@ -269,7 +269,7 @@ r2 = Reasoning(ReasoningState.UNAVAILABLE)
 #### 契约
 
 - **构造方法**：`Answer(content: str, *, id: str | None = None)`。
-- **属性**：`content: str`（必须非空）。
+- **属性**：`content: str`。
 - **方法**：`validate()`、`toJson()`、`fromJson(value)`。
 
 #### 为什么这样设计
@@ -284,7 +284,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 #### 明确不做什么
 
-- 不允许构造空内容 `Answer("")`，模型未返回有效文本时不应伪造空答复。
+- 不混入推理文本或工具执行轨迹；具体产品运行时（如 `NativeHarness`）在无工具调用时会拒绝空最终答复，不伪造空结果。
 
 ---
 
@@ -304,7 +304,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 - **`ToolCall(call_id: str, status: ToolStatus | str, error: str | None = None, *, id: str | None = None)`**
   - 属性：`call_id: str`（非空关联 ID）、`status: ToolStatus`、`error: str | None`。
   - 静态方法：`validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点、非字符串键及非 JSON 对象），供 `GrepToolCall` 与 `CustomToolCall` 共用。
-  - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；`FAILED` 或 `REJECTED` 时必须给出非空 `error`。
+  - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；当 `error` 不为 `None` 时必须为非空字符串。
 
 #### 为什么这样设计
 
@@ -321,57 +321,57 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 以下 9 个具体子类均继承 `ToolCall`，均支持关键字参数 `*, id: str | None = None`，并实现 `validate()`、`toJson()` 与 `fromJson()`。
 
 #### 12. `ReadToolCall`
-- **JSON type**：`"read_tool_call"`
+- **JSON type**：`"read"`
 - **签名**：`ReadToolCall(call_id, status, path, content, truncated, offset=None, limit=None, error=None, *, id=None)`
-- **专属字段**：`path: Path`、`content: str`、`truncated: bool`（严格 `bool`）、`offset: int | None`（若提供须 `>= 1`）、`limit: int | None`（若提供须 `>= 1`）。
+- **专属字段**：`path: Path`、`content: str`、`truncated: bool`（严格 `bool`）、`offset: int | None`（若提供须为非负整数 `>= 0`）、`limit: int | None`（若提供须为非负整数 `>= 0`）。
 - **设计目的**：完整记录一次读文件的路径、行范围与截断状态，回放时能清楚看到模型实际读了哪一段。
 
 #### 13. `WriteToolCall`
-- **JSON type**：`"write_tool_call"`
+- **JSON type**：`"write"`
 - **签名**：`WriteToolCall(call_id, status, path, content, existed=None, output="", error=None, *, id=None)`
 - **专属字段**：`path: Path`、`content: str`、`existed: bool | None`（写入前文件是否已存在）、`output: str`。
 - **设计目的**：通过 `existed` 区分新建文件与覆盖既有文件。
 
 #### 14. `EditToolCall`
-- **JSON type**：`"edit_tool_call"`
+- **JSON type**：`"edit"`
 - **签名**：`EditToolCall(call_id, status, path, line, before, after, error=None, *, id=None)`
 - **专属字段**：`path: Path`、`line: int`（严格 `int` 且 `>= 1`）、`before: str`、`after: str`。
 - **设计目的**：用结构化行号和前后片段保留局部替换记录，方便变更审阅。
 
 #### 15. `GrepToolCall`
-- **JSON type**：`"grep_tool_call"`
+- **JSON type**：`"grep"`
 - **签名**：`GrepToolCall(call_id, status, pattern, matches, truncated, path=None, include=None, error=None, *, id=None)`
-- **专属字段**：`pattern: str`（非空）、`matches: tuple[str, ...]`、`truncated: bool`、`path: Path | None`、`include: str | None`。
-- **设计目的**：结构化记录按内容检索的条件、命中行和截断状态。
+- **专属字段**：`pattern: str`、`matches: tuple[Mapping[str, JsonValue], ...]`（构造时接受 `list`/`tuple` 并深拷贝冻结为元组，复用 `ToolCall.validateJsonValue` 校验）、`truncated: bool`、`path: Path | None`、`include: str | None`。
+- **设计目的**：结构化记录按内容检索的条件、命中条目和截断状态。
 
 #### 16. `GlobToolCall`
-- **JSON type**：`"glob_tool_call"`
+- **JSON type**：`"glob"`
 - **签名**：`GlobToolCall(call_id, status, pattern, path=None, matches=(), truncated=False, error=None, *, id=None)`
-- **专属字段**：`pattern: str`（非空）、`path: Path | None`、`matches: tuple[Path, ...]`、`truncated: bool`。
+- **专属字段**：`pattern: str`、`path: Path | None`、`matches: tuple[Path, ...]`、`truncated: bool`。
 - **设计目的**：将按文件名通配查找与按内容搜索分开，结果保持强类型 `Path`。
 
 #### 17. `WebFetchToolCall`
-- **JSON type**：`"web_fetch_tool_call"`
+- **JSON type**：`"webfetch"`
 - **签名**：`WebFetchToolCall(call_id, status, url, format=None, content="", content_type=None, truncated=False, error=None, *, id=None)`
-- **专属字段**：`url: str`（非空）、`format: str | None`、`content: str`、`content_type: str | None`、`truncated: bool`。
+- **专属字段**：`url: str`、`format: str | None`、`content: str`、`content_type: str | None`、`truncated: bool`。
 - **设计目的**：保留外部网页抓取的来源 URL、请求格式、响应类型和截断状态。
 
 #### 18. `SubagentToolCall`
-- **JSON type**：`"subagent_tool_call"`
+- **JSON type**：`"subagent"`
 - **签名**：`SubagentToolCall(call_id, status, agent_type, description, prompt, output="", task_id=None, error=None, *, id=None)`
-- **专属字段**：`agent_type: str`（非空）、`description: str`（非空）、`prompt: str`、`output: str`、`task_id: str | None`。
+- **专属字段**：`agent_type: str`、`description: str`、`prompt: str`、`output: str`、`task_id: str | None`。
 - **设计目的**：当 OpenCode 等产品内部委派子代理时，把委派指令和汇总结果留在主历史中，不变成黑盒。
 
 #### 19. `BashToolCall`
-- **JSON type**：`"bash_tool_call"`
+- **JSON type**：`"bash"`
 - **签名**：`BashToolCall(call_id, status, command, stdout, stderr, workdir=None, input=None, exit_code=None, error=None, *, id=None)`
-- **专属字段**：`command: str`（非空）、`stdout: str`、`stderr: str`、`workdir: Path | None`、`input: str | None`（无标准输入时规范值为 `None`）、`exit_code: int | None`（严格 `int`）。
+- **专属字段**：`command: str`、`stdout: str`、`stderr: str`、`workdir: Path | None`、`input: str | None`（无标准输入时规范值为 `None`）、`exit_code: int | None`（严格 `int`）。
 - **设计目的**：标准命令执行记录，同时也是 `NativeHarness` 内置工具 `run_command` 对应的轮次类型。
 
 #### 20. `CustomToolCall`
-- **入口**：`from agentrig import CustomToolCall`（JSON `"type"` 为 `"custom_tool_call"`）
+- **入口**：`from agentrig import CustomToolCall`（JSON `"type"` 为 `"custom"`）
 - **签名**：`CustomToolCall(call_id, status, harness_name, name, request, response, error=None, *, id=None)`
-- **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: JsonValue`、`response: JsonValue`（复用基类 `ToolCall.validateJsonValue` 校验）。
+- **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: Mapping[str, JsonValue]`、`response: Mapping[str, JsonValue]`（必须为 JSON 对象并复用基类 `ToolCall.validateJsonValue` 校验）。
 - **为什么这样设计**：遇到某家产品私有工具或 MCP 工具时，硬塞进上述 8 个标准类型会扭曲含义，直接丢弃又会损失历史。`CustomToolCall` 带 `harness_name` 命名空间和严格 JSON 校验，在不污染标准工具集的前提下保留完整原始输入输出。
 - **明确不做什么**：不应用来替代本可归入 8 个标准 `ToolCall` 的常见操作，也不接受不可序列化的 Python 对象。
 

@@ -1,6 +1,7 @@
 """Product-specific, stateless context projection contracts."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 
 from ..utils.context import AgentContext, TurnContext
@@ -30,13 +31,27 @@ class HarnessSerializer(ABC):
         raise NotImplementedError
 
     @staticmethod
-    def _file(path: Path, workspace: Path, optional: bool = False) -> str | None:
+    def _readFile(path: Path, workspace: Path) -> str:
         source = path if path.is_absolute() else workspace / path
-        if optional and not source.exists():
-            return None
         if not source.is_file():
             raise ValueError(f"Context file is missing or not a regular file: {path}")
         try:
             return source.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             raise ValueError(f"Context file is not readable UTF-8: {path}") from None
+
+    @staticmethod
+    def _resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]:
+        if not isinstance(skills, Mapping):
+            raise ValueError("skills must be a mapping")
+        selected = list(skills) if names is None else list(names)
+        resolved = []
+        for name in selected:
+            if name not in skills:
+                raise ValueError(f"Unregistered skill: {name}")
+            cue, path = skills[name]
+            source = path if path.is_absolute() else workspace / path
+            if not source.exists() or not (source.is_file() or source.is_dir()):
+                raise ValueError(f"Skill path is missing or invalid: {path}")
+            resolved.append({"name": name, "cue": cue, "path": str(source)})
+        return resolved

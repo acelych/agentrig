@@ -32,9 +32,16 @@
     先调用 `validate()`。在 `"sandbox"` 模式下向 `Factory.getRequiredPaths(env_vals, home_cache)` 请求产品依赖路径，检查权限和所有权冲突，在 `home_cache` 下预创建全部 `owned=True` 的非符号链接独占目录，冻结当前 `HOME` 三个常量与生效运行态进 `EnvConfig`，解析选定 `ProviderConfig(spec, model)`，克隆当前蓝图快照挂入 `AgentConfig.builder`，最终返回 `AgentConfig`。中途任意一步失败时，已创建的独占目录会立即回滚删除。
   - `save(path: str | Path) -> None`  
     将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。
+  - `writeHomeConfig() -> None`
+    将当前 Builder 的 provider 与默认 Harness／模型／选项原子写入 `EnvConfigBuilder.HOME / "config.json"`；配置脚本复用此入口，不自行拼装 HOME 配置。
+- **静态方法**
+  - `parseJsonFile(path: str | Path) -> JsonValue`／`writeJsonFile(path, value) -> None`
+    公开静态严格 JSON 文件入口；读取拒绝重复键、非标准常量和非普通文件，写入使用 UTF-8、`0600` 与单文件原子替换。
 - **类方法**
+  - `readHomeConfig() -> AgentConfigBuilder`
+    读取并校验 `EnvConfigBuilder.HOME / "config.json"`，恢复其中的 provider 与默认 Harness／模型／选项。
   - `default() -> AgentConfigBuilder`  
-    无参数。读取 `EnvConfigBuilder.HOME / "config.json"`，加载全局的供应商列表（`provider_config`）、默认 Harness（`default_harness`）、默认模型（`default_model`）和默认 Harness 选项（`default_options`）。文件缺失或内容非法时直接报错，不静默回退为空白配置。
+    无参数。委托 `readHomeConfig()` 加载全局的供应商列表（`provider_config`）、默认 Harness（`default_harness`）、默认模型（`default_model`）和默认 Harness 选项（`default_options`）。文件缺失或内容非法时直接报错，不静默回退为空白配置。
   - `getProviderList() -> list[ProviderSpec]`  
     无参数。只读取 `EnvConfigBuilder.HOME / "config.json"` 中的 `provider_config` 并返回 `ProviderSpec` 列表，不受全局 `default_*` 字段是否损坏的影响。
   - `load(path: str | Path) -> AgentConfigBuilder`  
@@ -87,9 +94,9 @@ with Agent(review_builder) as agent:
   - `HOME_CACHE: Path`：默认产品缓存根目录，恒等于 `HOME / "cache"`。
 - **类方法**
   - `home(value: str | Path = _UNSET) -> Path`  
-    不传参时返回当前 `HOME`。传入非空路径时展开 `~` 并同步更新 `HOME`、`HOME_CONTEXTS` 和 `HOME_CACHE`，返回新的 `HOME`。如果只改其中一个常量破坏了三者关系，`validate()` 和 `build()` 会直接报错。
-- **只读属性**
-  - `root -> AgentConfigBuilder`：返回所属根构建器。
+    不传参时返回当前 `HOME`。传入非空路径时原样保存为 `Path`（不做隐式 `~` 展开）并同步更新 `HOME`、`HOME_CONTEXTS` 和 `HOME_CACHE`，返回新的 `HOME`。如果只改其中一个常量破坏了三者关系，`validate()` 和 `build()` 会直接报错。
+- **公开字段**
+  - `root: AgentConfigBuilder`：所属根构建器。
 - **实例方法**（不传参读取当前值，传参写入并返回 `root`）
   - `workspace(value: str | Path | None = _UNSET) -> Path | None | AgentConfigBuilder`  
     设置工作区路径。设为 `None` 表示由构建期自动创建临时工作区并在关闭时删除。
@@ -143,8 +150,8 @@ builder = (
 - **公开字段**
   - `root: AgentConfigBuilder`：所属根构建器。
 - **实例方法**
-  - `providers(value: Mapping[str, ProviderSpec] | Sequence[ProviderSpec] | None = _UNSET) -> dict[str, ProviderSpec] | AgentConfigBuilder`  
-    不传参时返回 `{name: ProviderSpec}` 字典副本；传参时校验名称与重复性后整体替换，返回 `root`；传 `None` 清空。
+  - `providers(value: Mapping[str, ProviderSpec] | Sequence[ProviderSpec] = _UNSET) -> dict[str, ProviderSpec] | AgentConfigBuilder`
+    不传参时返回 `{name: ProviderSpec}` 字典副本；传参时校验名称与重复性后整体替换，返回 `root`（传空字典 `{}` 或空序列 `[]` 清空，传 `None` 抛出 `ValueError`）。
   - `model(value: ModelSpec | None = _UNSET) -> ModelSpec | None | AgentConfigBuilder`  
     不传参时返回当前 `ModelSpec | None`；传参时校验类型并写入，返回 `root`。
 - **静态方法**
@@ -193,13 +200,13 @@ if models and ProviderConfigBuilder.verified(spec, models[0]):
 
 `HarnessConfigBuilder` 负责选择执行产品、写入产品专属 JSON 选项，以及从本机产品导入默认配置。
 
-- **只读属性**
-  - `root -> AgentConfigBuilder`：返回所属根构建器。
+- **公开字段**
+  - `root: AgentConfigBuilder`：所属根构建器。
 - **实例方法**
   - `name(value: str | type[HarnessFactory] = _UNSET) -> str | AgentConfigBuilder`  
     只规定最终启动哪一个 Harness 以及配置由哪一家工厂校验；新建 `AgentConfigBuilder()` 时初始值为 `"native"`。不传参时返回当前产品名称字符串；传入 `HarnessFactory` 子类时提取 `Factory.name`，传入字符串时要求非空且首尾无空白。**当有效产品名发生变化时，自动清空已设置的 `options`**。
-  - `options(value: Mapping[str, JsonValue] | None = _UNSET) -> dict[str, JsonValue] | AgentConfigBuilder`  
-    不传参时返回选项的深拷贝；传参时校验键为 `str`、值为严格 JSON 值（禁止 `NaN`/`Infinity`），替换后返回 `root`。
+  - `options(value: Mapping[str, JsonValue] = _UNSET) -> dict[str, JsonValue] | AgentConfigBuilder`
+    不传参时返回选项的深拷贝；传参时校验键为 `str`、值为严格 JSON 值（禁止 `NaN`/`Infinity` 与 `None`），替换后返回 `root`（传 `{}` 清空）。
   - `default(target: str | type[HarnessFactory] | None = None) -> AgentConfigBuilder`  
     在设定目标产品名称的同时，载入该产品的默认配置。`target` 省略时沿用构建器当前的 `harness.name()`（空白构建器默认为 `"native"`），随后调用目标工厂的 `default(candidate)`。操作在临时副本上执行：如果工厂试图改动 `env` 下的任何字段、未将 `harness.name` 设为自身名称，或中途报错，原 `builder` 保持不变；校验通过后才原子覆盖 `provider.providers`、`provider.model`、`harness.name` 与 `harness.options`，并返回 `root`。
   - `resolveFactory(target: str | type[HarnessFactory] | None = None) -> type[HarnessFactory]`  

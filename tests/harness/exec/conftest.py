@@ -2,7 +2,8 @@
 
 import pytest
 
-from agentrig.utils.config import AgentConfig, EnvConfig
+from agentrig.utils.config import AgentConfig, EnvConfig, HarnessConfig, ProviderConfig
+from agentrig.utils.configbuilder import AgentConfigBuilder
 
 
 @pytest.fixture
@@ -11,5 +12,7 @@ def config():
         home = workspace / "home"
         env = EnvConfig(workspace, paths, env_vals, mode, home=home,
                         home_contexts=home / "contexts", home_cache=home / "cache")
-        return AgentConfig._create(harness=None, provider_config=None, env=env, model=None)
+        builder = AgentConfigBuilder().harness.name("test")
+        builder.env.workspace(workspace).env.paths(paths).env.env_vals({} if env_vals is None else env_vals).env.mode(mode)
+        return AgentConfig(harness=HarnessConfig("test"), provider=ProviderConfig(), env=env, builder=builder)
     return create

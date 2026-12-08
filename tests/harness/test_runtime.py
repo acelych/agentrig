@@ -8,6 +8,7 @@ from agentrig.exec.execution import Execution
 from agentrig.harness.base import Harness, HarnessState
 from agentrig.harness.serializer import HarnessContext, HarnessSerializer
 from agentrig.utils.config import AgentConfig, EnvConfig, HarnessConfig, ProviderConfig
+from agentrig.utils.configbuilder import AgentConfigBuilder
 from agentrig.utils.context import AgentContext, Answer
 from agentrig.utils.result import AgentResult
 
@@ -58,8 +59,8 @@ def setup(tmp_path):
     home = tmp_path / "home"
     env = EnvConfig(tmp_path, home=home, home_contexts=home / "contexts",
                     home_cache=home / "cache")
-    cfg = AgentConfig._create(harness=HarnessConfig("test"),
-                              provider_config=ProviderConfig(), env=env, model=None)
+    builder = AgentConfigBuilder().harness.name("test").env.workspace(tmp_path)
+    cfg = AgentConfig(harness=HarnessConfig("test"), provider=ProviderConfig(), env=env, builder=builder)
     return cfg, Execution(cfg), AgentContext()
 
 
@@ -67,7 +68,7 @@ def setup(tmp_path):
 def test_shared_result_and_deserialize_all_terminal_states(setup, status):
     cfg, execution, context = setup
     def action(execution, product, result):
-        assert product.workspace == cfg.env.runtime_workspace
+        assert product.workspace == cfg.env.workspace
         product.added.append(Answer("partial"))
         result.appendText("output")
         if status == "failed":
@@ -134,7 +135,7 @@ def test_unsupported_projection_and_token_usage(setup):
     class UnsupportedSerializer(ProductSerializer):
         def serialize(self, context, workspace):
             raise NotImplementedError("cannot represent turn")
-    harness._serializer = UnsupportedSerializer()
+    harness.serializer = UnsupportedSerializer()
     result = harness.run(execution, context, AgentResult())
     assert result.status == "unsupported" and result.error
 
@@ -151,7 +152,7 @@ def test_uninterpretable_product_output_never_becomes_unsupported(setup, initial
         else:
             getattr(result, "mark" + initial.capitalize())()
     harness = ProductHarness(cfg, action)
-    harness._serializer = UnreadableSerializer()
+    harness.serializer = UnreadableSerializer()
     result = harness.run(execution, context, AgentResult())
     assert result.status == expected
     if initial == "failed":

@@ -200,14 +200,14 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`name`**：`"opencode"`。
 - **类常量与定位／权限解析方法**
   - `VERSION_PATTERN`：匹配 `opencode --version` 的语义化版本正则 `v?(\d+)\.(\d+)\.(\d+)`。
-  - `executable(env_vals=None) -> Path | None`（静态方法）：按给定环境的 `PATH` 解析 `opencode` 可执行文件路径。
-  - `resolvePermissions(value, allow_ask=False, default_deny=False) -> object`（类方法）：递归校验并解析 OpenCode 非交互权限策略；导入默认配置时可将 `"ask"` 告警降级为 `"deny"`，运行期覆盖配置时自动补齐 `"*": "deny"` 兜底。
+  - `executable(env_vals: Mapping[str, str]) -> Path | None`（静态方法）：按给定环境的 `PATH` 解析 `opencode` 可执行文件路径。
+  - `resolvePermissions(value, *, allow_ask=False, default_deny=False) -> object`（类方法）：递归校验并解析 OpenCode 非交互权限策略；导入默认配置时可将 `"ask"` 告警降级为 `"deny"`，运行期覆盖配置时自动补齐 `"*": "deny"` 兜底。
 - **支持的 `harness.options`**
   - `agent: str`：可选 OpenCode agent 名称，默认 `"build"`；
   - `promptMode: "append" | "replace"`：系统提示词注入方式，默认 `"append"`；
   - `permissions: "allow" | "deny" | Mapping[str, ...]`：非交互权限策略，默认 `"deny"`；`validate()` 严格拒绝 `"ask"`，不静默继承宿主交互权限。
 - **`default(builder)`**：只依据宿主机 `os.environ` 按 `OPENCODE_CONFIG`、`XDG_CONFIG_HOME/opencode/opencode.json`、`HOME/.config/opencode/opencode.json` 顺序读取本机配置（不消费 `builder.env.env_vals()`）；把其中出现的 `"ask"` 权限降级为 `"deny"` 并发出告警；清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型（调用无参 `getProvidedModelList()` 匹配，`sandbox` 模式下跳过调用外部 `opencode`）与 `options`。
-- **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射，以及选定 `model.effort` 是否属于 OpenCode 支持的档位集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`）。
+- **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射；当显式配置了 `providers` 时，要求选定 `model.effort` 属于 OpenCode overlay 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），未配置 `providers` 时由 OpenCode 按原生目录结合 `--variant` 解析。
 - **`getRequiredPaths(env_vals, home_cache)`**：返回 `getPosixRuntimePaths(executable)` 加上一个位于 `home_cache / "opencode" / "agent-<uuid>"` 的 `RequiredPath(..., writable=True, owned=True)` 独占子目录，用于承载该实例隔离的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。
 - **`createHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
 

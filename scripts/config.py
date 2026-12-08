@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -105,20 +104,11 @@ def sanitize_document(doc: dict | None) -> dict | None:
         return None
     copy = deepcopy(doc)
     providers = copy.get("provider_config")
-    if isinstance(providers, dict):
-        for entry in providers.values():
+    if isinstance(providers, list):
+        for entry in providers:
             if isinstance(entry, dict) and isinstance(entry.get("api_key"), str):
                 entry["api_key"] = mask_secret(entry["api_key"])
     return copy
-
-
-def provider_spec_to_json(spec: ProviderSpec) -> dict:
-    return {
-        "api_format": spec.api_format.value,
-        "gateway": spec.gateway,
-        "api_key": spec.api_key,
-        "models": [model.toJson() for model in spec.models],
-    }
 
 
 def parse_positive_int(raw: str, label: str) -> int | None:
@@ -151,40 +141,13 @@ class ConfigManager:
         self.directory = EnvConfigBuilder.home(root) if root is not None else EnvConfigBuilder.home()
         self.config_file = self.directory / "config.json"
 
-    def _load_builder(self) -> AgentConfigBuilder:
-        return AgentConfigBuilder.default()
-
-    def _write_document(self, document: dict) -> None:
-        if self.config_file.is_symlink() or self.config_file.is_dir():
-            raise ValueError(f"Configuration path must be a regular file: {self.config_file}")
-        data = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.directory, 0o700)
-        descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=self.directory)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.config_file)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-
     def load(self) -> tuple[AgentConfigBuilder | None, dict | None, str | None]:
         """Return (builder, display document, load_error)."""
         if not self.config_file.exists() and not self.config_file.is_symlink():
             return None, None, None
         try:
-            builder = self._load_builder()
-            model = builder.model()
-            doc = {
-                "provider_config": {name: provider_spec_to_json(spec) for name, spec in builder.provider.providers().items()},
-                "default_harness": builder.harness.name(),
-                "default_model": None if model is None else model.toJson(),
-                "default_options": builder.harness.options(),
-            }
+            builder = AgentConfigBuilder.readHomeConfig()
+            doc = AgentConfigBuilder.parseJsonFile(self.config_file)
             return builder, sanitize_document(doc), None
         except Exception as error:
             return None, None, str(error)
@@ -201,29 +164,18 @@ class ConfigManager:
                     if entry is None:
                         providers.pop(name, None)
                     else:
-                        providers[name] = ProviderSpec(
-                            name, entry["api_format"], entry["gateway"], entry["api_key"],
-                            tuple(ModelSpec.fromJson(model) for model in entry["models"]),
-                        )
+                        if not isinstance(entry, ProviderSpec) or entry.name != name:
+                            raise ValueError("provider patch must contain matching ProviderSpec values")
+                        providers[name] = entry
                 candidate.provider.providers(providers)
             if "default_harness" in patch:
                 candidate.harness.name(patch["default_harness"] or "native")
             if "default_model" in patch:
                 value = patch["default_model"]
-                candidate.model(None if value is None else ModelSpec.fromJson(value))
+                candidate.provider.model(value)
             if "default_options" in patch:
                 candidate.harness.options(patch["default_options"] or {})
-            model = candidate.model()
-            document = {
-                "provider_config": {
-                    name: provider_spec_to_json(spec)
-                    for name, spec in candidate.provider.providers().items()
-                },
-                "default_harness": candidate.harness.name(),
-                "default_model": None if model is None else model.toJson(),
-                "default_options": candidate.harness.options(),
-            }
-            self._write_document(document)
+            candidate.writeHomeConfig()
             action = "created" if builder is None else "saved"
             status_ok(f"{action} {self.config_file}")
             return candidate
@@ -265,12 +217,12 @@ class ConfigManager:
             else THEME.muted("0")
         )
 
-        harness_text = THEME.accent(doc["default_harness"])
+        harness_text = THEME.accent(builder.harness.name())
 
-        model = builder.model()
+        model = builder.provider.model()
         model_text = THEME.ok(model.format()) if model is not None else THEME.muted("none")
 
-        opts_text = json.dumps(doc["default_options"], ensure_ascii=False)
+        opts_text = json.dumps(builder.harness.options(), ensure_ascii=False)
 
         render_panel(
             "AgentRig Config",
@@ -370,7 +322,7 @@ class ConfigManager:
             status_err(str(error))
             return
 
-        self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(spec)}})
+        self.apply_patch(builder, {"provider_config": {name: spec}})
 
     def flow_provider_detail(self, name: str) -> None:
         while True:
@@ -473,8 +425,8 @@ class ConfigManager:
             status_err(str(error))
             return
 
-        patch: dict = {"provider_config": {name: provider_spec_to_json(new_spec)}}
-        current_default = builder.model()
+        patch: dict = {"provider_config": {name: new_spec}}
+        current_default = builder.provider.model()
         if (
             current_default is not None
             and current_default.provider == name
@@ -489,7 +441,7 @@ class ConfigManager:
                 effort=current_default.effort,
                 context_window=current_default.context_window,
                 max_tokens=current_default.max_tokens,
-            ).toJson()
+            )
 
         self.apply_patch(builder, patch)
 
@@ -554,13 +506,13 @@ class ConfigManager:
                     status_info("no new models or efforts to update")
                     continue
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, tuple(merged))
-                self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
+                self.apply_patch(builder, {"provider_config": {name: new_spec}})
             elif choice == "add":
                 model = self._prompt_model_spec(name, spec.api_format, existing_names={m.name for m in spec.models})
                 if model is None:
                     continue
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, (*spec.models, model))
-                self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
+                self.apply_patch(builder, {"provider_config": {name: new_spec}})
             elif choice == "edit":
                 picked = select_one(
                     "Select model to edit",
@@ -574,7 +526,7 @@ class ConfigManager:
                     continue
                 updated_models = tuple(edited if m.name == picked.name else m for m in spec.models)
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, updated_models)
-                self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
+                self.apply_patch(builder, {"provider_config": {name: new_spec}})
             elif choice == "remove":
                 to_remove = select_many(
                     "Select models to remove",
@@ -585,7 +537,7 @@ class ConfigManager:
                 remove_set = set(to_remove)
                 kept = tuple(m for m in spec.models if m.name not in remove_set)
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, kept)
-                self.apply_patch(builder, {"provider_config": {name: provider_spec_to_json(new_spec)}})
+                self.apply_patch(builder, {"provider_config": {name: new_spec}})
 
     def _prompt_model_spec(
         self,
@@ -710,7 +662,7 @@ class ConfigManager:
             status_warn(f"provider reachable, but model '{target_model.name}' was not found on remote /models")
 
     def _delete_provider(self, builder: AgentConfigBuilder, name: str) -> bool:
-        current_default = builder.model()
+        current_default = builder.provider.model()
         patch: dict = {"provider_config": {name: None}}
         if current_default is not None and current_default.provider == name:
             status_warn(f"default_model ({current_default.format()}) currently references provider '{name}'")
@@ -733,9 +685,9 @@ class ConfigManager:
                 return
 
             effective_harness = builder.harness.name() if builder else "native"
-            model = builder.model() if builder else None
+            model = builder.provider.model() if builder else None
             harness_text = effective_harness if builder else THEME.muted("null (native)")
-            options_text = json.dumps(doc["default_options"], ensure_ascii=False) if doc is not None else THEME.muted("null")
+            options_text = json.dumps(builder.harness.options(), ensure_ascii=False) if builder else THEME.muted("null")
 
             render_panel(
                 "Global Defaults",
@@ -887,7 +839,7 @@ class ConfigManager:
                 return
             chosen = chosen.selectEffort(None if effort_choice == "__none__" else str(effort_choice))
 
-        self.apply_patch(builder, {"default_model": chosen.toJson()})
+        self.apply_patch(builder, {"default_model": chosen})
 
     def _set_default_options(self, builder: AgentConfigBuilder | None, doc: dict | None) -> None:
         active = builder or AgentConfigBuilder()
@@ -933,7 +885,7 @@ class ConfigManager:
             return 1
         status_ok(
             f"configuration is valid (harness={builder.harness.name()}, "
-            f"model={builder.model().format() if builder.model() else 'none'})"
+            f"model={builder.provider.model().format() if builder.provider.model() else 'none'})"
         )
         return 0
 

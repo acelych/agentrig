@@ -39,7 +39,7 @@ class Product(Harness):
         if Product.gate:
             Product.started.set()
             Product.gate.wait(5)
-        context.turns.append(Answer(self.cfg.env.runtime_env_vals().get("TEST_VALUE", "")))
+        context.turns.append(Answer(self.cfg.env.getEnv().get("TEST_VALUE", "")))
         for turn in self.serializer.deserialize(context):
             if on_turn is not None:
                 on_turn(turn)
@@ -184,15 +184,43 @@ def test_pre_execution_serialize_failure_does_not_mutate_context(agent, monkeypa
     assert failed.added_turn_ids == ()
     assert context.turns == [existing]
 
-    # Once serialize succeeds and _run starts, a mid-run failure with 0 turns still records the prompt.
+    # A run that produces no turn leaves both the failed request and error out of reusable history.
     monkeypatch.undo()
     def fail_in_run(execution, product, result, on_turn=None):
         raise RuntimeError("network down")
     monkeypatch.setattr(agent._harness, "_run", fail_in_run)
     mid_run_fail = agent.run(context, "after validate")
     assert mid_run_fail.status == "failed"
-    assert [turn.content for turn in context.turns] == ["old", "after validate"]
-    assert mid_run_fail.added_turn_ids == (context.turns[-1].id,)
+    assert context.turns == [existing]
+    assert mid_run_fail.added_turn_ids == ()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("case", ["type", "content", "history_id", "prompt_id"])
+def test_invalid_harness_output_does_not_record_prompt(agent, monkeypatch, case):
+    context = AgentContext(turns=[Prompt("old")])
+    prompt = Prompt("new")
+
+    def run(execution, product, result, on_turn=None):
+        result.markRunning()
+        if case == "type":
+            item = object()
+        elif case == "content":
+            item = Answer("invalid")
+            item.content = object()
+        elif case == "history_id":
+            item = Answer("duplicate", id=context.turns[0].id)
+        else:
+            item = Answer("collision", id=prompt.id)
+        on_turn(item)
+        return result.markSucceeded()
+
+    monkeypatch.setattr(agent._harness, "run", run)
+    result = agent.run(context, prompt)
+
+    assert result.status == "failed"
+    assert result.added_turn_ids == ()
+    assert [turn.content for turn in context.turns] == ["old"]
 
 
 @pytest.mark.integration
@@ -242,11 +270,46 @@ def test_construction_failure_releases_resources(tmp_path, monkeypatch):
 
 
 @pytest.mark.integration
+def test_construction_cleanup_failure_preserves_dependency_order(tmp_path, monkeypatch):
+    import agentrig.agent as module
+    monkeypatch.setattr(products, "TestFactory", Factory, raising=False)
+    monkeypatch.setattr(products, "__all__", [*products.__all__, "TestFactory"])
+    builder = AgentConfigBuilder().harness.name(Factory.name)
+    created = []
+    partial = []
+    original = Factory.createHarness
+    original_close = Agent.close
+
+    def create(cfg):
+        harness = original(cfg)
+        created.append((cfg, harness))
+        return harness
+
+    monkeypatch.setattr(Factory, "createHarness", create)
+    def close(instance):
+        partial.append(instance)
+        return original_close(instance)
+    monkeypatch.setattr(Agent, "close", close)
+    monkeypatch.setattr(module, "Execution", lambda cfg: (_ for _ in ()).throw(RuntimeError("execution")))
+    Product.fail_close = True
+    with pytest.raises(RuntimeError, match="close failed") as failure:
+        Agent(builder)
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    assert str(failure.value.__cause__) == "execution"
+    assert created[0][1].state.value == "ready"
+    assert created[0][0].env.owns_workspace
+    assert partial[0]._closing and not partial[0]._closed
+    partial[0].close()
+    assert created[0][1].state.value == "closed"
+    assert not created[0][0].env.owns_workspace
+
+
+@pytest.mark.integration
 def test_agent_close_delegates_to_public_config_close_and_retries(agent, monkeypatch):
     from agentrig.utils.config import AgentConfig
 
     cfg = agent.cfg
-    workspace = cfg.env.runtime_workspace
+    workspace = cfg.env.workspace
     original = AgentConfig.close
     calls = []
     def close(config):

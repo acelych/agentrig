@@ -36,7 +36,7 @@ class NativeHarnessFactory(HarnessFactory):
         A selected model.effort must be nonblank and is sent as the
         OpenAI-compatible reasoning_effort request field.
         """
-        model = builder.model()
+        model = builder.provider.model()
         options = builder.harness.options()
         supplied = ["harness.name", "harness.options"]
         missing, invalid = [], []
@@ -146,8 +146,8 @@ class NativeHarness(Harness):
     def _run(self, execution, context, result, on_turn=None):
         if not isinstance(context, NativeContext):
             raise TypeError("NativeHarness requires NativeContext")
-        model = self.cfg.model()
-        provider = self.cfg.provider_config.require(model.provider)
+        model = self.cfg.provider.model
+        provider = self.cfg.provider.spec
         options = self.cfg.harness.options
         timeout = options.get("requestTimeout", 60)
         allowed = tuple(options.get("allowedTools", ()))

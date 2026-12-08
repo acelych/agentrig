@@ -48,7 +48,7 @@ def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
 
 
 def test_defaults_and_prompt_input():
-    assert ProjectContext().files == [Path("AGENTS.md"), Path("CLAUDE.md")]
+    assert ProjectContext().files == []
     prompt = Prompt.fromInput("hello")
     assert Prompt.fromInput(prompt) is prompt
     assert Prompt.fromInput(("hello", ["~/file"])).files == [Path("~/file")]

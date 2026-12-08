@@ -6,7 +6,8 @@ import pytest
 
 from agentrig.exec.execution import ExecutionResult
 from agentrig.harness.native import NativeHarnessFactory, NativeSerializer
-from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
+from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
+from agentrig.utils.configbuilder import AgentConfigBuilder
 from agentrig.utils.context import AgentContext, Answer, BashToolCall, CustomToolCall, Prompt, Reasoning, ToolStatus
 from agentrig.utils.result import AgentResult, AgentResultStatus
 
@@ -32,12 +33,11 @@ def completion(content=None, calls=None):
 
 def harness(tmp_path, allowed=(), timeout=60):
     model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high")
-    cfg = AgentConfig._create(harness=HarnessConfig("native", {"allowedTools": list(allowed), "requestTimeout": timeout}),
-        provider_config=ProviderConfig({"p": ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")}),
-        env=EnvConfig(tmp_path, home=tmp_path / "home",
-                      home_contexts=tmp_path / "home" / "contexts",
-                      home_cache=tmp_path / "home" / "cache"), model=model)
-    return NativeHarnessFactory.createHarness(cfg)
+    spec = ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")
+    builder = AgentConfigBuilder().env.workspace(tmp_path)
+    builder.harness.options({"allowedTools": list(allowed), "requestTimeout": timeout})
+    builder.provider.providers([spec]).provider.model(model)
+    return NativeHarnessFactory.createHarness(builder.build())
 
 
 def call(id="c", arguments='{"argv":["false"]}'):

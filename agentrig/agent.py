@@ -27,30 +27,19 @@ class Agent:
         self._closed = False
         self._closing = False
         self._harness = None
-        self._execution = None
-        self._cfg = None
+        self.exe = None
+        self.cfg = None
         try:
-            factory = builder.harness._resolveFactory()
-            self._cfg = builder.build()
-            self._harness = factory.createHarness(self._cfg)
-            self._execution = Execution(self._cfg)
-        except BaseException:
-            for resource in (self._execution, self._harness, self._cfg):
-                try:
-                    if resource is not None:
-                        resource.close()
-                except Exception:
-                    pass
-            self._closed = True
+            factory = builder.harness.resolveFactory()
+            self.cfg = builder.build()
+            self._harness = factory.createHarness(self.cfg)
+            self.exe = Execution(self.cfg)
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                raise cleanup_error from error
             raise
-
-    @property
-    def cfg(self) -> AgentConfig:
-        return self._cfg
-
-    @property
-    def exe(self) -> Execution:
-        return self._execution
 
     def __enter__(self) -> "Agent":
         with self._cancel_lock:
@@ -73,20 +62,14 @@ class Agent:
         try:
             if self._closed or self._closing:
                 raise RuntimeError("Cannot copy the workspace of a closed agent")
-            env = self._cfg.env
-            if env.workspace is not None:
+            env = self.cfg.env
+            if not env.owns_workspace:
                 warnings.warn(
                     "copyWorkspace has no effect for a caller-provided workspace",
                     stacklevel=2,
                 )
                 return None
-            if not env.owns_workspace:
-                warnings.warn(
-                    "copyWorkspace has no Agent-owned workspace to export",
-                    stacklevel=2,
-                )
-                return None
-            workspace = env.runtime_workspace
+            workspace = env.workspace
             if not workspace.is_dir():
                 warnings.warn(
                     "copyWorkspace has no Agent-owned workspace to export",
@@ -117,7 +100,7 @@ class Agent:
         finally:
             self._run_lock.release()
 
-    def _acquireOperation(self, context, prompt):
+    def _startStream(self, context, prompt, notify=None, requestCancel=None):
         if not isinstance(context, AgentContext):
             raise TypeError("Agent run requires an AgentContext")
         prompt = Prompt.fromInput(prompt)
@@ -127,7 +110,7 @@ class Agent:
             try:
                 if self._closed or self._closing:
                     raise RuntimeError("Cannot run a closed agent")
-                self._execution.resetCancellation()
+                self.exe.resetCancellation()
             except BaseException:
                 self._run_lock.release()
                 raise
@@ -140,7 +123,6 @@ class Agent:
             before = {turn.id for turn in context.turns}
             if prompt.id in before:
                 raise ValueError("duplicate turn id")
-            return prompt
         except BaseException:
             try:
                 if context_locked:
@@ -149,26 +131,34 @@ class Agent:
                 self._run_lock.release()
             raise
 
-    def _releaseOperation(self, context):
-        try:
-            context.lock.release()
-        finally:
-            self._run_lock.release()
+        released = False
 
-    def _startOperation(self, context, prompt, notify=None, requestCancel=None):
-        result = AgentResult()
-        candidate = AgentContext(
-            persist=context.persist,
-            turns=[*context.turns, prompt],
-        )
-        candidate.id = context.id
-        candidate.revision = context.revision
-        queue = Queue()
-        done = object()
-        added = []
-        promptAppended = False
-        failure = None
-        fatal = None
+        def releaseOperation():
+            nonlocal released
+            if not released:
+                released = True
+                try:
+                    context.lock.release()
+                finally:
+                    self._run_lock.release()
+
+        try:
+            result = AgentResult()
+            candidate = AgentContext(
+                persist=context.persist,
+                turns=[*context.turns, prompt],
+            )
+            candidate.id = context.id
+            candidate.revision = context.revision
+            queue = Queue()
+            done = object()
+            added = []
+            promptAppended = False
+            failure = None
+            fatal = None
+        except BaseException:
+            releaseOperation()
+            raise
 
         def ensurePrompt():
             nonlocal promptAppended
@@ -184,14 +174,21 @@ class Agent:
 
         def appendTurn(item):
             nonlocal failure
-            ensurePrompt()
-            if not isinstance(item, TurnContext) or any(turn.id == item.id for turn in context.turns):
+            valid = isinstance(item, TurnContext)
+            if valid:
+                try:
+                    item.validate()
+                except Exception:
+                    valid = False
+            if (not valid or item.id == prompt.id
+                    or any(turn.id == item.id for turn in context.turns)):
                 failure = "Harness emitted an invalid or duplicate turn"
                 if requestCancel is None:
-                    self._execution.cancel()
+                    self.exe.cancel()
                 else:
                     requestCancel()
                 return False
+            ensurePrompt()
             context.turns.append(item)
             added.append(item)
             return True
@@ -199,7 +196,7 @@ class Agent:
         def work():
             nonlocal fatal
             try:
-                self._harness.run(self._execution, candidate, result, on_turn=deliver)
+                self._harness.run(self.exe, candidate, result, on_turn=deliver)
             except KeyboardInterrupt:
                 result.markCancelled()
             except Exception as error:
@@ -211,7 +208,11 @@ class Agent:
                 deliver(done)
 
         worker = Thread(target=work, daemon=True)
-        worker.start()
+        try:
+            worker.start()
+        except BaseException:
+            releaseOperation()
+            raise
 
         def iterate():
             finished = False
@@ -227,15 +228,13 @@ class Agent:
                         yield item
             finally:
                 if not finished and requestCancel is None:
-                    self._execution.cancel()
+                    self.exe.cancel()
                 if requestCancel is None and (notify is None or not finished):
                     worker.join()
                 while not queue.empty():
                     item = queue.get_nowait()
                     if item is not done:
                         appendTurn(item)
-                if result.started:
-                    ensurePrompt()
                 if failure is not None:
                     result.markFailed(failure)
                 result.setContextTurns(context.id, [turn.id for turn in context.turns if any(turn is item for item in added)])
@@ -243,91 +242,18 @@ class Agent:
                 raise fatal
             yield result
 
-        return iterate(), worker
-
-    @staticmethod
-    async def _finishAsyncCleanup(cleanup):
-        if cleanup is None:
-            return
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                continue
-        cleanup.result()
-
-    @staticmethod
-    async def _drainAsyncOperation(operation, notifications, cleanup, waiting):
-        interrupted = False
-        completed = False
-        while not cleanup.done():
-            while not waiting or not notifications.empty():
-                if waiting:
-                    notifications.get_nowait()
-                    waiting = False
-                try:
-                    item = next(operation)
-                except StopIteration:
-                    completed = True
-                    break
-                if item is None:
-                    waiting = True
-            if cleanup.done():
-                break
-            notification = asyncio.create_task(notifications.get())
-            try:
-                done, _ = await asyncio.wait(
-                    (cleanup, notification),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            except asyncio.CancelledError:
-                interrupted = True
-                if notification.done() and not notification.cancelled():
-                    notification.result()
-                    waiting = False
-                else:
-                    notification.cancel()
-                continue
-            if notification in done:
-                notification.result()
-                waiting = False
-            else:
-                notification.cancel()
-        cleanup.result()
-        while not completed:
-            if waiting:
-                try:
-                    await notifications.get()
-                except asyncio.CancelledError:
-                    interrupted = True
-                    continue
-                waiting = False
-            try:
-                item = next(operation)
-            except StopIteration:
-                break
-            if item is None:
-                waiting = True
-        if interrupted:
-            raise asyncio.CancelledError
+        return iterate(), worker, releaseOperation
 
     def stream(
         self, context: AgentContext,
         prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
         | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
     ) -> Iterator[TurnContext | AgentResult]:
-        prompt = self._acquireOperation(context, prompt)
         operation = None
-        released = False
-
-        def releaseOperation():
-            nonlocal released
-            if not released:
-                released = True
-                self._releaseOperation(context)
+        releaseOperation = None
 
         try:
-            operation, worker = self._startOperation(context, prompt)
+            operation, worker, releaseOperation = self._startStream(context, prompt)
             for item in operation:
                 if isinstance(item, AgentResult):
                     worker.join()
@@ -341,7 +267,8 @@ class Agent:
                 if operation is not None:
                     operation.close()
             finally:
-                releaseOperation()
+                if releaseOperation is not None:
+                    releaseOperation()
 
     def run(
         self, context: AgentContext,
@@ -362,20 +289,78 @@ class Agent:
         notifications = asyncio.Queue()
         worker = None
         cleanup = None
-        released = False
+        releaseOperation = None
 
-        def releaseOperation():
-            nonlocal released
-            if not released:
-                released = True
-                self._releaseOperation(context)
+        async def finishAsyncCleanup(task):
+            if task is None:
+                return
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+            task.result()
+
+        async def drainAsyncOperation(operation, notifications, task, waiting):
+            interrupted = False
+            completed = False
+            while not task.done():
+                while not waiting or not notifications.empty():
+                    if waiting:
+                        notifications.get_nowait()
+                        waiting = False
+                    try:
+                        item = next(operation)
+                    except StopIteration:
+                        completed = True
+                        break
+                    if item is None:
+                        waiting = True
+                if task.done():
+                    break
+                notification = asyncio.create_task(notifications.get())
+                try:
+                    done, _ = await asyncio.wait(
+                        (task, notification),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except asyncio.CancelledError:
+                    interrupted = True
+                    if notification.done() and not notification.cancelled():
+                        notification.result()
+                        waiting = False
+                    else:
+                        notification.cancel()
+                    continue
+                if notification in done:
+                    notification.result()
+                    waiting = False
+                else:
+                    notification.cancel()
+            task.result()
+            while not completed:
+                if waiting:
+                    try:
+                        await notifications.get()
+                    except asyncio.CancelledError:
+                        interrupted = True
+                        continue
+                    waiting = False
+                try:
+                    item = next(operation)
+                except StopIteration:
+                    break
+                if item is None:
+                    waiting = True
+            if interrupted:
+                raise asyncio.CancelledError
 
         def requestCancel():
             nonlocal cleanup
             if cleanup is None:
                 def cancelAndJoin():
                     try:
-                        self._execution.cancel()
+                        self.exe.cancel()
                     finally:
                         worker.join()
                 cleanup = asyncio.create_task(asyncio.to_thread(cancelAndJoin))
@@ -386,12 +371,11 @@ class Agent:
                 cleanup = asyncio.create_task(asyncio.to_thread(worker.join))
             return cleanup
 
-        prompt = self._acquireOperation(context, prompt)
         operation = None
         completed = False
         waiting = False
         try:
-            operation, worker = self._startOperation(
+            operation, worker, releaseOperation = self._startStream(
                 context, prompt,
                 lambda: loop.call_soon_threadsafe(notifications.put_nowait, None),
                 requestCancel,
@@ -422,21 +406,22 @@ class Agent:
             try:
                 if operation is not None and not completed and operation.gi_frame is not None:
                     requestCancel()
-                    await self._drainAsyncOperation(
+                    await drainAsyncOperation(
                         operation, notifications, cleanup, waiting,
                     )
                 elif worker is not None and not completed:
                     await asyncio.shield(requestJoin())
                     cleanup.result()
             except BaseException:
-                await self._finishAsyncCleanup(cleanup)
+                await finishAsyncCleanup(cleanup)
                 raise
             finally:
                 try:
                     if operation is not None:
                         operation.close()
                 finally:
-                    releaseOperation()
+                    if releaseOperation is not None:
+                        releaseOperation()
 
     async def arun(
         self, context: AgentContext,
@@ -462,7 +447,7 @@ class Agent:
         with self._cancel_lock:
             if self._closed or self._closing:
                 raise RuntimeError("Cannot cancel a closed agent")
-            self._execution.cancel()
+            self.exe.cancel()
 
     def close(self) -> None:
         """Release Agent-owned execution resources; idempotent and idle-only."""
@@ -476,10 +461,11 @@ class Agent:
                 if self._harness is not None:
                     self._harness.close()
                     self._harness = None
-                if self._execution is not None:
-                    self._execution.close()
-                    self._execution = None
-                self._cfg.close()
+                if self.exe is not None:
+                    self.exe.close()
+                    self.exe = None
+                if self.cfg is not None:
+                    self.cfg.close()
                 self._closed = True
             finally:
                 self._run_lock.release()

@@ -18,6 +18,7 @@ from uuid import uuid4
 from ...base import Harness, HarnessFactory, RequiredPath
 from ....utils.config import ApiFormat, ModelSpec
 from ....utils.context import Answer
+from ....utils.result import AgentResultStatus
 from .serializer import OpenCodeContext, OpenCodeSerializer
 
 
@@ -25,12 +26,23 @@ class OpenCodeHarness(Harness):
     """Import a fresh session, run it, and export the resulting history."""
 
     def _run(self, execution, context, result, on_turn=None):
-        model = self.cfg.model()
+        def emit():
+            while True:
+                turns = self.serializer.deserialize(context)
+                if not turns:
+                    break
+                for turn in turns:
+                    if isinstance(turn, Answer):
+                        result.appendText(turn.content)
+                    if on_turn is not None:
+                        on_turn(turn)
+
+        model = self.cfg.provider.model
         options = self.cfg.harness.options
         agent = options.get("agent", "build")
         provider_id = model.provider if model else "opencode"
         model_id = model.name if model else "default"
-        environment = self.cfg.env.runtime_env_vals()
+        environment = self.cfg.env.getEnv()
         executable = OpenCodeHarnessFactory.executable(environment)
         if executable is None:
             return result.markFailed("OpenCode executable is unavailable")
@@ -43,7 +55,42 @@ class OpenCodeHarness(Harness):
             else:
                 info.update({"mode": agent, "providerID": provider_id, "modelID": model_id})
         try:
-            overlay = self._overlay(environment, options, model, agent, context)
+            overlay = json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
+            if not isinstance(overlay, dict):
+                raise ValueError
+            if model and self.cfg.provider.spec is not None:
+                provider = self.cfg.provider.spec
+                models = {item.name: item for item in provider.models}
+                models[model.name] = model
+                projected = {}
+                for item in models.values():
+                    entry = {"name": item.name}
+                    limit = {}
+                    if item.context_window is not None:
+                        limit["context"] = item.context_window
+                    if item.max_tokens is not None:
+                        limit["output"] = item.max_tokens
+                    if limit:
+                        entry["limit"] = limit
+                    efforts = [effort for effort in item.efforts
+                               if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}]
+                    if efforts:
+                        entry["variants"] = {effort: {"reasoningEffort": effort} for effort in efforts}
+                    projected[item.name] = entry
+                overlay.setdefault("provider", {})[model.provider] = {
+                    "npm": "@ai-sdk/openai" if model.api_format == ApiFormat.OPENAI else "@ai-sdk/openai-compatible",
+                    "options": {"baseURL": provider.gateway, "apiKey": provider.api_key},
+                    "models": projected,
+                }
+            permissions = OpenCodeHarnessFactory.resolvePermissions(
+                options.get("permissions", "deny"), default_deny=True,
+            )
+            overlay["permission"] = permissions
+            overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
+            if options.get("promptMode", "append") == "replace":
+                overlay.setdefault("agent", {}).setdefault(agent, {}).update(
+                    {"mode": "primary", "prompt": context.system},
+                )
         except (ValueError, TypeError, AttributeError):
             return result.markFailed("Invalid OpenCode configuration overlay")
         cache_root = (self.cfg.env.home_cache / "opencode").absolute()
@@ -58,14 +105,100 @@ class OpenCodeHarness(Harness):
             cache = cache_root
         run_dir = None
         try:
-            error = self._prepareCache(cache, private_cache)
-            if error:
-                return result.markFailed(error)
+            if any(path.is_symlink() for path in (cache, *cache.parents)):
+                return result.markFailed("OpenCode cache requires a non-symlink directory")
+            if private_cache and not cache.exists():
+                cache.mkdir(parents=True, mode=0o700)
+            elif not private_cache:
+                cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if any(path.is_symlink() for path in (cache, *cache.parents)) or not cache.is_dir():
+                return result.markFailed("OpenCode cache requires a non-symlink directory")
+            if private_cache and any(cache.iterdir()):
+                return result.markFailed("OpenCode private cache contains stale run data")
             run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=cache))
-            env, filename = self._prepareFiles(run_dir, private_cache, options, context, overlay)
-            if filename is None:
-                return result.markFailed("Invalid OpenCode instructions")
-            return self._executeSession(execution, context, result, on_turn, program, env, filename, options, agent, model)
+            env = {}
+            if private_cache:
+                for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                                  ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
+                                  ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp")):
+                    directory = run_dir / name
+                    directory.mkdir(mode=0o700)
+                    env[key] = str(directory)
+            if options.get("promptMode", "append") == "append":
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
+                                                 prefix="opencode-guidance-", delete=False) as stream:
+                    guidance_file = Path(stream.name)
+                    stream.write(context.system)
+                instructions = overlay.setdefault("instructions", [])
+                if not isinstance(instructions, list) or any(not isinstance(item, str) for item in instructions):
+                    return result.markFailed("Invalid OpenCode instructions")
+                instructions.append(str(guidance_file))
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay, ensure_ascii=False)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
+                                             prefix="opencode-context-", suffix=".json", delete=False) as stream:
+                filename = Path(stream.name)
+                json.dump(context.document, stream, ensure_ascii=False)
+
+            probe = execution.execute([program, "--version"], timeout=10, env=env)
+            match = OpenCodeHarnessFactory.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
+            if probe.status == "cancelled":
+                return result.markCancelled()
+            if probe.status == "timed_out":
+                return result.markFailed("OpenCode version probe timed out after 10 seconds")
+            if probe.status == "exited" and probe.returncode != 0:
+                return result.markFailed(f"OpenCode version probe exited with code {probe.returncode}")
+            if (probe.status != "exited" or probe.returncode != 0 or match is None
+                    or tuple(map(int, match.groups())) < (1, 19, 4)):
+                return result.markFailed("OpenCode version probe failed")
+            imported = execution.execute([program, "import", str(filename)], timeout=30, env=env)
+            if imported.status == "cancelled":
+                return result.markCancelled()
+            if (imported.status != "exited" or imported.returncode != 0
+                    or imported.stdout.strip() != f"Imported session: {context.session_id}"):
+                return result.markFailed("OpenCode session import failed")
+            command = [program, "run", "--format", "json", "--thinking", "--dir",
+                       str(context.workspace), "--session", context.session_id]
+            if "agent" in options or options.get("promptMode") == "replace":
+                command.extend(["--agent", agent])
+            if model:
+                command.extend(["--model", f"{model.provider}/{model.name}"])
+                if model.effort:
+                    command.extend(["--variant", model.effort])
+            command.append(context.message)
+
+            def receive(line):
+                if not line.strip():
+                    return
+                try:
+                    context.readEvent(line)
+                    emit()
+                except (ValueError, TypeError, NotImplementedError):
+                    context.event_error = True
+
+            run = execution.execute(command, env=env, on_stdout=receive)
+            if run.status == "cancelled":
+                return result.markCancelled()
+            exported = execution.execute([program, "export", context.session_id], timeout=30, env=env)
+            if exported.status == "cancelled":
+                return result.markCancelled()
+            export_error = exported.status != "exited" or exported.returncode != 0
+            if not export_error:
+                try:
+                    context.readExport(json.loads(exported.stdout))
+                except (ValueError, TypeError, NotImplementedError):
+                    export_error = True
+                try:
+                    emit()
+                except (ValueError, TypeError, NotImplementedError):
+                    export_error = True
+            messages = [item for item in context.document["messages"]
+                        if item["info"].get("role") == "assistant"
+                        and item["info"]["id"] not in context.existing_ids]
+            finish = messages[-1]["info"].get("finish") if messages else None
+            if (run.status != "exited" or run.returncode != 0 or context.event_error
+                    or export_error or finish != "stop"):
+                return result.markFailed("OpenCode run or session did not finish successfully")
+            return result.markSucceeded()
         finally:
             if run_dir is not None:
                 try:
@@ -76,155 +209,17 @@ class OpenCodeHarness(Harness):
                     except Warning:
                         pass
             try:
-                self._emit(context, result, on_turn)
-            except NotImplementedError as error:
-                if result.status not in ("failed", "cancelled"):
+                emit()
+            except (ValueError, TypeError, NotImplementedError) as error:
+                if result.status not in (AgentResultStatus.FAILED, AgentResultStatus.CANCELLED):
                     result.markFailed(str(error) or type(error).__name__)
             except KeyboardInterrupt:
                 result.markCancelled()
             except BaseException as error:
-                result.markFailed(f"{type(error).__name__}: {error}")
+                if result.status not in (AgentResultStatus.FAILED, AgentResultStatus.CANCELLED):
+                    result.markFailed(f"{type(error).__name__}: {error}")
                 if not isinstance(error, Exception):
                     raise
-
-    def _overlay(self, environment, options, model, agent, context):
-        overlay = json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
-        if not isinstance(overlay, dict):
-            raise ValueError
-        if model and self.cfg.provider_config.providers:
-            provider = self.cfg.provider_config.require(model.provider)
-            models = {item.name: item for item in provider.models}
-            models[model.name] = model
-            projected = {}
-            for item in models.values():
-                entry = {"name": item.name}
-                limit = {}
-                if item.context_window is not None:
-                    limit["context"] = item.context_window
-                if item.max_tokens is not None:
-                    limit["output"] = item.max_tokens
-                if limit:
-                    entry["limit"] = limit
-                efforts = [effort for effort in item.efforts if effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}]
-                if efforts:
-                    entry["variants"] = {effort: {"reasoningEffort": effort} for effort in efforts}
-                projected[item.name] = entry
-            overlay.setdefault("provider", {})[model.provider] = {
-                "npm": "@ai-sdk/openai" if model.api_format == ApiFormat.OPENAI else "@ai-sdk/openai-compatible",
-                "options": {"baseURL": provider.gateway, "apiKey": provider.api_key}, "models": projected}
-        permissions = OpenCodeHarnessFactory._normalizePermissions(
-            options.get("permissions", "deny"), default_deny=True,
-        )
-        overlay["permission"] = permissions
-        overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
-        if options.get("promptMode", "append") == "replace":
-            overlay.setdefault("agent", {}).setdefault(agent, {}).update({"mode": "primary", "prompt": context.system})
-        return overlay
-
-    @staticmethod
-    def _prepareCache(cache, private_cache):
-        if any(path.is_symlink() for path in (cache, *cache.parents)):
-            return "OpenCode cache requires a non-symlink directory"
-        if private_cache and not cache.exists():
-            cache.mkdir(parents=True, mode=0o700)
-        elif not private_cache:
-            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if any(path.is_symlink() for path in (cache, *cache.parents)) or not cache.is_dir():
-            return "OpenCode cache requires a non-symlink directory"
-        if private_cache and any(cache.iterdir()):
-            return "OpenCode private cache contains stale run data"
-
-    @staticmethod
-    def _prepareFiles(run_dir, private_cache, options, context, overlay):
-        env = {}
-        if private_cache:
-            for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
-                              ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
-                              ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp")):
-                directory = run_dir / name
-                directory.mkdir(mode=0o700)
-                env[key] = str(directory)
-        if options.get("promptMode", "append") == "append":
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, prefix="opencode-guidance-", delete=False) as stream:
-                guidance_file = Path(stream.name)
-                stream.write(context.system)
-            instructions = overlay.setdefault("instructions", [])
-            if not isinstance(instructions, list) or any(not isinstance(item, str) for item in instructions):
-                return env, None
-            instructions.append(str(guidance_file))
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay, ensure_ascii=False)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, prefix="opencode-context-", suffix=".json", delete=False) as stream:
-            filename = Path(stream.name)
-            json.dump(context.document, stream, ensure_ascii=False)
-        return env, filename
-
-    def _executeSession(self, execution, context, result, on_turn, program, env, filename, options, agent, model):
-        probe = execution.execute([program, "--version"], timeout=10, env=env)
-        match = OpenCodeHarnessFactory.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
-        if probe.status == "cancelled":
-            return result.markCancelled()
-        if probe.status == "timed_out":
-            return result.markFailed("OpenCode version probe timed out after 10 seconds")
-        if probe.status == "exited" and probe.returncode != 0:
-            return result.markFailed(f"OpenCode version probe exited with code {probe.returncode}")
-        if probe.status != "exited" or probe.returncode != 0 or match is None or tuple(map(int, match.groups())) < (1, 19, 4):
-            return result.markFailed("OpenCode version probe failed")
-        imported = execution.execute([program, "import", str(filename)], timeout=30, env=env)
-        if imported.status == "cancelled":
-            return result.markCancelled()
-        if imported.status != "exited" or imported.returncode != 0 or imported.stdout.strip() != f"Imported session: {context.session_id}":
-            return result.markFailed("OpenCode session import failed")
-        command = [program, "run", "--format", "json", "--thinking", "--dir", str(context.workspace), "--session", context.session_id]
-        if "agent" in options or options.get("promptMode") == "replace":
-            command.extend(["--agent", agent])
-        if model:
-            command.extend(["--model", f"{model.provider}/{model.name}"])
-            if model.effort:
-                command.extend(["--variant", model.effort])
-        command.append(context.message)
-
-        def receive(line):
-            if not line.strip():
-                return
-            try:
-                context.readEvent(line)
-                self._emit(context, result, on_turn)
-            except (ValueError, TypeError, NotImplementedError):
-                context.event_error = True
-
-        run = execution.execute(command, env=env, on_stdout=receive)
-        if run.status == "cancelled":
-            return result.markCancelled()
-        exported = execution.execute([program, "export", context.session_id], timeout=30, env=env)
-        if exported.status == "cancelled":
-            return result.markCancelled()
-        export_error = exported.status != "exited" or exported.returncode != 0
-        if not export_error:
-            try:
-                context.readExport(json.loads(exported.stdout))
-            except (ValueError, TypeError, NotImplementedError):
-                export_error = True
-            try:
-                self._emit(context, result, on_turn)
-            except (ValueError, TypeError, NotImplementedError):
-                export_error = True
-        messages = [item for item in context.document["messages"] if item["info"].get("role") == "assistant" and item["info"]["id"] not in context.existing_ids]
-        finish = messages[-1]["info"].get("finish") if messages else None
-        if run.status != "exited" or run.returncode != 0 or context.event_error or export_error or finish != "stop":
-            return result.markFailed("OpenCode run or session did not finish successfully")
-        return result.markSucceeded()
-
-    def _emit(self, context, result, on_turn):
-        while True:
-            turns = self.serializer.deserialize(context)
-            if not turns:
-                break
-            for turn in turns:
-                if isinstance(turn, Answer):
-                    result.appendText(turn.content)
-                if on_turn is not None:
-                    on_turn(turn)
-
 
 class OpenCodeHarnessFactory(HarnessFactory):
     """Create the OpenCode product family."""
@@ -234,8 +229,18 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
     @classmethod
     def default(cls, builder):
-        env = dict(os.environ) if builder.env.mode() == "host" else {}
-        env.update(builder.env.env_vals())
+        def jsonPairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
+
+        def invalidConstant(value):
+            raise ValueError("invalid JSON constant")
+
+        env = dict(os.environ)
         has_explicit = "OPENCODE_CONFIG" in env
         explicit = env.get("OPENCODE_CONFIG")
         if has_explicit:
@@ -260,8 +265,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
                     raise ValueError("not a regular file")
                 document = json.loads(
                     path.read_text(encoding="utf-8"),
-                    object_pairs_hook=cls._jsonPairs,
-                    parse_constant=cls._invalidConstant,
+                    object_pairs_hook=jsonPairs,
+                    parse_constant=invalidConstant,
                 )
                 if not isinstance(document, dict):
                     raise ValueError("not an object")
@@ -272,36 +277,45 @@ class OpenCodeHarnessFactory(HarnessFactory):
             options["agent"] = agent
         if "permission" in document:
             try:
-                options["permissions"] = cls._normalizePermissions(document["permission"], allow_ask=True)
+                options["permissions"] = cls.resolvePermissions(document["permission"], allow_ask=True)
             except ValueError:
                 warnings.warn("Invalid OpenCode permission; permissions default to deny", stacklevel=2)
-        selected = cls._defaultModel(document, path, builder, env)
+        model = document.get("model")
+        selected = None
+        if model is None and path is not None:
+            warnings.warn("OpenCode configuration does not declare a default model", stacklevel=2)
+        elif model is not None:
+            if builder.env.mode() == "sandbox":
+                warnings.warn(
+                    "OpenCode model discovery is skipped during sandbox configuration",
+                    stacklevel=2,
+                )
+            else:
+                variant = document.get("variant")
+                if isinstance(model, str) and "/" in model and (variant is None or isinstance(variant, str)):
+                    provider, name = model.split("/", 1)
+                    try:
+                        selected = next((item for item in cls.getProvidedModelList()
+                                         if item.provider == provider and item.name == name), None)
+                        if selected is not None and variant is not None:
+                            selected = selected.selectEffort(variant)
+                    except (ValueError, TypeError, RuntimeError, OSError):
+                        selected = None
+                if selected is None:
+                    warnings.warn("OpenCode default model or variant could not be matched", stacklevel=2)
         builder.provider.providers({})
         builder.harness.name(cls.name)
-        builder.model(selected)
+        builder.provider.model(selected)
         builder.harness.options(options)
 
-    @staticmethod
-    def _jsonPairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    @staticmethod
-    def _invalidConstant(value):
-        raise ValueError("invalid JSON constant")
-
     @classmethod
-    def _normalizePermissions(cls, value, *, allow_ask=False, default_deny=False):
+    def resolvePermissions(cls, value, *, allow_ask=False, default_deny=False):
         if isinstance(value, Mapping):
             if any(not isinstance(key, str) or not key for key in value):
                 raise ValueError("Invalid non-interactive permission key")
             result = {"*": "deny"} if default_deny else {}
             result.update({
-                key: cls._normalizePermissions(item, allow_ask=allow_ask, default_deny=default_deny)
+                key: cls.resolvePermissions(item, allow_ask=allow_ask, default_deny=default_deny)
                 for key, item in value.items()
             })
             return result
@@ -311,35 +325,6 @@ class OpenCodeHarnessFactory(HarnessFactory):
         if isinstance(value, str) and value in ("allow", "deny"):
             return value
         raise ValueError("Invalid non-interactive permission")
-
-    @classmethod
-    def _defaultModel(cls, document, path, builder, env):
-        model = document.get("model")
-        selected = None
-        if model is None and path is not None:
-            warnings.warn("OpenCode configuration does not declare a default model", stacklevel=3)
-        elif model is not None:
-            if builder.env.mode() == "sandbox":
-                warnings.warn(
-                    "OpenCode model discovery is skipped during sandbox configuration",
-                    stacklevel=3,
-                )
-            else:
-                variant = document.get("variant")
-                if isinstance(model, str) and "/" in model and (variant is None or isinstance(variant, str)):
-                    provider, name = model.split("/", 1)
-                    try:
-                        discovery_env = dict(env)
-                        discovery_env["OPENCODE_CONFIG"] = str(path)
-                        selected = next((item for item in cls._providedModelList(discovery_env)
-                                         if item.provider == provider and item.name == name), None)
-                        if selected is not None and variant is not None:
-                            selected = selected.selectEffort(variant)
-                    except (ValueError, TypeError, RuntimeError, OSError):
-                        selected = None
-                if selected is None:
-                    warnings.warn("OpenCode default model or variant could not be matched", stacklevel=3)
-        return selected
 
     @staticmethod
     def executable(env_vals):
@@ -379,11 +364,11 @@ class OpenCodeHarnessFactory(HarnessFactory):
             invalid.append("harness.options.promptMode")
         if "permissions" in options:
             try:
-                cls._normalizePermissions(options["permissions"])
+                cls.resolvePermissions(options["permissions"])
             except ValueError:
                 invalid.append("harness.options.permissions")
         providers = builder.provider.providers()
-        model = builder.model()
+        model = builder.provider.model()
         if providers:
             provided.append("provider.providers")
         if model is not None:
@@ -419,10 +404,18 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
     @classmethod
     def getProvidedModelList(cls):
-        return cls._providedModelList(dict(os.environ))
+        def jsonPairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
 
-    @classmethod
-    def _providedModelList(cls, env_vals):
+        def invalidConstant(value):
+            raise ValueError("invalid JSON constant")
+
+        env_vals = dict(os.environ)
         executable = cls.executable(env_vals)
         if executable is None:
             raise RuntimeError("OpenCode model discovery failed")
@@ -434,7 +427,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
         if process.returncode:
             raise RuntimeError("OpenCode model discovery failed")
         text = process.stdout
-        decoder = json.JSONDecoder(object_pairs_hook=cls._jsonPairs, parse_constant=cls._invalidConstant)
+        decoder = json.JSONDecoder(object_pairs_hook=jsonPairs, parse_constant=invalidConstant)
         models = []
         seen = set()
         index = 0

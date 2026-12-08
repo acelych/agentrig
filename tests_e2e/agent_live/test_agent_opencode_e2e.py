@@ -179,9 +179,9 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
     builder.env.env_vals(environment)
     builder.harness.name("opencode")
     model = ModelSpec(provider, ApiFormat.OPENAI_COMPATIBLE, modelId, (), None, None, None)
-    builder.model(model)
+    builder.provider.model(model)
     agent = Agent(builder)
-    assert agent.cfg.model() == model
+    assert agent.cfg.provider.model == model
     context = AgentContext()
 
     nonce = f"LIVE-TOKEN-{uuid.uuid4().hex}"

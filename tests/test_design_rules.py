@@ -26,9 +26,6 @@ INITIALIZING_METHODS = frozenset({"__init__", "__post_init__"})
 # explicit and scoped to the owning class so a new internal snake_case method
 # is still reported.
 EXTERNAL_OVERRIDE_METHODS: dict[str, frozenset[str]] = {}
-CONTRACT_METHODS: dict[str, frozenset[str]] = {
-    "EnvConfig": frozenset({"runtime_env_vals"}),
-}
 
 CLASS_NAME = re.compile(r"^_?[A-Z][A-Za-z0-9]*$")
 METHOD_NAME = re.compile(r"^_?[a-z][A-Za-z0-9]*$")
@@ -336,8 +333,6 @@ def collect_violations(
                         continue
                     if node.name in EXTERNAL_OVERRIDE_METHODS.get(owner, frozenset()):
                         continue
-                    if node.name in CONTRACT_METHODS.get(owner, frozenset()):
-                        continue
                     if owner.endswith("Builder") and FIELD_NAME.match(node.name):
                         continue
                     if not METHOD_NAME.match(node.name):
@@ -409,7 +404,7 @@ def test_module_function_fails(tmp_path: Path) -> None:
     }
 
 
-def test_runtime_env_contract_allowance_is_narrow(tmp_path: Path) -> None:
+def test_snake_case_method_names_are_rejected_uniformly(tmp_path: Path) -> None:
     violations = scan_fixture(
         tmp_path,
         "class EnvConfig:\n"
@@ -420,6 +415,7 @@ def test_runtime_env_contract_allowance_is_narrow(tmp_path: Path) -> None:
         "    def runtime_env_vals(self): pass\n",
     )
     assert violations == {
+        ("src/package/module.py", "EnvConfig", "method-name", "runtime_env_vals"),
         ("src/package/module.py", "EnvConfig", "method-name", "other_method"),
         ("src/package/module.py", "Execution", "method-name", "env_vals"),
         ("src/package/module.py", "Execution", "method-name", "runtime_env_vals"),

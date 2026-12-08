@@ -18,7 +18,7 @@ def test_host_environment_is_resident_and_overrides_are_local(tmp_path, monkeypa
     execution = Execution(cfg)
     assert not any(hasattr(execution, name) for name in ("_env_vals", "env_vals", "setEnv", "updateEnv", "unsetEnv"))
     assert execution.cfg is cfg and not hasattr(execution, "active_process")
-    snapshot = cfg.env.runtime_env_vals()
+    snapshot = cfg.env.getEnv()
     cfg.env.setEnv("EXEC_TEST_VALUE", "resident")
     cfg.env.updateEnv({"EXEC_EXTRA": "yes"})
     code = "import os,json; print(json.dumps([os.getcwd(),os.getenv('EXEC_TEST_VALUE'),os.getenv('EXEC_EXTRA')]))"
@@ -26,7 +26,7 @@ def test_host_environment_is_resident_and_overrides_are_local(tmp_path, monkeypa
     assert result.status == "exited" and result.returncode == 0
     assert json.loads(result.stdout) == [str(tmp_path), "local", "yes"]
     assert snapshot["EXEC_TEST_VALUE"] == "initial"
-    assert cfg.env.runtime_env_vals()["EXEC_TEST_VALUE"] == "resident"
+    assert cfg.env.getEnv()["EXEC_TEST_VALUE"] == "resident"
     assert os.environ["EXEC_TEST_VALUE"] == "host"
     cfg.env.unsetEnv("EXEC_EXTRA")
     assert json.loads(execution.execute([sys.executable, "-c", code]).stdout) == [str(tmp_path), "resident", None]
@@ -46,11 +46,11 @@ def test_sandbox_command_uses_only_original_mounts(tmp_path, monkeypatch, config
     resource = tmp_path / "resource"
     resource.write_text("data")
     execution = Execution(config(tmp_path, mode="sandbox", paths=((resource, False),), env_vals={"HOME": "/provided"}))
-    command = execution._command(["program"], execution.cfg.env.runtime_workspace, execution.cfg.env.runtime_paths)
+    command = execution.buildCommand(["program"], execution.cfg.env.workspace, execution.cfg.env.paths)
     assert ["--bind", str(tmp_path), str(tmp_path)] == command[command.index("--bind"):][:3]
     assert ["--ro-bind", str(resource), str(resource)] == command[command.index("--ro-bind"):][:3]
     assert "--tmpfs" not in command and "/tmp" not in command
-    assert dict(execution.cfg.env.runtime_env_vals()) == {"HOME": "/provided"}
+    assert dict(execution.cfg.env.getEnv()) == {"HOME": "/provided"}
     execution.close()
 
 

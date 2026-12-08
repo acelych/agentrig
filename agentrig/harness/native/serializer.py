@@ -18,35 +18,33 @@ class NativeContext(HarnessContext):
 
 
 class NativeSerializer(HarnessSerializer):
-    @staticmethod
-    def _rejectConstant(value):
-        raise ValueError(f"Invalid JSON constant: {value}")
-
-    @staticmethod
-    def _rejectDuplicateKeys(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError(f"Duplicate JSON key: {key}")
-            value[key] = item
-        return value
-
-    @staticmethod
-    def _finiteFloat(value):
-        number = float(value)
-        if not math.isfinite(number):
-            raise ValueError("JSON numbers must be finite")
-        return number
-
     @classmethod
     def parseStrictJson(cls, text):
         if not isinstance(text, str):
             raise ValueError("JSON text is required")
+
+        def finiteFloat(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("JSON numbers must be finite")
+            return number
+
+        def rejectConstant(value):
+            raise ValueError(f"Invalid JSON constant: {value}")
+
+        def rejectDuplicateKeys(pairs):
+            document = {}
+            for key, item in pairs:
+                if key in document:
+                    raise ValueError(f"Duplicate JSON key: {key}")
+                document[key] = item
+            return document
+
         return json.loads(
             text,
-            parse_float=cls._finiteFloat,
-            parse_constant=cls._rejectConstant,
-            object_pairs_hook=cls._rejectDuplicateKeys,
+            parse_float=finiteFloat,
+            parse_constant=rejectConstant,
+            object_pairs_hook=rejectDuplicateKeys,
         )
 
     @classmethod
@@ -162,18 +160,12 @@ class NativeSerializer(HarnessSerializer):
         workspace = Path(workspace)
         system = context.persist.system
         project = context.persist.project
-        files = []
-        for path in project.files:
-            content = self._file(path, workspace, path in (Path("AGENTS.md"), Path("CLAUDE.md")))
-            if content is not None:
-                source = path if path.is_absolute() else workspace / path
-                files.append({"path": str(source), "content": content})
-        skills = []
-        for name, (cue, path) in system.skills.items():
-            source = path if path.is_absolute() else workspace / path
-            if not source.exists() or not (source.is_file() or source.is_dir()):
-                raise ValueError(f"Skill path is missing or invalid: {path}")
-            skills.append({"name": name, "cue": cue, "path": str(source)})
+        files = [
+            {"path": str(path if path.is_absolute() else workspace / path),
+             "content": self._readFile(path, workspace)}
+            for path in project.files
+        ]
+        skills = self._resolveSkills(system.skills, workspace)
         persistent = {"meta": system.meta, "tools": system.tools, "skills": skills,
                       "project_texts": project.texts, "project_files": files}
         messages = [{"role": "system", "content": json.dumps(persistent, ensure_ascii=False)}]
@@ -182,16 +174,10 @@ class NativeSerializer(HarnessSerializer):
             if isinstance(turn, Prompt):
                 attachments = [
                     {"path": str(path if path.is_absolute() else workspace / path),
-                     "content": self._file(path, workspace)}
+                     "content": self._readFile(path, workspace)}
                     for path in turn.files
                 ]
-                references = []
-                for name in turn.skills:
-                    if name not in system.skills:
-                        raise ValueError(f"Unregistered skill: {name}")
-                    cue, path = system.skills[name]
-                    source = path if path.is_absolute() else workspace / path
-                    references.append({"name": name, "cue": cue, "path": str(source)})
+                references = self._resolveSkills(system.skills, workspace, turn.skills)
                 content = turn.content if not attachments and not references else json.dumps({"content": turn.content, "files": attachments, "skills": references}, ensure_ascii=False)
                 messages.append({"role": "user", "content": content})
                 last = "user"
@@ -271,6 +257,42 @@ class NativeSerializer(HarnessSerializer):
     def deserialize(self, source):
         if not isinstance(source, NativeContext):
             raise TypeError("source must be NativeContext")
+
+        def toolTurn(previous, message):
+            matches = [call for item in previous if item.get("role") == "assistant"
+                       for call in item.get("tool_calls", [])
+                       if call.get("id") == message.get("tool_call_id")]
+            if not matches:
+                raise ValueError("Native tool result has no request")
+            call = matches[-1]
+            function = call["function"]
+            response = self.parseStrictJson(message["content"])
+            if not isinstance(response, dict):
+                raise ValueError("Invalid native tool result")
+            try:
+                request = self.parseToolArguments(function["arguments"])
+            except ValueError:
+                request = {"_native_raw_arguments": function["arguments"]}
+            status = ToolStatus(response.get("status", "succeeded"))
+            error = response.get("error")
+            if function["name"] == "run_command":
+                try:
+                    values = self.validateRunCommand(function["arguments"])
+                except ValueError:
+                    pass
+                else:
+                    allowed = {"status", "error", "returncode", "stdout", "stderr"}
+                    if set(response) - allowed:
+                        raise ValueError("Unsupported native command result")
+                    if status == ToolStatus.SUCCEEDED and set(response) != {"returncode", "stdout", "stderr"}:
+                        raise ValueError("Incomplete native command result")
+                    return BashToolCall(call["id"], status, shlex.join(values["argv"]),
+                                        response.get("stdout", ""), response.get("stderr", ""),
+                                        input=values["input"] or None,
+                                        exit_code=response.get("returncode"), error=error)
+            return CustomToolCall(call["id"], status, "native", function["name"],
+                                  request, response, error)
+
         turns = []
         for cursor, message in enumerate(source.messages):
             if message.get("role") == "assistant":
@@ -286,44 +308,12 @@ class NativeSerializer(HarnessSerializer):
                     if content:
                         turns.append(Answer(content))
             elif message.get("role") == "tool":
-                turns.append(self._toolTurn(source.messages[:cursor], message))
+                turns.append(toolTurn(source.messages[:cursor], message))
             elif message.get("role") in ("system", "user"):
                 continue
             else:
                 raise ValueError("Unsupported native message")
         return turns
-
-    @classmethod
-    def _toolTurn(cls, previous, message):
-        matches = [call for item in previous if item.get("role") == "assistant" for call in item.get("tool_calls", []) if call.get("id") == message.get("tool_call_id")]
-        if not matches:
-            raise ValueError("Native tool result has no request")
-        call = matches[-1]
-        function = call["function"]
-        response = cls.parseStrictJson(message["content"])
-        if not isinstance(response, dict):
-            raise ValueError("Invalid native tool result")
-        try:
-            request = cls.parseToolArguments(function["arguments"])
-        except ValueError:
-            request = {"_native_raw_arguments": function["arguments"]}
-        status = ToolStatus(response.get("status", "succeeded"))
-        error = response.get("error")
-        if function["name"] == "run_command":
-            try:
-                values = cls.validateRunCommand(function["arguments"])
-            except ValueError:
-                pass
-            else:
-                allowed = {"status", "error", "returncode", "stdout", "stderr"}
-                if set(response) - allowed:
-                    raise ValueError("Unsupported native command result")
-                if status == ToolStatus.SUCCEEDED and set(response) != {"returncode", "stdout", "stderr"}:
-                    raise ValueError("Incomplete native command result")
-                return BashToolCall(call["id"], status, shlex.join(values["argv"]),
-                                    response.get("stdout", ""), response.get("stderr", ""),
-                                    input=values["input"] or None, exit_code=response.get("returncode"), error=error)
-        return CustomToolCall(call["id"], status, "native", function["name"], request, response, error)
 
     def tokenUsage(self, context, unit):
         return None

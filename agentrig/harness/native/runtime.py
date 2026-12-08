@@ -167,6 +167,8 @@ class NativeHarness(Harness):
                 payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
                            "apiKey": provider.api_key, "model": model.name,
                            "messages": context.messages, "tools": tools, "requestTimeout": timeout}
+                if provider.headers:
+                    payload["headers"] = dict(provider.headers)
                 if model.effort is not None:
                     payload["reasoning_effort"] = model.effort
                 process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],

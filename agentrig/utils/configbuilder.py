@@ -184,9 +184,13 @@ class ProviderConfigBuilder:
                            "max_tokens": 1, "reasoning_effort": probe_value}
             request = Request(
                 url, data=json.dumps(payload).encode("utf-8"),
-                headers={"Authorization": "Bearer " + spec.api_key,
-                         "Content-Type": "application/json", "Accept": "application/json",
-                         "User-Agent": "agentrig/0.1.0"}, method="POST",
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": "agentrig/0.1.0",
+                    **spec.headers,
+                    "Authorization": "Bearer " + spec.api_key,
+                    "Content-Type": "application/json",
+                }, method="POST",
             )
             try:
                 with urlopen(request, timeout=10) as response:
@@ -206,9 +210,10 @@ class ProviderConfigBuilder:
         request = Request(
             spec.gateway.rstrip("/") + "/models",
             headers={
-                "Authorization": "Bearer " + spec.api_key,
                 "Accept": "application/json",
                 "User-Agent": "agentrig/0.1.0",
+                **spec.headers,
+                "Authorization": "Bearer " + spec.api_key,
             },
         )
         try:

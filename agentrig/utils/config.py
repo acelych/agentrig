@@ -79,6 +79,7 @@ class ProviderSpec:
     gateway: str
     api_key: str = field(repr=False)
     models: tuple[ModelSpec, ...] = ()
+    headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}), repr=False)
 
     def __post_init__(self):
         ProviderConfig.validateName(self.name)
@@ -101,7 +102,27 @@ class ProviderSpec:
             raise ValueError("Provider and model provider differ")
         if any(model.api_format != self.api_format for model in models):
             raise ValueError("Provider and model api_format differ")
+        if not isinstance(self.headers, Mapping):
+            raise ValueError("Provider headers must be a mapping")
+        reserved = {"authorization", "content-type", "host", "content-length"}
+        normalized = {}
+        seen_names = set()
+        for key, value in self.headers.items():
+            if (not isinstance(key, str) or not key
+                    or any(ord(char) <= 32 or ord(char) >= 127 or char in '():<>@,;:\\"/[]?={}' for char in key)):
+                raise ValueError("Provider header names must be valid HTTP tokens")
+            lowered = key.lower()
+            if lowered in reserved:
+                raise ValueError(f"Provider header is reserved: {key}")
+            if lowered in seen_names:
+                raise ValueError(f"Duplicate provider header: {key}")
+            if (not isinstance(value, str)
+                    or any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in value)):
+                raise ValueError("Provider header values must be strings without control characters")
+            seen_names.add(lowered)
+            normalized[key] = value
         object.__setattr__(self, "models", models)
+        object.__setattr__(self, "headers", MappingProxyType(normalized))
 
     def toJson(self):
         return {
@@ -110,15 +131,21 @@ class ProviderSpec:
             "gateway": self.gateway,
             "api_key": self.api_key,
             "models": [model.toJson() for model in self.models],
+            "headers": dict(self.headers),
         }
 
     @classmethod
     def fromJson(cls, value):
-        fields = {"name", "api_format", "gateway", "api_key", "models"}
-        if not isinstance(value, Mapping) or set(value) != fields or not isinstance(value["models"], list):
+        required = {"name", "api_format", "gateway", "api_key", "models"}
+        allowed = required | {"headers"}
+        if (not isinstance(value, Mapping) or not required <= set(value)
+                or set(value) - allowed or not isinstance(value["models"], list)):
             raise ValueError("ProviderSpec requires name, api_format, gateway, api_key and a models array")
+        headers = value.get("headers", {})
+        if not isinstance(headers, Mapping):
+            raise ValueError("ProviderSpec headers must be an object")
         return cls(value["name"], value["api_format"], value["gateway"], value["api_key"],
-                   tuple(ModelSpec.fromJson(model) for model in value["models"]))
+                   tuple(ModelSpec.fromJson(model) for model in value["models"]), headers)
 
 
 class ProviderConfig:

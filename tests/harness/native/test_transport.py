@@ -107,3 +107,52 @@ def test_real_worker_does_not_follow_redirects(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_real_worker_forwards_provider_custom_headers(tmp_path):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((
+                self.path,
+                self.headers.get("Authorization"),
+                self.headers.get("x-api-vkey"),
+                self.headers.get("X-Tenant"),
+            ))
+            body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    spec = ProviderSpec(
+        "cannbot",
+        ApiFormat.OPENAI_COMPATIBLE,
+        f"http://127.0.0.1:{server.server_port}/v1",
+        "jwt-secret",
+        (),
+        {"x-api-vkey": "vk-secret", "X-Tenant": "team-a"},
+    )
+    model = ModelSpec("cannbot", ApiFormat.OPENAI_COMPATIBLE, "m")
+    cfg = nativeConfig(tmp_path, spec, model)
+    harness = NativeHarnessFactory.createHarness(cfg)
+    execution = Execution(cfg)
+    try:
+        result = harness.run(execution, AgentContext(turns=[Prompt("work")]), AgentResult())
+        assert result.status == "succeeded" and result.text == "ok"
+        assert requests == [("/v1/chat/completions", "Bearer jwt-secret", "vk-secret", "team-a")]
+    finally:
+        harness.close()
+        execution.close()
+        cfg.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()

@@ -172,11 +172,13 @@ model = agent.cfg.provider.model
   - `gateway: str`：基础 HTTP/HTTPS 地址，须通过 `ProviderConfig.validateGateway`。
   - `api_key: str`：非空且不含控制字符的认证凭据；声明了 `field(repr=False)`，打印对象时不显示明文。
   - `models: tuple[ModelSpec, ...] = ()`：可选模型列表，传入列表自动冻结为元组。
+  - `headers: Mapping[str, str] = MappingProxyType({})`：可选附加 HTTP 请求头（如企业/中转网关的 `x-api-vkey`、租户头等）；内部冻结为 `MappingProxyType` 并声明了 `field(repr=False)`，打印对象时不显示明文。
 - **方法**
-  - `toJson() -> dict[str, JsonValue]`：导出包含 `name`、`api_format`、`gateway`、`api_key`、`models` 的自包含字典（与 `ModelSpec.toJson()` 对称）；HOME 配置和 Builder 蓝图中的 `provider_config` 都直接保存这种自包含对象的数组。
-  - `fromJson(value: Mapping) -> ProviderSpec`（类方法）：严格校验字段并还原 `ProviderSpec`。
+  - `toJson() -> dict[str, JsonValue]`：导出包含 `name`、`api_format`、`gateway`、`api_key`、`models`、`headers` 的自包含字典（与 `ModelSpec.toJson()` 对称）；HOME 配置和 Builder 蓝图中的 `provider_config` 都直接保存这种自包含对象的数组。
+  - `fromJson(value: Mapping) -> ProviderSpec`（类方法）：严格校验字段并还原 `ProviderSpec`（兼容省略 `headers` 的旧版 5 字段文档，默认为空映射）。
 - **构造校验**
   - `models` 内部无重名模型；每项的 `provider` 等于 `self.name`，`api_format` 等于 `self.api_format`。
+  - `headers` 必须为 `Mapping[str, str]`；头名必须为非空 ASCII token（不含空白、冒号或控制字符），头值不得含控制字符（防头注入），不允许大小写重复键，且禁止覆盖 `Authorization`、`Content-Type`、`Host`、`Content-Length` 等保留头。
 
 ### 为什么这样设计
 

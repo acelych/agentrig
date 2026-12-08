@@ -77,9 +77,12 @@ class OpenCodeHarness(Harness):
                     if efforts:
                         entry["variants"] = {effort: {"reasoningEffort": effort} for effort in efforts}
                     projected[item.name] = entry
+                provider_options = {"baseURL": provider.gateway, "apiKey": provider.api_key}
+                if provider.headers:
+                    provider_options["headers"] = dict(provider.headers)
                 overlay.setdefault("provider", {})[model.provider] = {
                     "npm": "@ai-sdk/openai" if model.api_format == ApiFormat.OPENAI else "@ai-sdk/openai-compatible",
-                    "options": {"baseURL": provider.gateway, "apiKey": provider.api_key},
+                    "options": provider_options,
                     "models": projected,
                 }
             permissions = OpenCodeHarnessFactory.resolvePermissions(

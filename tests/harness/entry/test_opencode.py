@@ -993,3 +993,28 @@ def test_cancelled_run_with_malformed_pending_part_preserves_cancelled(tmp_path)
     result = harness._run(CancelledWithBadPart(), product, AgentResult())
     assert result.status == "cancelled"
     assert result.error is None
+
+
+@pytest.mark.integration
+def test_provider_overlay_includes_custom_headers_when_present(tmp_path):
+    model = ModelSpec("cannbot", ApiFormat.OPENAI_COMPATIBLE, "DeepSeek-V4.1-Flash")
+    spec = ProviderSpec(
+        "cannbot",
+        ApiFormat.OPENAI_COMPATIBLE,
+        "https://cannbot.hicann.cn/gateway/compatible-mode/v1",
+        "jwt-secret",
+        (),
+        {"x-api-vkey": "vk-secret"},
+    )
+    config = agentConfig(tmp_path, spec=spec, model=model)
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("question")]), tmp_path)
+    execution = ScriptedExecution()
+    result = harness._run(execution, product, AgentResult())
+    assert result.status == "succeeded"
+    overlay = json.loads(execution.calls[2][1]["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert overlay["provider"]["cannbot"]["options"] == {
+        "baseURL": "https://cannbot.hicann.cn/gateway/compatible-mode/v1",
+        "apiKey": "jwt-secret",
+        "headers": {"x-api-vkey": "vk-secret"},
+    }

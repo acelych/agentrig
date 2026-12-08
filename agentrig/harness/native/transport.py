@@ -28,22 +28,35 @@ if __name__ == "__main__":
         apiKey = payload.get("apiKey")
         requestTimeout = payload["requestTimeout"]
         reasoningEffort = payload.get("reasoning_effort")
+        extraHeaders = payload.get("headers", {})
         if (not isinstance(url, str) or not url or not isinstance(model, str) or not model
                 or not isinstance(messages, list) or not isinstance(tools, list)
                 or apiKey is not None and (not isinstance(apiKey, str) or not apiKey)
                 or reasoningEffort is not None and (not isinstance(reasoningEffort, str) or not reasoningEffort.strip())
+                or not isinstance(extraHeaders, dict)
                 or isinstance(requestTimeout, bool) or not isinstance(requestTimeout, (int, float))
                 or not math.isfinite(requestTimeout) or requestTimeout <= 0):
             raise ValueError
+        reserved = {"authorization", "content-type", "host", "content-length"}
+        seenHeaders = set()
+        for key, value in extraHeaders.items():
+            if (not isinstance(key, str) or not key
+                    or any(ord(char) <= 32 or ord(char) >= 127 or char in '():<>@,;:\\"/[]?={}' for char in key)
+                    or key.lower() in reserved or key.lower() in seenHeaders
+                    or not isinstance(value, str)
+                    or any((ord(char) < 32 and char != "\t") or ord(char) == 127 for char in value)):
+                raise ValueError
+            seenHeaders.add(key.lower())
         body = {"model": model, "messages": messages, "stream": False}
         if tools:
             body.update({"tools": tools, "tool_choice": "auto"})
         if reasoningEffort is not None:
             body["reasoning_effort"] = reasoningEffort
         headers = {
-            "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "agentrig/0.1.0",
+            **extraHeaders,
+            "Content-Type": "application/json",
         }
         if apiKey is not None:
             headers["Authorization"] = "Bearer " + apiKey

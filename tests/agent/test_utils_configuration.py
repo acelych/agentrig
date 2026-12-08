@@ -643,3 +643,86 @@ def test_env_close_is_idempotent_when_owned_workspace_was_removed(tmp_path):
     env.close()
     assert env.workspace is None and not env.owns_workspace
     env.close()
+
+
+@pytest.mark.unit
+def test_provider_spec_headers_validation_redaction_and_roundtrip():
+    spec = ProviderSpec(
+        "cannbot",
+        ApiFormat.OPENAI_COMPATIBLE,
+        "https://example.test/v1",
+        "jwt-secret",
+        (),
+        {"x-api-vkey": "vk-secret", "X-Tenant": "team-a"},
+    )
+    assert dict(spec.headers) == {"x-api-vkey": "vk-secret", "X-Tenant": "team-a"}
+    assert "vk-secret" not in repr(spec)
+    assert "jwt-secret" not in repr(spec)
+    with pytest.raises(TypeError):
+        spec.headers["x-api-vkey"] = "mutated"
+
+    exported = spec.toJson()
+    assert exported["headers"] == {"x-api-vkey": "vk-secret", "X-Tenant": "team-a"}
+    assert ProviderSpec.fromJson(exported) == spec
+
+    legacy = dict(exported)
+    del legacy["headers"]
+    restored_legacy = ProviderSpec.fromJson(legacy)
+    assert dict(restored_legacy.headers) == {}
+
+    for bad_headers in (
+        {"Authorization": "Bearer other"},
+        {"content-type": "text/plain"},
+        {"Host": "evil.test"},
+        {"Content-Length": "10"},
+        {"x-api-vkey": "a", "X-API-VKEY": "b"},
+        {"bad header": "value"},
+        {"bad:header": "value"},
+        {"x-api-vkey": "line1\r\nInjected: yes"},
+        {"x-api-vkey": 123},
+        ["not-a-mapping"],
+    ):
+        with pytest.raises(ValueError):
+            ProviderSpec("cannbot", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "jwt", (), bad_headers)
+
+
+@pytest.mark.unit
+def test_provider_model_discovery_forwards_custom_headers(monkeypatch):
+    import agentrig.utils.configbuilder as module
+
+    seen_headers = []
+
+    class FakeResponse:
+        def __init__(self, body):
+            self._body = body
+
+        def read(self, size=-1):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def open_url(request, timeout=None):
+        seen_headers.append((request.full_url, {k.lower(): v for k, v in request.header_items()}))
+        if request.full_url.endswith("/models"):
+            return FakeResponse(json.dumps({"data": [{"id": "m1"}]}).encode("utf-8"))
+        return FakeResponse(b"{}")
+
+    monkeypatch.setattr(module, "urlopen", open_url)
+    spec = ProviderSpec(
+        "cannbot",
+        ApiFormat.OPENAI_COMPATIBLE,
+        "https://example.test/v1",
+        "jwt-secret",
+        (),
+        {"x-api-vkey": "vk-secret"},
+    )
+    models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
+    assert [m.name for m in models] == ["m1"]
+    assert len(seen_headers) == 2
+    for _, headers in seen_headers:
+        assert headers["authorization"] == "Bearer jwt-secret"
+        assert headers["x-api-vkey"] == "vk-secret"

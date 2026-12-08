@@ -106,8 +106,16 @@ def sanitize_document(doc: dict | None) -> dict | None:
     providers = copy.get("provider_config")
     if isinstance(providers, list):
         for entry in providers:
-            if isinstance(entry, dict) and isinstance(entry.get("api_key"), str):
+            if not isinstance(entry, dict):
+                continue
+            if isinstance(entry.get("api_key"), str):
                 entry["api_key"] = mask_secret(entry["api_key"])
+            headers = entry.get("headers")
+            if isinstance(headers, dict):
+                entry["headers"] = {
+                    key: mask_secret(val) if isinstance(val, str) else val
+                    for key, val in headers.items()
+                }
     return copy
 
 
@@ -249,7 +257,8 @@ class ConfigManager:
                 Option("__add__", "+ Add provider", "register a new API provider", shortcut="a"),
             ]
             for name, spec in providers.items():
-                hint = f"{spec.api_format.value} · {spec.gateway} · {mask_secret(spec.api_key)} · {len(spec.models)} models"
+                headers_hint = f" · {len(spec.headers)} headers" if spec.headers else ""
+                hint = f"{spec.api_format.value} · {spec.gateway} · {mask_secret(spec.api_key)}{headers_hint} · {len(spec.models)} models"
                 options.append(Option(name, name, hint))
             options.append(Option("__back__", "Back", "return to main menu", shortcut="q"))
 
@@ -308,16 +317,27 @@ class ConfigManager:
         if api_key is None:
             return
 
+        headers: dict[str, str] = {}
+        if prompt_confirm("Configure custom HTTP headers (e.g. x-api-vkey)?", default=False):
+            changed, value = edit_json_object("headers", None)
+            if changed and value is not None:
+                try:
+                    ProviderSpec(name, api_format, gateway, api_key, (), value)
+                except ValueError as error:
+                    status_err(f"invalid headers: {error}")
+                    return
+                headers = dict(value)
+
         models: list[ModelSpec] = []
         if prompt_confirm("Fetch available models from /models now?", default=True):
-            fetched = self._fetch_provider_models(name, api_format, gateway, api_key)
+            fetched = self._fetch_provider_models(name, api_format, gateway, api_key, headers)
             if fetched is not None:
                 selected = self._pick_models_multi(fetched, preselected=set())
                 if selected is not None:
                     models = selected
 
         try:
-            spec = ProviderSpec(name, api_format, gateway, api_key, tuple(models))
+            spec = ProviderSpec(name, api_format, gateway, api_key, tuple(models), headers)
         except ValueError as error:
             status_err(str(error))
             return
@@ -333,12 +353,18 @@ class ConfigManager:
             if spec is None:
                 return
 
+            headers_display = (
+                ", ".join(f"{key}={mask_secret(val)}" for key, val in spec.headers.items())
+                if spec.headers
+                else "-"
+            )
             render_panel(
                 f"Provider: {name}",
                 [
                     ("API Format", spec.api_format.value),
                     ("Gateway", spec.gateway),
                     ("API Key", mask_secret(spec.api_key)),
+                    ("Headers", headers_display),
                     ("Models", str(len(spec.models))),
                 ],
             )
@@ -359,7 +385,7 @@ class ConfigManager:
             choice = select_one(
                 f"Manage '{name}'",
                 [
-                    Option("edit", "Edit connection", "api_format, gateway, api_key", shortcut="1"),
+                    Option("edit", "Edit connection", "api_format, gateway, api_key, headers", shortcut="1"),
                     Option("models", "Manage models", "fetch / add / edit / remove declared models", shortcut="2"),
                     Option("verify", "Verify connectivity", "test /models endpoint (and optional model)", shortcut="3"),
                     Option("delete", "Delete provider", "remove from config.json", shortcut="4"),
@@ -407,6 +433,12 @@ class ConfigManager:
             return
         api_key = new_key if new_key else spec.api_key
 
+        headers = dict(spec.headers)
+        if prompt_confirm("Edit custom HTTP headers?", default=False):
+            changed, value = edit_json_object("headers", headers or None)
+            if changed:
+                headers = {} if value is None else dict(value)
+
         updated_models = tuple(
             ModelSpec(
                 provider=name,
@@ -420,7 +452,7 @@ class ConfigManager:
             for m in spec.models
         )
         try:
-            new_spec = ProviderSpec(name, api_format, gateway, api_key, updated_models)
+            new_spec = ProviderSpec(name, api_format, gateway, api_key, updated_models, headers)
         except ValueError as error:
             status_err(str(error))
             return
@@ -469,7 +501,7 @@ class ConfigManager:
             if choice is None or choice == "back":
                 return
             if choice == "fetch":
-                fetched = self._fetch_provider_models(name, spec.api_format, spec.gateway, spec.api_key)
+                fetched = self._fetch_provider_models(name, spec.api_format, spec.gateway, spec.api_key, spec.headers)
                 if fetched is None:
                     continue
                 existing_by_name = {m.name: m for m in spec.models}
@@ -505,13 +537,13 @@ class ConfigManager:
                 if changed == 0:
                     status_info("no new models or efforts to update")
                     continue
-                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, tuple(merged))
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, tuple(merged), spec.headers)
                 self.apply_patch(builder, {"provider_config": {name: new_spec}})
             elif choice == "add":
                 model = self._prompt_model_spec(name, spec.api_format, existing_names={m.name for m in spec.models})
                 if model is None:
                     continue
-                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, (*spec.models, model))
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, (*spec.models, model), spec.headers)
                 self.apply_patch(builder, {"provider_config": {name: new_spec}})
             elif choice == "edit":
                 picked = select_one(
@@ -525,7 +557,7 @@ class ConfigManager:
                 if edited is None:
                     continue
                 updated_models = tuple(edited if m.name == picked.name else m for m in spec.models)
-                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, updated_models)
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, updated_models, spec.headers)
                 self.apply_patch(builder, {"provider_config": {name: new_spec}})
             elif choice == "remove":
                 to_remove = select_many(
@@ -536,7 +568,7 @@ class ConfigManager:
                     continue
                 remove_set = set(to_remove)
                 kept = tuple(m for m in spec.models if m.name not in remove_set)
-                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, kept)
+                new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, kept, spec.headers)
                 self.apply_patch(builder, {"provider_config": {name: new_spec}})
 
     def _prompt_model_spec(
@@ -604,11 +636,11 @@ class ConfigManager:
             return None
 
     def _fetch_provider_models(
-        self, name: str, api_format: ApiFormat, gateway: str, api_key: str,
+        self, name: str, api_format: ApiFormat, gateway: str, api_key: str, headers: dict[str, str] | None = None,
     ) -> tuple[ModelSpec, ...] | None:
         status_info(f"fetching {gateway.rstrip('/')}/models (probing reasoning efforts) ...")
         try:
-            spec = ProviderSpec(name, api_format, gateway, api_key)
+            spec = ProviderSpec(name, api_format, gateway, api_key, (), headers or {})
             models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
         except Exception as error:
             status_err(f"model discovery failed: {error}")
@@ -779,7 +811,7 @@ class ConfigManager:
             if not isinstance(prov_name, str):
                 return
             spec = providers[prov_name]
-            fetched = self._fetch_provider_models(prov_name, spec.api_format, spec.gateway, spec.api_key)
+            fetched = self._fetch_provider_models(prov_name, spec.api_format, spec.gateway, spec.api_key, spec.headers)
             if not fetched:
                 return
             picked = select_one(

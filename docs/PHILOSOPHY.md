@@ -40,8 +40,8 @@
 | --- | --- | --- | --- |
 | **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、操作自由无副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；实例输入使用同名 callable + 私有存储，目录基线使用公开类常量；单向经 `build()` 跨越到运行实存 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（聚合 `EnvConfig` / `HarnessConfig` / `ProviderConfig`，并携带蓝图快照 `builder`） | 唯一运行配置管理者；`EnvConfig` 只存生效运行态，`ProviderConfig` 只存生效单 `spec` 与 `model`，静态蓝图与多 provider 候选池统一保留在 `cfg.builder` 快照中；不受后续静态文件变更追改 |
-| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其不可分割的执行肢体 | `Agent` + `Harness` + `Execution`（`agent.exe`） | 三者生命周期严格同构（同生共死，支持 `with` 上下文管理）；**主体的连续产品体验优先于底层机制的离散实现** |
-| **④ 独立记录与事实载体（Independent Record）** | 脱离单次执行主体而独立存续的对话与运行结果 | `AgentContext`、`AgentResult`（`AgentResultStatus`） | 归属调用方，**不随 `Agent` 消亡**；追求绝对保真，不留影子副本 |
+| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其不可分割的执行肢体 | `Agent` + `Harness` + `Execution`（`agent.exe`）+ 可选 `CliTool` | 三者生命周期严格同构（同生共死，支持 `with` 上下文管理）；`CliTool` 含运行期回调与 IPC 子线程，仅在构造 `Agent` 时挂载而不进入静态 `ConfigBuilder`；**主体的连续产品体验优先于底层机制的离散实现** |
+| **④ 独立记录与事实载体（Independent Record）** | 脱离单次执行主体而独立存续的对话与运行结果 | `AgentContext`、`AgentResult`（`AgentResultStatus`、`CliToolResult`） | 归属调用方，**不随 `Agent` 消亡**；追求绝对保真，不留影子副本 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
 
 这套范畴划分直接给出两条刚性的生命周期判据：

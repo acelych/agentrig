@@ -1,10 +1,12 @@
 classDiagram
     direction TB
     class Agent {
-        +Agent(builder)
+        +Agent(builder, cli_tools=None)
         +cfg : AgentConfig
         +exe : Execution
         -_harness : Harness
+        -_cli_tools : Dict~String,CliTool~
+        -_cli_socket_dir : Optional~Path~
         -_run_lock : Lock
         -_cancel_lock : Lock
         -_closed : bool
@@ -37,6 +39,7 @@ classDiagram
             +text : String
             +error : Optional~String~
             +artifacts : Mapping
+            +cli_tools : Mapping~String,CliToolResult~
             +complete : bool
             +context_id : String
             +added_turn_ids : Tuple~String~
@@ -45,6 +48,7 @@ classDiagram
             +markRunning() AgentResult
             +appendText(text) AgentResult
             +addArtifact(name, path) AgentResult
+            +setCliTools(results) AgentResult
             +markSucceeded() AgentResult
             +markFailed(error) AgentResult
             +markCancelled() AgentResult
@@ -329,6 +333,7 @@ classDiagram
             +default(builder)$*
             +getProvidedModelList() Tuple~ModelSpec~$
             +getHarnessOptions() Optional~Mapping~$
+            +canExecuteCommands(builder) bool$
             +getPosixRuntimePaths(executable) Tuple~RequiredPath~$
             +getRequiredPaths(env_vals, home_cache) Tuple~RequiredPath~$
             +createHarness(config) Harness$*
@@ -438,15 +443,44 @@ classDiagram
             +ExecutionResult(status, returncode, stdout, stderr, error)
         }
     }
+    namespace CliTools {
+        class CliToolResult {
+            <<value object>>
+            +name : String
+            +calls : int
+            +answers : Tuple~Object~
+            +errors : Tuple~String~
+        }
+        class CliTool {
+            <<abstract>>
+            +name : String$*
+            +desc : String$*
+            -_socket : Optional~Socket~
+            -_thread : Optional~Thread~
+            -_result : Optional~CliToolResult~
+            +CliTool()
+            +__init_subclass__(**kwargs)$
+            +schema() Mapping*
+            +hookQuery() Object
+            +hookReply(data) Object
+            +fetch(result : AgentResult) CliToolResult$
+            +start(socket_path : Path)
+            +stop() CliToolResult
+        }
+    }
     Agent *-- AgentConfig : cfg
     Agent *-- Harness : harness
     Agent *-- Execution : exe
+    Agent o-- "0..*" CliTool : cli_tools
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> AgentContext : 运行期借用与实时追加
     Agent ..> AgentResult : «create»
     Agent ..> TurnContext : stream／astream 实时产出
     Agent ..> AgentConfigBuilder : 构造参数
     AgentResult --> AgentResultStatus : status
+    AgentResult o-- "0..*" CliToolResult : cli_tools
+    CliTool ..> AgentResult : fetch(result)
+    CliTool ..> CliToolResult : returns
     AgentConfig *-- EnvConfig : env
     AgentConfig *-- HarnessConfig : harness
     AgentConfig *-- ProviderConfig : provider

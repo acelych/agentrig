@@ -130,8 +130,8 @@ class AcmeHarnessFactory(HarnessFactory):
    - 如果产品围绕长生命周期的会话文档和事件流工作（类似 OpenCode），把已消费集合记在 `HarnessContext` 上，在流式回调和 `_run` 的 `finally` 里幂等拉取增量。
 3. **私有临时目录只声明，不自建也不自删**。`getRequiredPaths` 只需返回带 `owned=True` 的 `RequiredPath`，不要在里面偷偷 `mkdir`，也不要在 `Harness.close()` 里自己 `rmtree`。创建、失败回滚与退出清理全部交给 `AgentConfigBuilder.build()` 和 `AgentConfig.close()` 统一负责。
 4. **不要在 `sandbox` 配置期偷跑外部进程**。沙箱模式下，`validate()` 和 `default()` 不应直接启动目标 CLI（`default()` 仍可直接读取宿主机 `os.environ` 中的本机产品配置文件，不消费 `builder.env.env_vals()`）；版本探测等外部命令应放到 `_run` 里经由 `execution.execute(...)` 在隔离边界内执行。
-5. **诚实报错，不做静默降级**。非交互模式下拒绝 `"ask"` 权限；无法把 `model.effort` 真实传给上游时在 `validate()` 拒绝；不要把进程退出码 `0` 当作会话成功；算不准的 `tokenUsage` 直接返回 `None`。
+5. **诚实报错，不做静默降级**。非交互模式下拒绝 `"ask"` 权限；无法把 `model.effort` 真实传给上游时在 `validate()` 拒绝；若产品支持运行期命令工具并希望配合 `CliTool` 使用，需同时覆写 `canExecuteCommands(cls, builder)` 诚实报告当前选项是否已授予命令执行权限；不要把进程退出码 `0` 当作会话成功；算不准的 `tokenUsage` 直接返回 `None`。
 
 ---
 
-上一篇：[04. 上下文、持久化与跨产品切换](04-context.md) ｜ 查阅完整接口：[参考手册](reference/README.md)
+上一篇：[04. 上下文、持久化与跨产品切换](04-context.md) ｜ 下一篇：[06. 自定义 CLI 工具与结构化反馈](06-clitool.md) ｜ 查阅完整接口：[参考手册](reference/README.md)

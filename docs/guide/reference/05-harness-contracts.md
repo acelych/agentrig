@@ -61,6 +61,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **可选覆写的类方法**
   - `getProvidedModelList(cls) -> tuple[ModelSpec, ...]`：默认返回 `()`。
   - `getHarnessOptions(cls) -> Mapping[str, object] | None`：默认返回 `None`。
+  - `canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool`：核验当前 Builder 选项是否已实际授予命令执行能力（供 `Agent(builder, cli_tools=...)` 构造期前置拦截），默认返回 `False`。
   - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[RequiredPath, ...]`：仅在 `"sandbox"` 模式下由 `build()` 调用，默认返回 `()`。
 - **内置共享工具类方法**
   - `getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]`：为外部二进制自动收集只读依赖路径，包括目标可执行文件及其真实路径、multiarch 共享库目录、ELF 动态链接器、默认 SSL/TLS CA 证书及 DNS 配置文件（`/etc/resolv.conf`、`/etc/hosts`、`/etc/nsswitch.conf`、`/etc/gai.conf`），自动过滤 `/`、`/proc`、`/dev` 与 `Path.home()`。
@@ -147,6 +148,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `harness.options` 只允许两个键：`requestTimeout`（有限正数，默认 `60` 秒，作用于单次 HTTP 请求）和 `allowedTools`（字符串列表，默认 `[]`，只接受 `NativeHarness.KNOWN_TOOLS` 中的成员）。
 - **`getProvidedModelList()`**：返回 `()`。
 - **`getHarnessOptions()`**：返回 `{"allowedTools": ["run_command"]}`。
+- **`canExecuteCommands(builder)`**：检查 `builder.harness.options().get("allowedTools", ())` 中是否包含 `"run_command"`。
 - **`getRequiredPaths(env_vals, home_cache)`**：组合 `getPosixRuntimePaths(sys.executable)` 与当前 Python 标准库、库目录及 `transport.py` 的只读路径；不请求任何可写或 `owned` 目录。
 - **`createHarness(config)`**：返回 `NativeHarness(config, NativeSerializer())`。
 
@@ -208,6 +210,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `permissions: "allow" | "deny" | Mapping[str, ...]`：非交互权限策略，默认 `"deny"`；`validate()` 严格拒绝 `"ask"`，不静默继承宿主交互权限。
 - **`default(builder)`**：只依据宿主机 `os.environ` 按 `OPENCODE_CONFIG`、`XDG_CONFIG_HOME/opencode/opencode.json`、`HOME/.config/opencode/opencode.json` 顺序读取本机配置（不消费 `builder.env.env_vals()`）；把其中出现的 `"ask"` 权限降级为 `"deny"` 并发出告警；清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型（调用无参 `getProvidedModelList()` 匹配，`sandbox` 模式下跳过调用外部 `opencode`）与 `options`。
 - **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射；当显式配置了 `providers` 时，要求选定 `model.effort` 属于 OpenCode overlay 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），未配置 `providers` 时由 OpenCode 按原生目录结合 `--variant` 解析。
+- **`canExecuteCommands(builder)`**：按 `resolvePermissions(options.get("permissions", "deny"), default_deny=True)` 解析后核验是否放行 `bash` 命令执行（默认 `"deny"` 时返回 `False`）。
 - **`getRequiredPaths(env_vals, home_cache)`**：返回 `getPosixRuntimePaths(executable)` 加上一个位于 `home_cache / "opencode" / "agent-<uuid>"` 的 `RequiredPath(..., writable=True, owned=True)` 独占子目录，用于承载该实例隔离的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。
 - **`createHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
 

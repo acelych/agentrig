@@ -16,7 +16,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ## 核心构成
 
-- **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult` / `AgentResultStatus`。支持 `with` 上下文管理与 `run` / `stream` / `arun` / `astream`。
+- **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`CliTool`、`CliToolResult`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult` / `AgentResultStatus`。支持 `with` 上下文管理、`run` / `stream` / `arun` / `astream` 与运行期 CLI 工具挂载。
 - **`agentrig.harness`**（扩展契约与内置产品族）：定义 `HarnessFactory` / `Harness` / `HarnessSerializer` / `HarnessContext`，通过 `__all__` 显式导出具体工厂。当前内置两个产品：
   - `native`：基于独立 `python -I` 子进程的最小 OpenAI-compatible 模型循环与显式授权的 `run_command` 工具。
   - `opencode`：对接本机外部 `opencode` CLI，支持其原生工具集与逐行 NDJSON 增量输出。
@@ -75,8 +75,8 @@ python -m pytest -q
 
 ## 文档
 
-- [使用指南](docs/guide/README.md)：按真实工程目标组织的实务教程（配置、执行与流式观测、沙箱隔离、上下文复用与扩展 Harness）。
-- [类型与结构参考手册](docs/guide/reference/README.md)：五大板块覆盖全部 50 个建模类的完整契约、设计亮点与边界红线。
+- [使用指南](docs/guide/README.md)：按真实工程目标组织的实务教程（配置、执行与流式观测、沙箱隔离、上下文复用、扩展 Harness 与自定义 CLI 工具）。
+- [类型与结构参考手册](docs/guide/reference/README.md)：五大板块覆盖全部 52 个建模类的完整契约、设计亮点与边界红线。
 - [设计契约](docs/AGENT.md)：参与者、依赖规则、配置管理、上下文与两套产品的完整规格。
 - [设计哲学与模式](docs/PHILOSOPHY.md)：软件本体论、五种对象范畴、模式取舍与反模式红线。
 - [类模型](docs/mmds/agent-class-model.mmd)：Mermaid UML 结构基线。

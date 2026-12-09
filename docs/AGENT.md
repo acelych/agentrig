@@ -165,6 +165,13 @@ HarnessFactory 是无运行状态的抽象工厂，公开 `name`、`validate(bui
 agentrig/
   __init__.py         # Agent 与明确的公共出口
   agent.py            # Agent 工作对象
+  clits/              # CliTool、CliToolResult、固定薄客户端与 agentrig-cli-tools Skill 目录
+    __init__.py
+    clits.py
+    client.py
+    AGENTRIG_TOOL
+    agentrig-cli-tools/
+      SKILL.md
   utils/config.py     # AgentConfig、HarnessConfig、ProviderConfig 与 ModelSpec 等值
   utils/configbuilder.py  # AgentConfigBuilder、ProviderConfigBuilder、持久化及嵌套 Builder
   utils/              # AgentConfig、AgentContext、AgentResult 等通用值与上下文契约
@@ -213,7 +220,7 @@ AgentConfig 聚合三块运行态子配置——`harness : HarnessConfig(name, o
 
 **外部看到的是一个可配置、可复用的 Agent 执行器。** 调用方为它选择执行实现、提供指导与执行条件，再提交任务，取得结果或继续已有会话。agent／harness／exec 是内部责任划分，调用方通过单一入口使用。
 
-包名为 **`agentrig`**，根入口导出 `Agent`、`AgentConfig`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`ApiFormat`、`ModelSpec`、`ProviderSpec`、`AgentContext`、`AgentResult`、`AgentResultStatus`，以及调用方编辑上下文所需的上下文与 ToolCall 类型。配置值与上下文定义在 utils，Builder 定义在 `utils/configbuilder.py`。`HarnessFactory`、`Harness`、`HarnessSerializer`、`HarnessContext` 与 `RequiredPath` 是 `agentrig.harness` 的扩展合同；Builder 只经公开出口解析产品。`EnvConfigBuilder` 暴露 `HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 类常量；`EnvConfig` 冻结这三个目录值，并只保存运行态 `workspace`、`owns_workspace`、`paths`、`owned_paths`、`mode` 与动态环境接口（`getEnv`／`setEnv`／`updateEnv`／`unsetEnv`），静态蓝图输入留在 `AgentConfig.builder` 快照中。具体产品 Context 和原生事件留在产品边界。
+包名为 **`agentrig`**，根入口导出 `Agent`、`AgentConfig`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`CliTool`、`CliToolResult`、`ApiFormat`、`ModelSpec`、`ProviderSpec`、`AgentContext`、`AgentResult`、`AgentResultStatus`，以及调用方编辑上下文所需的上下文与 ToolCall 类型。配置值与上下文定义在 utils，Builder 定义在 `utils/configbuilder.py`，CLI 工具契约、固定薄客户端与 Skill 文档目录定义在 `clits/`。`HarnessFactory`、`Harness`、`HarnessSerializer`、`HarnessContext` 与 `RequiredPath` 是 `agentrig.harness` 的扩展合同；Builder 只经公开出口解析产品。`EnvConfigBuilder` 暴露 `HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 类常量；`EnvConfig` 冻结这三个目录值，并只保存运行态 `workspace`、`owns_workspace`、`paths`、`owned_paths`、`mode` 与动态环境接口（`getEnv`／`setEnv`／`updateEnv`／`unsetEnv`），静态蓝图输入留在 `AgentConfig.builder` 快照中。具体产品 Context 和原生事件留在产品边界。
 
 普通调用使用 `Agent`、`AgentConfigBuilder`、`AgentContext` 与 `AgentResult`；`Agent` 直接承担任务，支持 `with Agent(builder) as agent:`，提供 `run`／`stream`／`arun`／`astream`。高级接入与具体实现扩展复用已有设施：
 
@@ -223,6 +230,7 @@ AgentConfig 聚合三块运行态子配置——`harness : HarnessConfig(name, o
 | 声明指导与材料 | `AgentContext` | 直接 `AgentContext()` 创建并编辑 `persist.system`／`project` 和 `turns` 有序列表；产品 Serializer 负责投影 |
 | 保存或延续对话 | `AgentContext.defaultDirectory`／`save`／`load`／`listContexts` | `AgentContext()` 新建调用方持有的实例；省略目录时使用 `EnvConfigBuilder.HOME_CONTEXTS`，也可显式传任意 contexts 目录，无需先构造 `Agent` |
 | 设置执行约束与常驻环境 | `EnvConfig`、`Agent.cfg.env`、`Agent.exe` | 调用方在 Builder 设置工作区、额外可见路径、初始环境变量与模式；运行期动态环境变量通过 `agent.cfg.env.setEnv/updateEnv/unsetEnv` 维护；Agent 构造时创建常驻 `agent.exe`，`close()` 时关闭 |
+| 挂载自定义 CLI 工具 | `CliTool`、`CliToolResult`、`Agent(builder, cli_tools=...)` | 通过继承 `CliTool`（声明抽象类属性 `name`/`desc`，实现 `schema()`，按需覆写 `hookQuery()` / `hookReply(data)`）在构造 `Agent` 时挂载单个或多个工具；每轮运行自动以 `agentrig-cli-tools` skill 注入指引、配置 `AGENTRIG_TOOL` 命令与环境变量、起停 IPC 子线程并通过 `MyTool.fetch(result)` 取出本轮 `CliToolResult` |
 | 接入新 harness（扩展点） | `HarnessFactory` 产品族 | 导出具体 Factory，并提供匹配的 `Harness`（实现 `_run`）、无状态 `Serializer`（实现 `serialize`、`deserialize` 与 `tokenUsage`）与 `Context`；无需修改名称映射表 |
 | 使用执行设施（扩展点） | `agentrig.exec.Execution`／`ExecutionResult` | 具体 Harness 从 `run`/`_run` 参数取得常驻 `Execution`，执行命令（可附单条命令 `env` 覆盖及 `on_stdout`/`on_stderr` 回调）并消费 `ExecutionResult`；不自行创建 Execution，也不把命令结果直接并入 `AgentResult` |
 
@@ -417,7 +425,7 @@ Agent 持有 AgentConfig、当前 Harness 与常驻 Execution（`agent.exe`）�
 
 图中实线表示持有引用，虚线表示调用、创建或返回对象。Agent 组合持有 AgentConfig、Factory 创建的 Harness 和常驻 Execution。EnvConfig、ProviderConfig（含单 `spec` 与 `model`）、HarnessConfig 与构建期蓝图快照 `builder` 是 AgentConfig 的组成部分。AgentConfigBuilder 组合三个子 Builder（`env`、`harness`、`provider`）；EnvConfigBuilder 的 HOME 系列是类常量，其余实例输入遵循 callable 规范。根 Builder 仅在 sandbox 合并 `Factory.getRequiredPaths(env_vals, HOME_CACHE)`。AgentContext 组合 PersistContext、聚合 turns，并依赖 EnvConfigBuilder 的默认 contexts 常量；不保存 Builder 或目录字段。其余 TurnContext、结果与产品关系按类图定义。
 
-Agent 直接位于图的顶层。Utils 对应配置值、上下文与 AgentResult／AgentResultStatus；Construction 对应 Builder；HarnessContracts、OpenCodeProduct、NativeProduct、Exec 分别对应抽象工厂／产品合同、两个具体产品族和执行设施。HarnessConfig 只保存 name/options 纯值；Builder 通过公开 Factory 出口校验，Config 不导入执行类型。不存在与 `default` 重合的 `prepare`、Factory 注册表、provider 元数据字段或分散校验 hook。ModelSpec 既表达 provider／Factory 给出的能力，也表达最终选中的 effort，并负责自身显示格式；不存在 ModelConfig 或 ModelEntry。
+Agent 直接位于图的顶层。Utils 对应配置值、上下文与 AgentResult／AgentResultStatus；Construction 对应 Builder；CliTools 对应 CLI 工具契约与单轮结果值（CliTool／CliToolResult）；HarnessContracts、OpenCodeProduct、NativeProduct、Exec 分别对应抽象工厂／产品合同、两个具体产品族和执行设施。HarnessConfig 只保存 name/options 纯值；Builder 通过公开 Factory 出口校验，Config 不导入执行类型。不存在与 `default` 重合的 `prepare`、Factory 注册表、provider 元数据字段或分散校验 hook。ModelSpec 既表达 provider／Factory 给出的能力，也表达最终选中的 effort，并负责自身显示格式；不存在 ModelConfig 或 ModelEntry。
 
 Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独立蓝图序列化（`save`/`load`）、Factory 解析与候选校验。上下文持久化由 AgentContext 完成，省略目录时读取 `EnvConfigBuilder.HOME_CONTEXTS`。
 
@@ -426,9 +434,9 @@ Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独
 | 类型／入口 | 接口 | 契约 |
 | --- | --- | --- |
 | AgentContext | `AgentContext(*, persist=None, turns=None)`、公开 id、revision、persist、可编辑 turns、实例锁 `lock`、`fork()`、`defaultDirectory()`、`save(directory=None)`、`load(id, directory=None)`、`listContexts(directory=None)` | 调用方持有的独立实例；id 自动生成为 Unix 毫秒时间戳加 6 位十六进制随机后缀，revision 初始为 0 并由 load/save 恢复或递增。id/revision 都不是构造参数，也不另设 setter；Context 不含目录状态，公开实例锁供 Agent 执行、`fork()` 与调用方协同使用。默认目录直接取 `EnvConfigBuilder.HOME_CONTEXTS`，显式目录可覆盖；无需活体 Agent，Agent.close 不影响实例或文件。 |
-| Agent | 构造参数见 2.6；`cfg`、`exe`、`__enter__`/`__exit__`、`copyWorkspace(destination)`、`run`/`stream`/`arun`/`astream`、`tokenUsage`、`cancel()`、`close()` | 持有 AgentConfig、Factory 创建的 Harness 和常驻 Execution（`exe`），不另持 Factory、EnvConfig、ProviderConfig、ModelSpec 或 AgentResult，不兼任上下文文件仓库。支持 `with Agent(builder) as agent:`；构造时由 Builder 解析／校验 Factory、合并所需路径并冻结 cfg，再由同一 Factory 创建产品族并拉起常驻 `exe`；串行调用，每次调用复位取消标记并先用候选上下文完成前置校验与 `serialize`，首个有效输出到达时由调用方线程先追加 `Prompt` 再追加并产出该 `TurnContext`，零输出时不写入 Prompt，末尾产出权威 `AgentResult`；`close` 统一关闭 Harness、`exe` 并释放自有资源。 |
-| AgentResult / AgentResultStatus | `status: AgentResultStatus`（`PENDING`/`RUNNING`/`SUCCEEDED`/`FAILED`/`CANCELLED`/`UNSUPPORTED`）、`text`、`error`、`artifacts`、`complete`、`context_id`、`added_turn_ids`、`turns` 及公开更新方法（`markFailed(error)` 不再含 `error_kind`） | utils 层拥有的单次运行记录与闭合状态枚举。Agent 开始调用时创建并在结束时返回／末尾产出；Harness 和调用链更新同一实例。`complete`（`status == AgentResultStatus.SUCCEEDED`）表示模型会话实际到达正常完成态；`added_turn_ids` 精确指出本次追加且最终保留的 TurnContext，`turns` 等于其数量；具体 Prompt、Reasoning、Answer 与 ToolCall（含工具失败/拒权）由调用方从 `AgentContext.turns` 查询。 |
-| 普通构造入口 | `Agent(builder)` | 调用方提供 Builder；Agent 负责校验、冻结配置并创建运行产品 |
+| Agent | 构造参数见 2.6（`Agent(builder, cli_tools=None)`）；`cfg`、`exe`、`__enter__`/`__exit__`、`copyWorkspace(destination)`、`run`/`stream`/`arun`/`astream`、`tokenUsage`、`cancel()`、`close()` | 持有 AgentConfig、Factory 创建的 Harness、常驻 Execution（`exe`）及可选 `CliTool` 映射（`-_cli_tools`）与临时 socket 目录（`-_cli_socket_dir`），不另持 Factory、EnvConfig、ProviderConfig、ModelSpec 或 AgentResult，不兼任上下文文件仓库。支持 `with Agent(builder, cli_tools=...) as agent:`；若传入 `cli_tools`，先核验 `Factory.canExecuteCommands(builder)`（未授权命令执行直接报错），在 `/tmp` 下创建 `0700` 短路径独占 socket 目录，在内部克隆蓝图将 `agentrig/clits/` 加入 `PATH` 头部、配置 `AGENTRIG_TOOL` 入口及内部通信环境变量，并在 `sandbox` 下合并 `agentrig/clits/`（只读，含 `AGENTRIG_TOOL`、`client.py` 与 `agentrig-cli-tools/SKILL.md`）、`/bin/sh`、Python 只读依赖与可写 socket 目录后构建冻结 cfg（`cfg.builder` 仍保持调用方原始纯净蓝图）；串行调用，每次调用复位取消标记，在已授权目录下为各工具执行 `tool.start(socket_path)` 启动本轮子线程，并在候选上下文副本的 `SystemContext.skills` 自动注入 `"agentrig-cli-tools"` skill 目录（不原地修改调用方 `AgentContext`），首个有效输出到达时由调用方线程先追加 `Prompt` 再追加并产出该 `TurnContext`，零输出时不写入 Prompt，末尾对各工具执行 `tool.stop()` 回收子线程并将返回的 `CliToolResult` 映射写入权威 `AgentResult.cli_tools` 后产出；`close` 按 Harness → `exe` → 清理 `-_cli_socket_dir` → `cfg` 顺序统一释放自有资源。 |
+| AgentResult / AgentResultStatus | `status: AgentResultStatus`（`PENDING`/`RUNNING`/`SUCCEEDED`/`FAILED`/`CANCELLED`/`UNSUPPORTED`）、`text`、`error`、`artifacts`、`cli_tools`、`complete`、`context_id`、`added_turn_ids`、`turns` 及公开更新方法（`markFailed(error)` 不再含 `error_kind`） | utils 层拥有的单次运行记录与闭合状态枚举。Agent 开始调用时创建并在结束时返回／末尾产出；Harness 和调用链更新同一实例。`complete`（`status == AgentResultStatus.SUCCEEDED`）表示模型会话实际到达正常完成态；`added_turn_ids` 精确指出本次追加且最终保留的 TurnContext，`turns` 等于其数量；`cli_tools` 记录本次运行中各个 `CliTool` 的调用与提交结果（可通过 `tool.fetch(result)` 强类型取出）；具体 Prompt、Reasoning、Answer 与 ToolCall（含工具失败/拒权）由调用方从 `AgentContext.turns` 查询。 |
+| 普通构造入口 | `Agent(builder, cli_tools=None)` | 调用方提供 Builder 与可选的单个或一组 `CliTool` 实例；Agent 负责校验、冻结配置并创建运行产品与可选工具服务线程 |
 
 `JsonValue` 定义于 utils，不依赖调用方领域类型。构造与组合规则见第 2.6 节。调用方自行判断成果是否满足目标。
 
@@ -443,6 +451,7 @@ Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独
 | `HarnessFactory.default(builder)` | 公开抽象类方法，由 `acb.harness.default(target=None)` 委托调用。同步写入自身 `harness.name`，直接读取宿主机当前环境（`os.environ`，不消费 `builder.env.env_vals()`）下该产品本机安装的真实默认配置，遵循 ACB 统一覆盖语义允许覆盖 `harness.options`、`provider.model` 与 `provider.providers`（禁止改写 `env`）；无本机配置时明确警告或写入确定性安全默认，不静默伪造模型或凭据。 |
 | `HarnessFactory.getProvidedModelList()` | 构建期无参类方法；直接读取宿主机本机安装或配置提供的 ModelSpec（不接收 `env_vals`，不创建运行产品，不访问 AgentConfig 子配置）。Provider 网关模型由 ProviderConfigBuilder 静态方法负责。 |
 | `HarnessFactory.getHarnessOptions()` | 返回可合并到 HarnessConfig.options 的独立 JSON 映射，或以 None 明确表示不支持调用方所需的本机命令能力；它不授予工具权限。 |
+| `HarnessFactory.canExecuteCommands(builder)` | 类方法，核验当前 Builder 的产品选项是否已实际授予命令执行能力（如 Native 的 `allowedTools` 含 `run_command`、OpenCode 的 `permissions` 放行 `bash`）；基类默认返回 `False`。构造 `Agent(builder, cli_tools=...)` 时用于 fail-closed 拦截。 |
 | `HarnessFactory.getRequiredPaths(env_vals, home_cache)` | 无副作用类方法，只在 sandbox build 调用；输入是显式环境和 Builder 的 HOME_CACHE，返回产品所需 `RequiredPath` 值。Builder 与调用方 paths 合并、去重并拒绝权限或所有权冲突；`owned=True` 路径以独占创建验证其尚不存在、无符号链接且实际位于 cache 下。基类公共方法 `getPosixRuntimePaths(executable)` 统一提供 POSIX 可执行文件真实目标、加载器／共享库、DNS 与 CA 候选。 |
 | `HarnessFactory.createHarness(config)` | 原子创建同产品无状态 Serializer 和 Harness，并建立组合关系；失败不得返回或泄露半构造对象。Factory 不进入 Config，也不由 Agent 长期持有。 |
 | `HarnessSerializer.serialize(context, workspace) -> HarnessContext` | 无状态投影。以 `workspace`（运行期为 `cfg.env.workspace`）为相对路径基点，经受保护基类方法 `#_readFile(path, workspace)` 与 `#_resolveSkills(skills, workspace, names=None)` 读取调用方显式写入 `AgentContext` 的文件与技能引用（未注册技能名或文件缺失／非普通文件一律失败关闭），把 AgentContext 完整投影成同产品 Context；OpenCodeSerializer 产生 OpenCodeContext，NativeSerializer 产生 NativeContext。Serializer 在宿主侧代表调用方工作，不受沙箱子进程白名单拦截。 |
@@ -478,6 +487,37 @@ AgentConfigBuilder 组合三个子 Builder。EnvConfigBuilder 的公开类常量
 ProviderConfigBuilder 通过 `providers(value)`（私有 `-_providers`，支持 `Mapping[str, ProviderSpec]` 与 `Sequence[ProviderSpec]`）管理 provider 草稿，并提供两个构建期静态方法。`ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=False) -> tuple[ModelSpec, ...]` 直接接收已校验的 `ProviderSpec` 访问标准 `GET <gateway>/models`；默认 `try_efforts=False` 仅返回模型身份（`efforts=()`），结果不写入旁路缓存。当显式传入 `try_efforts=True` 时，额外对每个模型做零推理成本的尽力探测（向对应接口发送非法哨兵 effort 值，若网关在 400／422 校验错误中明确列出支持值则解析填入 `efforts`，探测失败、无枚举或返回非校验响应时静默保持 `efforts=()`，绝不阻断发现）。`ProviderConfigBuilder.verified(spec, model=None) -> bool` 检查给定 `ProviderSpec` 可达；提供 model 时只核实 provider、api_format、name 的远端身份存在，不验证 effort 能力或传输支持。ModelSpec 自身要求所选 effort 属于自述 efforts，具体 Factory 校验能否传输。目标可达但模型身份不存在返回 false；参数、网络、认证或响应格式错误抛出错误，不把自述模型当成远端已经验证。
 
 HarnessFactory 的 `getProvidedModelList() -> tuple[ModelSpec, ...]` 是无实例的类方法，只返回该产品或安装配置提供的模型。ProviderConfigBuilder 和 Factory 返回相同的 ModelSpec 值类型；配置维护者可以比较、展示并选择这些结果。两侧同名候选不能只按 name 合并，至少核对 provider、api_format 与能力字段。Factory 方法不接收 ProviderConfig、EnvConfig 或 AgentConfig，不替 provider 发起网关发现。
+
+### 3.2.2 CliTool 工具通道与结构化反馈契约
+
+`CliTool` 面向“CLI 工具调用”范式，使调用方无需依赖特定产品的 MCP 或私有 Function Calling 扩展，即可向任意具备命令执行能力的 Harness 暴露带严格 JSON Schema 校验与宿主侧 Python 回调的命令行工具。`CliTool` 属于运行期构造对象（含用户子类与回调），**绝不进入静态可序列化的 `AgentConfigBuilder`**，而是作为可选参数传入 `Agent(builder, cli_tools=...)`（接受单个 `CliTool` 或 `Sequence[CliTool]`，拒绝重名）。
+
+- **`CliTool(ABC)`（导出于 `agentrig`，定义于 `agentrig/clits/clits.py`）**
+  - 抽象静态类属性：`name: str`（合法标识符 `^[A-Za-z][A-Za-z0-9_-]*$`）与非空 `desc: str`（基类只声明类型注解、不给默认值，由 `__init_subclass__` 在具体子类定义期强制校验，缺失或非法直接抛出 `TypeError`，中间抽象子类不受拦截）。
+  - 抽象实例方法 `schema() -> Mapping[str, object]`：返回纯标准库核心子集 JSON Schema 字典（保留为实例方法，以便节点上的 `"validator"` 回调可直接访问实例上下文）；构造期立即校验结构合法性，仅接受文档化的严格核心子集（`type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const`、`minimum`、`maximum`、`minLength`、`maxLength`、`minItems`、`maxItems`、`description`、`title`）以及可选的扩展关键字 `validator`（接收当前字段值并返回 `bool` 的回调，可写可不写；返回 `True` 通过、`False` 失败，返回非 `bool` 按 fail-closed 失败，抛出 `ValueError` 则保留自定义拒绝原因），遇到不支持的关键字 fail-closed 报错。向外暴露 Schema 时自动递归剔除 `validator`，只输出纯净标准 JSON Schema。
+  - 可覆写实例钩子 `hookQuery() -> str | Mapping | None`：模型无参调用 `AGENTRIG_TOOL <name>`（且 stdin 为空）时由本轮服务子线程调用。默认实现返回 `{"name": self.name, "desc": self.desc, "schema": <剥离 validator 后的纯 JSON Schema>}`；子类可覆写（也可调用 `super().hookQuery()` 扩展）以返回动态说明、当前状态或候选信息。无参查询不计入 `CliToolResult.calls`；若覆写实现抛异常，则记录到 `errors` 并向客户端返回非零退出码，不击垮服务线程。
+  - 可覆写实例钩子 `hookReply(data) -> str | Mapping | None`：仅当模型提交的 JSON 通过 Schema 与全部节点 `validator` 校验后，由本轮服务子线程调用。默认实现返回 `{"accepted": True}` 表示已收到并记录；子类可按需覆写（也可调用 `super().hookReply(data)` 扩展），返回值（字符串或 JSON 对象）会直接回显给薄客户端作为模型反馈。若 `hookReply` 抛出 `ValueError`，视作业务拒绝并把错误回传给模型（非零退出码，不写入 `answers`）；其他异常记为内部错误并安全返回非零退出码，不击垮服务线程。
+  - 类方法 `fetch(result: AgentResult) -> CliToolResult`：按 `cls.name` 从 `AgentResult.cli_tools` 中强类型取出本工具的运行结果快照（支持 `MyTool.fetch(result)` 与 `tool.fetch(result)`），调用方无需手写字符串键查找。
+  - 极简按轮生命周期：`start(socket_path)` 在指定 Unix Domain Socket 路径启动本轮守护子线程（计数、`answers`、`errors` 均为子线程局部状态，无需跨线程锁与状态机；同实例未停止前拒绝重复启动）；`stop() -> CliToolResult` 关闭套接字、删除 `.sock` 文件、等待子线程退出并直接返回本轮冻结的 `CliToolResult`。
+- **`CliToolResult`（冻结值对象，导出于 `agentrig`，定义于 `agentrig/clits/clits.py`）**
+  - 仅保留 4 个正交字段，不提供 `toJson()`：
+    - `name: str`：工具名；
+    - `calls: int`：本次运行期间模型发起提交（含通过与未通过校验）的总次数（`calls > 0` 即已尝试提交；无参 `hookQuery()` 不计入）；
+    - `answers: tuple[JsonValue, ...]`：本次运行通过校验并经 `hookReply` 接受的全部 JSON 答案，按提交顺序排列（支持单轮记录多个 JSON，`bool(answers)` 即是否给出有效答案）；
+    - `errors: tuple[str, ...]`：本次运行中每次校验失败、`hookReply` 拒绝或钩子异常的错误记录，按发生顺序排列。
+- **包内固定薄客户端与 Skill 注入（`agentrig/clits/`）**
+  - 目录布局固定且位置无关、零动态代码生成：
+    - `agentrig/clits/clits.py`：`CliTool` 与 `CliToolResult`；
+    - `agentrig/clits/client.py`：固定纯标准库 IPC 转发客户端，按第 1 个参数 `<name>` 连接 `<socket_dir>/<name>.sock`；
+    - `agentrig/clits/AGENTRIG_TOOL`：固定 2 行 `#!/bin/sh` 薄可执行入口（转发至当前 `sys.executable -I client.py "$@"`），使 OpenCode（bash 下 `AGENTRIG_TOOL <name> '<json>'`）与 Native（`run_command` 下 `argv: ["AGENTRIG_TOOL", "<name>", "<json>"]`）均无需 shell 展开或 `$` 即可直接调用，同时设置 `AGENTRIG_TOOL` 环境变量指向该入口以兼容 `"$AGENTRIG_TOOL"` 写法；
+    - `agentrig/clits/agentrig-cli-tools/SKILL.md`：以标准 Skill 目录形式分发的通用使用说明。
+  - 薄客户端命令行约定：
+    - `AGENTRIG_TOOL <name>`（无 JSON 参数且 stdin 为空）：触发对应工具的 `hookQuery()`，将结果输出到 stdout 并返回 `0`；
+    - `AGENTRIG_TOOL <name> '<json>'`、`AGENTRIG_TOOL <name> --file <path>` 或通过 `stdin` 管道传入 JSON：严格解析 JSON（拒绝重复键与非有限数），经 Schema、`validator` 与 `hookReply(data)` 处理后回显反馈并退出 `0`；校验或业务拒绝时打印明确错误信息至 stderr 并返回非零退出码；
+    - 缺失工具名或 `<name>` 未注册时，打印明确错误并列出当前已注册工具名，返回非零退出码。
+  - 沙箱与 Skill 衔接：`Agent(builder, cli_tools=...)` 先校验 `Factory.canExecuteCommands(builder)`（未授权命令执行直接抛出 `ValueError`），在 `/tmp` 下创建 `0700` 短路径独占目录（避开 Linux `AF_UNIX` 108 字节上限），将 `agentrig/clits/` 置于运行环境 `PATH` 头部并设置 `AGENTRIG_TOOL` 与内部通信环境变量；在 `sandbox` 模式下自动合并 `agentrig/clits/`（只读，涵盖入口、客户端与 Skill 目录）、`/bin/sh`、Python 只读运行依赖与可写 socket 目录（`agent.cfg.builder` 仍保持调用方原始纯净蓝图）。
+  - Skill 自动注入：每次 `Agent` 运行（及 `tokenUsage` 统计）时，在候选上下文副本的 `PersistContext.system.skills` 注入 `"agentrig-cli-tools": (cue, <agentrig/clits/agentrig-cli-tools 目录 Path>)`（`cue` 列出已挂载工具的名称、`desc` 与 `AGENTRIG_TOOL <name>` / `AGENTRIG_TOOL <name> '<json>'` 快捷示例；若调用方已注册同名 `"agentrig-cli-tools"` skill 则 fail-closed 报错；绝不原地修改调用方持有的 `AgentContext.persist`）。
+  - 每次 `Agent` 运行开始时对各工具调用 `start(socket_dir / f"{tool.name}.sock")`，结束时调用 `stop()` 回收子线程并将返回的 `CliToolResult` 写入 `AgentResult.cli_tools`；空闲期不存在活跃 socket，零后台线程开销。
 
 ModelSpec 一类两用：provider 或 Factory 发现得到的规格以 `effort=None` 描述能力，`efforts` 列出可选推理强度；配置维护者选择强度后得到新的 ModelSpec，`effort` 必须属于 `efforts`。context_window、max_tokens 等能力字段随同规格保留。AgentConfigBuilder 接受选中的 ModelSpec 并构建 AgentConfig；AgentConfig 是其运行期唯一所有者。一次发现或验证只证明该次调用的结果，运行时网关随后变化仍按实际执行失败处理，不引入 stale 标志或第二份配置状态。
 

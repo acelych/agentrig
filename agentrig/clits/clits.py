@@ -17,7 +17,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from ..utils.context import ToolCall
-from ..utils.misc import JsonValue, Status
+from ..utils.misc import Json, JsonValue, Status
 
 if TYPE_CHECKING:
     from ..utils.result import AgentResult
@@ -157,24 +157,6 @@ class CliTool(ABC):
         payload_limit = 1024 * 1024
         frame_limit = 8 * payload_limit
 
-        def parse(text):
-            def objectPairs(pairs):
-                result = {}
-                for key, value in pairs:
-                    if key in result:
-                        raise ValueError(f"Duplicate JSON key: {key!r}")
-                    result[key] = value
-                return result
-
-            def nonFinite(_):
-                raise ValueError("Non-finite JSON number")
-
-            def finiteFloat(token):
-                number = float(token)
-                return number if math.isfinite(number) else nonFinite(token)
-
-            return json.loads(text, object_pairs_hook=objectPairs, parse_constant=nonFinite, parse_float=finiteFloat)
-
         def equal(left, right):
             if type(left) is dict and isinstance(right, Mapping):
                 return left.keys() == right.keys() and all(equal(value, right[key]) for key, value in left.items())
@@ -251,7 +233,7 @@ class CliTool(ABC):
                 if end != -1:
                     if end != len(frame) - 1:
                         raise ValueError("Expected one JSON request per connection")
-                    return parse(frame[:-1].decode("utf-8"))
+                    return Json.loads(frame[:-1].decode("utf-8"))
             return None
 
         def encode(message):
@@ -307,7 +289,7 @@ class CliTool(ABC):
                                     payload = request["json"]
                                     if not isinstance(payload, str) or len(payload.encode("utf-8")) > payload_limit:
                                         raise ValueError("Expected a JSON submission of at most 1 MiB")
-                                    data = parse(payload)
+                                    data = Json.loads(payload)
                                     validate(CliTool.schema(self), data, "$")
                                     callback_data = deepcopy(data)
                                     if self._cancel_requested.is_set():

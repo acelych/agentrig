@@ -217,7 +217,7 @@ def test_public_json_file_helpers_roundtrip_strict_json(tmp_path):
     assert AgentConfigBuilder.parseJsonFile(target) == value
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     target.write_text('{"key": 1, "key": 2}', encoding="utf-8")
-    with pytest.raises(ValueError, match="Duplicate configuration key"):
+    with pytest.raises(ValueError):
         AgentConfigBuilder.parseJsonFile(target)
     with pytest.raises(ValueError, match="Out of range float values"):
         AgentConfigBuilder.writeJsonFile(target, {"invalid": float("nan")})

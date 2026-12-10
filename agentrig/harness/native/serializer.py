@@ -1,7 +1,6 @@
 """Native's stateless projection of caller-owned conversational history."""
 
 import json
-import math
 import shlex
 from collections.abc import Mapping
 from pathlib import Path
@@ -10,7 +9,7 @@ from ..serializer import HarnessContext, HarnessSerializer
 from ...utils.context import (
     Answer, BashToolCall, CustomToolCall, Prompt, Reasoning, ReasoningState,
 )
-from ...utils.misc import Status
+from ...utils.misc import Json, Status
 
 
 class NativeContext(HarnessContext):
@@ -23,30 +22,7 @@ class NativeSerializer(HarnessSerializer):
     def parseStrictJson(cls, text):
         if not isinstance(text, str):
             raise ValueError("JSON text is required")
-
-        def finiteFloat(value):
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError("JSON numbers must be finite")
-            return number
-
-        def rejectConstant(value):
-            raise ValueError(f"Invalid JSON constant: {value}")
-
-        def rejectDuplicateKeys(pairs):
-            document = {}
-            for key, item in pairs:
-                if key in document:
-                    raise ValueError(f"Duplicate JSON key: {key}")
-                document[key] = item
-            return document
-
-        return json.loads(
-            text,
-            parse_float=finiteFloat,
-            parse_constant=rejectConstant,
-            object_pairs_hook=rejectDuplicateKeys,
-        )
+        return Json.loads(text)
 
     @classmethod
     def parseToolArguments(cls, arguments):

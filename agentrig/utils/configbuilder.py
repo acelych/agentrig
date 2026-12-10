@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from .config import (AgentConfig, ApiFormat, EnvConfig,
                      HarnessConfig, ModelSpec,
                      ProviderConfig, ProviderSpec)
+from .misc import Json
 
 _UNSET = object()
 
@@ -436,25 +437,13 @@ class AgentConfigBuilder:
             raise ValueError("Configuration path must not be empty")
         target = Path(path)
 
-        def objectPairs(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError(f"Duplicate configuration key: {key}")
-                result[key] = value
-            return result
-
-        def invalidConstant(value):
-            raise ValueError(f"Invalid JSON constant: {value}")
-
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise ValueError(f"Configuration path must be a regular file: {target}")
         try:
-            return json.loads(target.read_bytes().decode("utf-8"),
-                              object_pairs_hook=objectPairs, parse_constant=invalidConstant)
+            return Json.loads(target.read_bytes().decode("utf-8"))
         except FileNotFoundError as error:
             raise FileNotFoundError(f"Agent configuration not found: {target}") from error
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        except ValueError as error:
             raise ValueError("Agent configuration is invalid") from error
 
     @staticmethod

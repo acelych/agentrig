@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from copy import deepcopy
 from fnmatch import fnmatchcase
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -20,7 +19,7 @@ from uuid import uuid4
 from ...base import Harness, HarnessFactory, RequiredPath
 from ....utils.config import ApiFormat, ModelSpec
 from ....utils.context import Answer
-from ....utils.misc import Status
+from ....utils.misc import Json, Status
 from .serializer import OpenCodeContext, OpenCodeSerializer
 
 
@@ -270,58 +269,6 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
     @classmethod
     def default(cls, builder):
-        def jsonPairs(items):
-            result = {}
-            for key, value in items:
-                if key in result:
-                    raise ValueError("duplicate JSON key")
-                result[key] = value
-            return result
-
-        def invalidConstant(value):
-            raise ValueError("invalid JSON constant")
-
-        def finiteFloat(token):
-            number = float(token)
-            if not math.isfinite(number):
-                raise ValueError("Non-finite JSON number")
-            return number
-
-        def parseConfig(text):
-            # Preserve strings and token boundaries; the decoder checks the grammar.
-            chunks = []
-            index = 0
-            previous = None
-            trailing = None
-            while index < len(text):
-                char = text[index]
-                if text.startswith("//", index):
-                    index += 2
-                    while index < len(text) and text[index] not in "\r\n":
-                        index += 1
-                    chunks.append(" ")
-                    continue
-                if text.startswith("/*", index):
-                    end = text.find("*/", index + 2)
-                    if end < 0:
-                        raise ValueError("Unterminated JSONC comment")
-                    index = end + 2
-                    chunks.append(" ")
-                    continue
-                end = index + 1
-                if char == '"':
-                    _, end = json.decoder.scanstring(text, end)
-                if char not in " \t\r\n":
-                    if char in "]}" and trailing is not None:
-                        chunks[trailing] = " "
-                    trailing = (len(chunks) if char == "," and previous is not None
-                                and previous not in "{[,:" else None)
-                    previous = char
-                chunks.append(text[index:end])
-                index = end
-            return json.loads("".join(chunks), object_pairs_hook=jsonPairs,
-                              parse_constant=invalidConstant, parse_float=finiteFloat)
-
         def mergeConfig(target, source):
             for key, value in source.items():
                 current = target.get(key)
@@ -346,7 +293,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
             try:
                 if not path.is_file():
                     raise ValueError("not a regular file")
-                source = parseConfig(path.read_text(encoding="utf-8"))
+                source = Json.loads(path.read_text(encoding="utf-8"), jsonc=True)
                 if not isinstance(source, dict):
                     raise ValueError("not an object")
                 # OpenCode decodes a scalar permission as a wildcard rule

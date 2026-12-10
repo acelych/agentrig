@@ -34,9 +34,6 @@
     将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。
   - `writeHomeConfig() -> None`
     将当前 Builder 的 provider 与默认 Harness／模型／选项原子写入 `EnvConfigBuilder.HOME / "config.json"`；配置脚本复用此入口，不自行拼装 HOME 配置。
-- **静态方法**
-  - `parseJsonFile(path: str | Path) -> JsonValue`／`writeJsonFile(path, value) -> None`
-    公开静态严格 JSON 文件入口；读取拒绝重复键、非标准常量和非普通文件，写入使用 UTF-8、`0600` 与单文件原子替换。
 - **类方法**
   - `readHomeConfig() -> AgentConfigBuilder`
     读取并校验 `EnvConfigBuilder.HOME / "config.json"`，先确定 Harness 并调用 `harness.default()`，再按顶层键应用 `default_options`，设置 `provider_config`，最后处理 `default_model`。`default_options` 省略、为 `{}` 或 `null` 时不覆盖；同名顶层键的值整体替换，不递归合并。省略 `default_model` 保留产品默认模型，显式 `null` 清空选中模型。

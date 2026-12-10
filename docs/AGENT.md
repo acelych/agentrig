@@ -282,7 +282,7 @@ Builder 保存构建意图，每个 Agent 的 `AgentConfig` 统一管理运行�
 
 `Agent(builder)` 让 Builder 解析唯一 HarnessFactory 并调用 `Factory.validate(builder)`；sandbox 模式再合并 `Factory.getRequiredPaths(env_vals, HOME_CACHE)`，host 跳过沙箱路径发现，随后构建 AgentConfig。Agent 使用同一 Factory 创建 Harness／Serializer 和常驻 `Execution`。Factory 不写入 Config，也不由 Agent 长期持有。模型候选仍在构建前由 ProviderConfigBuilder 或 Factory 类方法取得。
 
-根 Builder 只聚合三个子 Builder（`env`、`harness`、`provider`）并提供 `validate()`、`build()`、`default()`、`getProviderList()`、`parseJsonFile(path)`、`writeJsonFile(path, value)`、`readHomeConfig()`、`writeHomeConfig()`、`load(path)` 与 `save(path)`。实例配置字段继续使用同名 callable 和私有存储；目录基线是受控例外，由 `EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 三个类常量表达。`AgentConfigBuilder(source)` 接收 `AgentConfigBuilder` 或 `AgentConfig`（直接复制 `source.builder`）并复制全部实例蓝图字段，不复制来源 Config 的目录值，新配置的目录取当前类常量。
+根 Builder 只聚合三个子 Builder（`env`、`harness`、`provider`）并提供 `validate()`、`build()`、`default()`、`getProviderList()`、`readHomeConfig()`、`writeHomeConfig()`、`load(path)` 与 `save(path)`。通用 JSON 文本和文件操作通过根入口导出的 `Json` 使用。实例配置字段继续使用同名 callable 和私有存储；目录基线是受控例外，由 `EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 三个类常量表达。`AgentConfigBuilder(source)` 接收 `AgentConfigBuilder` 或 `AgentConfig`（直接复制 `source.builder`）并复制全部实例蓝图字段，不复制来源 Config 的目录值，新配置的目录取当前类常量。
 
 字段沿所属对象访问，多词字段用 `snake_case`（如 `env_vals`），动作用小驼峰（如 `getProvidedModelList`）。链式设置返回根 Builder，读取操作返回对应值。`harness.name(value)` 接受产品名字符串或 `agentrig.harness.__all__` 中导出的具体 `HarnessFactory` 子类并保存其名称纯值，`harness.name()` 读取名称；`harness.resolveFactory(target=None)` 从 `agentrig.harness.__all__` 精确解析唯一导出的具体 Factory；`harness.default(target=None)` 查验唯一导出 Factory，在候选 Builder 上委托 `Factory.default(builder)` 显式读取本机产品真实默认配置，核实候选未改写 `env` 且 name 等于 Factory.name 后，按覆盖语义一次性提交 `harness.name`、`harness.options`、`provider.model` 与 `provider.providers`，任何失败或越权修改均保持原 Builder 不变；独立 Builder 在未配置全局默认时默认名称为 `native`。`ProviderConfigBuilder` 通过 `providers(value)`（支持 `Mapping[str, ProviderSpec]` 或 `Sequence[ProviderSpec]`）管理候选池、通过 `model(value)` 选择目标模型，并通过静态方法 `getProvidedModelList`／`verified` 提供构建期网关探测与验证；运行态 `ProviderConfig` 只保存本次生效的单个 `spec` 与 `model`。
 
@@ -508,9 +508,11 @@ AgentConfigBuilder 组合三个子 Builder。EnvConfigBuilder 的公开类常量
 - `builder.save(path)`：原子保存实例蓝图；env 仅含 workspace／paths／env_vals／mode，不含 HOME 系列。
 - `AgentConfigBuilder.load(path) -> AgentConfigBuilder`：从调用方显式指定的文件路径 `path`（必填 `str | Path`，非空，拒绝符号链接与目录）读取并严格解析 Builder 蓝图 JSON（拒绝重复键、非标准 JSON 常量、未知或缺失顶层键及非法字段类型），无损恢复含全部静态字段（`env`、`harness`、`provider`、`model`）的 `AgentConfigBuilder`。
 
-`agentrig.utils.misc.Json` 是无字段、无需关闭的文本解析媒介。静态方法 `Json.loads(text, *, jsonc=False) -> JsonValue` 接受 `str`，返回任意合法 JSON 值，非法文本抛出 `ValueError`，非字符串输入抛出 `TypeError`。两种模式均拒绝任意层级的重复键、`NaN`、`Infinity`、`-Infinity` 和浮点转换后溢出为非有限数的值。仅显式启用 `jsonc=True` 时才接受字符串外的 `//` 行注释、`/* ... */` 块注释与非空对象或数组的尾逗号；注释属于空白，不得拼接 token。字符串仍按标准 JSON 解码，其内容不受 JSONC 处理影响。文件 I/O、顶层类型约束和领域校验归调用者。`Json` 不负责配置合并、路径检查、原子持久化或产品协议解释；Builder 与 Harness 均直接依赖此公共媒介，彼此不为复用解析算法而相互依赖。
+`agentrig.utils.misc.Json` 是无字段、无需关闭的公共 JSON 媒介，并从包根入口导出。静态方法 `Json.loads(text, *, jsonc=False) -> JsonValue` 接受 `str`，返回完整 JSON 值，非法文本抛出 `ValueError`，非字符串输入抛出 `TypeError`。`Json.decode(text, index=0) -> (value, end)` 从指定位置解析一个严格 JSON 值并返回结束游标，供产品解析混合记录流；完整文本解析复用同一严格解码规则。两者均拒绝任意层级的重复键、`NaN`、`Infinity`、`-Infinity` 和浮点转换后溢出为非有限数的值。仅 `loads` 显式启用 `jsonc=True` 时才接受字符串外的行／块注释与非空容器尾逗号；注释属于空白，不得拼接 token，字符串内容不受影响。
 
-`AgentConfigBuilder.parseJsonFile(path)` 是公开静态严格 JSON 文件入口，负责普通文件检查、UTF-8 读取，再调用 `Json.loads`；`writeJsonFile(path, value)` 以 UTF-8、0600 权限和单文件原子替换写入 JSON。`readHomeConfig()`／`writeHomeConfig()` 唯一拥有 `HOME/config.json` 的 schema 与持久化，`default()` 委托 `readHomeConfig()`；`scripts/config.py` 只编辑 Builder 并调用这些入口，不自行拼装或原子写入 HOME 配置。`getProviderList()` 只解析 HOME 文件的顶层字段与 `provider_config`，不解析 `default_*` 的值。两类配置中的 provider 数组均直接通过 `ProviderSpec.fromJson()`／`toJson()` 往返，不设置集合解析 helper。
+`Json.readFile(path, *, jsonc=False)` 检查路径类型、空路径、符号链接及非普通文件，按 UTF-8 读取并调用 `loads`。`Json.writeFile(path, value)` 严格编码 JSON（禁止非有限数），以 UTF-8、0600 权限、同目录临时文件、fsync 和单文件原子替换写入，失败清理临时文件。路径接受 `str | Path`，不隐式展开或重定位。目录业务权限、配置合并、schema、上下文 ID 与 revision 等领域规则仍归调用者。原 Builder 的 `parseJsonFile/writeJsonFile` 与 Native 的 `parseStrictJson` 删除，调用方直接使用 `Json`，不保留转发壳。
+
+Builder 委托 `Json.readFile/writeFile` 完成通用文件操作。`readHomeConfig()`／`writeHomeConfig()` 唯一拥有 `HOME/config.json` 的 schema 与持久化流程，`default()` 委托 `readHomeConfig()`；`scripts/config.py` 通过 Builder 编辑和保存配置，原始文件展示通过 `Json.readFile` 读取。`getProviderList()` 只解析 HOME 文件的顶层字段与 `provider_config`，不解析 `default_*` 的值。两类配置中的 provider 数组均直接通过 `ProviderSpec.fromJson()`／`toJson()` 往返。
 
 `save(path)` 只校验蓝图结构；完整产品校验由 validate/build 完成。`HOME_CACHE` 可承载可重建提示和产品临时材料，内容不参与配置裁决；build 独占创建 owned 产品目录，产品在运行前重建被外部删除的 owned 目录，并在 finally 清理本次材料。
 
@@ -538,7 +540,7 @@ HarnessFactory 的 `getProvidedModelList() -> tuple[ModelSpec, ...]` 是无实�
   - 服务线程直接更新 `calls`、`answers`、`errors` 和服务结论，起停与清理重试直接更新同一记录；不提供逐项包装方法。识别已受理的 `reply` 后、校验 payload 前计数，查询不计数；`hookReply` 正常返回即记录原始答案，回显和传输失败不抹去受理事实。客户端本地拒绝或服务关闭前尚未受理的提交不计数。
   - 非阻塞取消返回当前记录，不承诺内容已停止变化；默认 `stop()` 返回前等待线程退出。调用方等待收尾后再编辑记录，库不与调用方并发修改。新轮不改写旧轮；显式清理重试可以更新旧轮的状态和清理诊断，但不清除提交时发生的业务拒收。普通记录类只构造独立且有效的初始记录，不增加状态机包装接口。
 
-CliTool 服务端用 `Json.loads` 严格解析 IPC 帧文本和提交的 JSON 文本，仍自行校验帧结构、Schema 和回调结果。独立薄客户端维持原有本地检查和转发协议。
+CliTool 服务端用 `Json.loads` 严格解析 IPC 帧文本和提交的 JSON 文本，仍自行校验帧结构、Schema 和回调结果。独立薄客户端只检查提交文本的大小与 UTF-8 编码并原样转发，严格解析与拒收计数统一由服务端承担。
 
 **按轮起停边界：**
 
@@ -810,7 +812,7 @@ Native 的有界 HTTP worker 和 OpenCode 的版本探测在超时或非零退�
 
 模型请求只支持非流式 OpenAI-compatible chat completions。NativeSerializer 从 AgentContext 生成 NativeContext，其唯一字段 `messages` 是可发包的 API-format 投影；它不保存 AgentContext 影子、边界或消费游标。NativeHarness 在单次运行内维护请求 messages，并把每次响应所需的原生消息交给 NativeSerializer 反投影。响应缺少完整 choice、合法 finish reason 或工具调用结构时直接失败，不自动重试；推理字段同时兼容 `reasoning_content` 与 `reasoning`，非空 `refusal` 明确按模型拒答失败（保留拒答说明），非空旧版 `function_call` 明确报不支持字段，其余无害扩展元数据（如 `annotations`、`provider_specific_fields`、`tool_calls[].index` 等）宽容忽略。无 tool_calls 的最终响应必须有非空白 content；带一个或多个合法 tool calls 的中间轮 content=None 合法，工具结果按请求顺序进入后续请求并作为完整 ToolCall 译出。
 
-`NativeSerializer.parseStrictJson(text)` 委托 `Json.loads`；工具参数的对象约束、响应结构校验及错误处理仍由 Native 产品负责。协议失败仍返回 failed；响应中可独立验证的 assistant 推理和文本会被译出并保留，格式错误或无法验证的工具调用绝不执行。
+Native 直接使用 `Json.loads`；工具参数的对象约束、响应结构校验及错误处理仍由 Native 产品负责。协议失败仍返回 failed；响应中可独立验证的 assistant 推理和文本会被译出并保留，格式错误或无法验证的工具调用绝不执行。
 
 HTTP 传输模块为 `agentrig/harness/native/transport.py`，只使用标准库，由常驻 `agent.exe` 作为 `python -I` 子进程启动；请求数据经 stdin 传入，stdout 只返回一个 JSON 结果，HTTP 错误不回显响应体或认证头。模型请求和 `run_command` 始终通过同一个 Execution 执行：sandbox 按 `cfg.env.paths` 原路径白名单实施隔离（不做虚拟映射），host 用于显式选择的可信本地开发，不提供隔离。
 

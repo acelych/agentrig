@@ -301,4 +301,4 @@ JsonValue: TypeAlias = (
 )
 ```
 
-运行期的严格 JSON 检查（禁止 `NaN`/`Infinity`、要求字符串字典键）由各所属对象分别落实，包括 `HarnessConfig.__init__`、`ToolCall.validateJsonValue` 与 `NativeSerializer.parseStrictJson`。
+文本解析统一由根入口导出的 `Json` 负责。`loads(text, *, jsonc=False)` 解析完整文本，`decode(text, index=0)` 解析前缀并返回结束游标；两者拒绝重复键和非有限数。`readFile(path, *, jsonc=False)` 读取 UTF-8 普通文件，`writeFile(path, value)` 以 `0600` 权限原子写入严格 JSON。已有内存值的领域检查仍由所属对象落实，例如 `HarnessConfig` 的冻结和 `ToolCall.validateJsonValue` 的键与值校验。

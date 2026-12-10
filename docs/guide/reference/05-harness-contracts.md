@@ -175,8 +175,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - `serialize(context, workspace) -> NativeContext`：把 `persist` 与历史 `turns` 投影为 OpenAI `messages` 列表；若历史中包含 `Native` 不支持的工具类型，抛出 `NotImplementedError`。
 - `deserialize(source: NativeContext) -> list[TurnContext]`：将单次响应消息还原为标准 `TurnContext` 列表。
 - `tokenUsage(context: NativeContext, unit: str) -> int | None`：当前返回 `None`。
-- **严格解析方法**
-  - `parseStrictJson(text)`：拒绝重复键、`NaN`/`Infinity` 和非有限浮点；
+- **协议解析与校验**（文本解码统一调用 `Json.loads`）
   - `parseToolArguments(arguments)`：要求工具参数为严格 JSON 对象；
   - `validateRunCommand(arguments)`：只允许 `argv`（非空无 `\0` 的 UTF-8 字符串数组）和可选 `input`（无 `\0` 的 UTF-8 字符串）；
   - `partialAssistantMessage(body)`：在部分失败响应中安全提取已有的 `reasoning_content` / `reasoning` 与 `content`；

@@ -11,7 +11,9 @@ AgentRig 在隔离上坚持两条简单的原则：
 
 ---
 
-## 工作区模式：临时目录与既有目录
+## 路径管理：工作区、资源归属与沙箱授权
+
+### 选择工作区：自动临时目录与显式目录
 
 工作区默认可读写，有两种用法：
 
@@ -19,6 +21,8 @@ AgentRig 在隔离上坚持两条简单的原则：
 | --- | --- | --- | --- |
 | 自动临时工作区 | 不调 `env.workspace()`，或传入 `None` | `Agent` 在构建配置时自动创建，退出 `with` 或调用 `close()` 时删除 | 一次性分析或生成草稿，不想弄脏现有仓库 |
 | 显式工作区 | `builder.env.workspace("./repo")` | 调用方自己负责，`agent.close()` 绝不会删你的目录 | 直接在现有项目目录上读代码、改代码 |
+
+### 导出临时工作区的成果
 
 使用自动临时工作区时，如果在关闭前需要保留生成的文件，可以调用 `agent.copyWorkspace(destination)` 完整导出：
 
@@ -40,9 +44,68 @@ with Agent(builder) as agent:
 
 为了防止误操作，如果 `destination` 与临时工作区重合或互相包含，`copyWorkspace` 会直接报错；如果工作区原本就是你自己传入的目录，它会发出告警并返回 `None`，不做复制。
 
+### 区分访问权限、目录所有权与自动回收
+
+给 Agent 一把钥匙，并不等于把房子送给它。目录也是一样：**允许读写，说明它能在里面工作；负责回收，才意味着关闭时要把目录删掉。** 这两件事分别记录在 `agent.cfg.env` 中：
+
+| 字段 | 回答的问题 | 关闭时的含义 |
+| --- | --- | --- |
+| `paths` | 沙箱可以访问哪些额外路径？各自只读还是可写？ | 路径授权本身不赋予目录回收责任 |
+| `owns_workspace` | 当前工作区是不是为这个 Agent 自动创建的？ | `True` 时回收工作区，`False` 时保留调用方的目录 |
+| `owned_paths` | 除工作区外，还为这个 Agent 创建了哪些独占资源目录？ | 回收其中登记的目录，例如产品专属缓存目录 |
+
+拿现有仓库作为工作区，相当于请 Agent 到你的书房里干活：
+
+```python
+builder = AgentConfigBuilder.default().env.workspace("./repo")
+
+with Agent(builder) as agent:
+    print(agent.cfg.env.workspace)       # Path("./repo")
+    print(agent.cfg.env.owns_workspace)  # False
+
+# ./repo 仍然保留，Agent 在其中写入的文件也保留。
+```
+
+让 Agent 自动准备工作区，则像给它安排一张临时工作台：用完会连同上面的文件一起收走，所以需要的成果记得先导出。
+
+```python
+builder = AgentConfigBuilder.default().env.workspace(None)
+
+with Agent(builder) as agent:
+    print(agent.cfg.env.workspace)       # 本次自动分配的临时目录
+    print(agent.cfg.env.owns_workspace)  # True
+    print(agent.cfg.env.owned_paths)     # 本次额外的独占资源目录，也可能为空
+
+# 自动工作区与 owned_paths 中的目录均由关闭流程回收。
+```
+
+`owned_paths` 通常由产品工厂声明、Builder 在构建时创建和登记。例如 OpenCode 的沙箱运行需要独占缓存目录，便通过 `RequiredPath(..., writable=True, owned=True)` 声明其权限与回收责任。普通调用方配置 `workspace` 和 `paths` 即可，所有权字段由构建过程确定。
+
+因此，给已有资料目录配置 `builder.env.paths([("/srv/data", True)])`，表达的是沙箱可以读写它，**不会因为这个 `True` 就把整个目录交给关闭流程删除**。当然，可写权限仍允许运行中的命令修改或删除目录里的文件；这里区分的是 Agent 关闭时的自动清理责任。
+
+### 配置沙箱路径白名单
+
+在 Linux 上将 `builder.env.mode("sandbox")` 打开后，所有命令都会经过 `bwrap` 启动，开启独立的 user、pid、ipc、uts 命名空间并清除全部 capabilities。
+
+你不需要自己去查动态链接库或 CA 证书在哪里，路径授权分成两部分自动汇聚：
+
+1. **你声明的业务路径**：通过 `builder.env.paths([(path, writable), ...])` 指定。`False` 表示只读挂载，`True` 表示可写挂载。工作区本身自动可写，不需要重复列出。
+2. **产品需要的系统路径**：在 `sandbox` 模式下调用 `build()` 时，会自动向所选 `HarnessFactory` 查询运行所需的只读依赖（如解释器、共享库、DNS 与证书）以及产品专属缓存目录，合并进生效的 `cfg.env.paths`。如果你的声明和产品声明对同一路径给出了冲突的读写权限，`build()` 会直接报错。
+
+有三条红线在任何情况下都不会放开：
+
+- **禁止挂载 `/`、`/proc`、`/dev` 及其子路径**：作为显式白名单传入时直接拒绝。
+- **不自动暴露数据根目录**：`cfg.env.home`（里面存着带 `api_key` 的 `config.json`）和 `cfg.env.home_contexts` 永远不会自动挂进沙箱。
+- **产品缓存按实例隔离**：以 OpenCode 为例，沙箱下会为每个 `Agent` 在 `home_cache / "opencode"` 下分配一个专属子目录并标记为 `owned=True`。它由 `build()` 创建，供该实例存放临时配置和 XDG 状态，退出时随 `agent.close()` 彻底删除，既不污染你的代码仓库，也不会和并发运行的其他 `Agent` 冲突。
+
+> [!NOTE]
+> `host` 模式不启动 `bwrap`，也不会在 `build()` 时扫描沙箱依赖路径。它适合完全受信任的本地开发环境，但不提供文件系统和进程隔离。
+
 ---
 
-## 管理环境变量的三层作用域
+## 环境变量：配置层次与生效范围
+
+### 蓝图初值、运行期常驻值与单条命令覆盖
 
 环境变量最容易互相串味：给某条命令加了一个临时变量，结果影响了后面所有调用；或者在测试里改了变量，顺手污染了整个 Python 进程。AgentRig 把环境变量拆成三层，作用范围互不重叠：
 
@@ -52,10 +115,14 @@ with Agent(builder) as agent:
 | 运行期常驻变量 | `agent.cfg.env.setEnv` / `updateEnv` / `unsetEnv` | 仅对当前 `Agent` 后续所有执行生效 | 不保留 |
 | 单条命令覆盖 | `agent.exe.execute(..., env={...})` | 仅对这一条子进程生效 | 不保留 |
 
-除此之外，不同隔离模式的初始环境起点不同：
+### `host` 与 `sandbox` 的初始环境
+
+不同隔离模式的初始环境起点不同：
 
 - **`host` 模式**：从当前进程 `os.environ` 的一份拷贝起步，再叠加 `env_vals`。任何修改都不会改动宿主机的 `os.environ`。
 - **`sandbox` 模式**：从空字典 `{}` 起步，只包含你显式写入的 `env_vals`，宿主机上的无关密钥和代理变量不会泄漏进去。
+
+### 更新常驻环境与覆盖单条命令
 
 ```python
 with Agent(builder) as agent:
@@ -76,27 +143,7 @@ with Agent(builder) as agent:
 
 ---
 
-## `sandbox` 模式的路径白名单
-
-在 Linux 上将 `builder.env.mode("sandbox")` 打开后，所有命令都会经过 `bwrap` 启动，开启独立的 user、pid、ipc、uts 命名空间并清除全部 capabilities。
-
-你不需要自己去查动态链接库或 CA 证书在哪里，路径授权分成两部分自动汇聚：
-
-1. **你声明的业务路径**：通过 `builder.env.paths([(path, writable), ...])` 指定。`False` 表示只读挂载，`True` 表示可写挂载。工作区本身自动可写，不需要重复列出。
-2. **产品需要的系统路径**：在 `sandbox` 模式下调用 `build()` 时，会自动向所选 `HarnessFactory` 查询运行所需的只读依赖（如解释器、共享库、DNS 与证书）以及产品专属缓存目录，合并进生效的 `cfg.env.paths`。如果你的声明和产品声明对同一路径给出了冲突的读写权限，`build()` 会直接报错。
-
-有三条红线在任何情况下都不会放开：
-
-- **禁止挂载 `/`、`/proc`、`/dev` 及其子路径**：作为显式白名单传入时直接拒绝。
-- **不自动暴露数据根目录**：`cfg.env.home`（里面存着带 `api_key` 的 `config.json`）和 `cfg.env.home_contexts` 永远不会自动挂进沙箱。
-- **产品缓存按实例隔离**：以 OpenCode 为例，沙箱下会为每个 `Agent` 在 `home_cache / "opencode"` 下分配一个专属子目录并标记为 `owned=True`。它由 `build()` 创建，供该实例存放临时配置和 XDG 状态，退出时随 `agent.close()` 彻底删除，既不污染你的代码仓库，也不会和并发运行的其他 `Agent` 冲突。
-
-> [!NOTE]
-> `host` 模式不启动 `bwrap`，也不会在 `build()` 时扫描沙箱依赖路径。它适合完全受信任的本地开发环境，但不提供文件系统和进程隔离。
-
----
-
-## 在同一套边界内直接执行命令
+## 命令执行：通过 `agent.exe` 复用运行环境
 
 `agent.exe` 是当前 `Agent` 持有的 `Execution` 实例，每次执行都会即时读取 `agent.cfg.env` 里的工作区、白名单和环境变量。如果业务代码在调用大模型之前或之后，想在完全相同的隔离环境里先跑一次确定性检查（比如 `git diff --check` 或单元测试），可以直接复用它：
 

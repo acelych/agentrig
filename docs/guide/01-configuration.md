@@ -4,7 +4,54 @@
 
 写 Agent 程序时，配置很容易变成一团乱麻：环境变量里写了一个密钥，本地配置文件里写了一个默认模型，代码里又改了一半参数。等到线上出问题，往往连“这一次到底连向哪个网关”都要翻半天日志。
 
-AgentRig 把所有静态配置收归同一个对象 `AgentConfigBuilder`，并约定了一条简单的规则：**后写入的值覆盖先写入的值**。每个子配置项都是同一个可调用方法：不传参数时读取当前值，传入参数时写入并返回根 `AgentConfigBuilder`，方便连续书写。
+AgentRig 把所有静态配置收归同一个对象 `AgentConfigBuilder`，并约定了一条简单的规则：**后写入的值覆盖先写入的值**。
+
+## 同一个方法，读写两用
+
+Builder 的配置项有个小默契：**空手来，就看看当前值；带着值来，就把配置改好。** 例如，`mode()` 是读取，`mode("sandbox")` 是设置：
+
+```python
+from agentrig import AgentConfigBuilder
+
+builder = AgentConfigBuilder()
+current_mode = builder.env.mode()   # 读：默认是 "host"
+builder.env.mode("sandbox")         # 写：设为 "sandbox"
+current_mode = builder.env.mode()   # 再读：得到 "sandbox"
+```
+
+这套读写方式适用于三个子 Builder 的全部实例配置项：
+
+| 子 Builder | 配置项 |
+| --- | --- |
+| `env` | `workspace`、`paths`、`env_vals`、`mode` |
+| `provider` | `providers`、`model` |
+| `harness` | `name`、`options` |
+
+设置完成后，方法会把你“送回”根 `builder`，方便接着配置另一部分。因此，连续设置环境时，每一步都从 `.env` 出发；想换到产品配置，接上 `.harness` 就行：
+
+```python
+builder = (
+    AgentConfigBuilder()
+    .env.workspace("./repo")
+    .env.mode("sandbox")
+    .harness.name("native")
+)
+
+workspace = builder.env.workspace()  # 读取时拿到的是路径值
+```
+
+记住返回值就容易读懂这种链式写法：**读取拿到值，设置拿回根 Builder。** 同理，连续配置供应商与模型写作 `builder.provider.providers([spec]).provider.model(model)`，中间的第二个 `.provider` 正是在重新进入供应商配置。
+
+还有一个容易看漏的小区别：**空括号是“看看”，`None` 是一个明确传入的值。** 对允许清空的配置项，它表示重置选择：
+
+```python
+selected_model = builder.provider.model()  # 看看选了哪个模型
+builder.provider.model(None)              # 清除模型选择
+
+builder.env.workspace(None)               # 构建时自动分配临时工作区
+```
+
+`None` 的含义由配置项决定，例如 `mode` 只接受 `"host"` 或 `"sandbox"`。另有一个类级入口 `EnvConfigBuilder.home()`：它也支持无参读、有参写，但管理的是进程级目录基线，返回 `Path`。`build()`、`save()`、`default()` 等动作方法则按各自的用途调用，下面逐一介绍。
 
 ---
 

@@ -119,8 +119,9 @@ def test_default_invalid_permission_fails_closed(isolatedOpenCodeDefaults, monke
     path = tmp_path / "opencode.json"
     path.write_text(json.dumps({"permission": permission}), encoding="utf-8")
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
-    with pytest.warns(UserWarning):
+    with pytest.warns(UserWarning) as recorded:
         OpenCodeHarnessFactory.default(builder)
+    assert len(recorded) == 1
     assert builder.harness.options()["permissions"] == {"*": "deny", "question": "deny"}
     assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
 
@@ -143,8 +144,7 @@ def test_default_uses_host_xdg_and_clears_previous_model(isolatedOpenCodeDefault
                                 "permission": "deny"}), encoding="utf-8")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     builder.provider.model(ModelSpec("old", ApiFormat.OPENAI, "old-model"))
-    with pytest.warns(Warning):
-        OpenCodeHarnessFactory.default(builder)
+    OpenCodeHarnessFactory.default(builder)
     assert builder.harness.options() == {"agent": "review", "permissions": {"*": "allow", "question": "deny"}}
     assert builder.provider.model() is None
 

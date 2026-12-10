@@ -150,7 +150,7 @@ def test_save_and_load_reject_invalid_targets_and_documents(tmp_path):
 
 
 @pytest.mark.parametrize("saved_options", [{}, None])
-def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch, saved_options):
+def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch, saved_options, recwarn):
     from agentrig.harness import OpenCodeHarnessFactory
 
     xdg = tmp_path / "xdg"
@@ -158,9 +158,11 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch,
     monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
     native_config = xdg / "opencode" / "opencode.jsonc"
     native_config.parent.mkdir(parents=True)
-    native_config.write_text('{"model": "local/fallback", "permission": {"bash": "ask", "question": "allow"}}')
-    discovered = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "fallback")
-    monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(lambda cls: (discovered,)))
+    native_config.write_text('{"permission": {"bash": "ask", "question": "allow"}}')
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "getProvidedModelList",
+        classmethod(lambda cls: pytest.fail("OpenCode default must not probe without a declared model")),
+    )
     home = tmp_path / ".agents" / "agentrig"
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
@@ -179,6 +181,7 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch,
     }), encoding="utf-8")
 
     loaded = AgentConfigBuilder.default()
+    assert not recwarn.list
     assert loaded.env.workspace() is None
     assert loaded.env.mode() == "host"
     assert loaded.harness.name() == "opencode"

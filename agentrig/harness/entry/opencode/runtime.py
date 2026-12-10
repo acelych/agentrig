@@ -343,9 +343,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
         options["permissions"] = permissions
         model = document.get("model")
         selected = None
-        if model is None and paths:
-            warnings.warn("OpenCode configuration does not declare a default model", stacklevel=2)
-        elif model is not None:
+        if model is not None:
             if builder.env.mode() == "sandbox":
                 warnings.warn(
                     "OpenCode model discovery is skipped during sandbox configuration",

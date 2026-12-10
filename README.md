@@ -16,7 +16,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ## 核心构成
 
-> `Status` 与 `CliTool` 按轮起停是[待实现的设计迁移](docs/AGENT.md#31a-统一执行状态)。进程、会话、工具调用与 CLI 服务使用同一枚举，分别按自己的完成条件裁定结果。
+> 进程、会话、工具调用与 CLI 服务使用统一的 [`Status`](docs/AGENT.md#31a-统一执行状态)，分别按自己的完成条件裁定结果。`CliTool` 按轮创建可变记录，支持幂等停止、非阻塞取消和清理重试。
 
 - **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`CliTool`、`CliToolResult`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult`、`Status`。支持 `with`、同步／流式／异步执行与运行期 CLI 工具挂载。
 - **`agentrig.harness`**（扩展契约与内置产品族）：定义 `HarnessFactory` / `Harness` / `HarnessSerializer` / `HarnessContext`，通过 `__all__` 显式导出具体工厂。当前内置两个产品：

@@ -417,7 +417,7 @@ classDiagram
             +cfg : AgentConfig
             -_active_process : Optional~Popen~
             -_cancel_requested : Event
-            -_process_lock : Lock
+            -_process_lock : RLock
             -_closed : bool
             +Execution(cfg)
             +buildCommand(argv, workspace, paths) List~String~

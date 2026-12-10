@@ -298,7 +298,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 - **`ToolCall(call_id: str, status: Status, error: str | None = None, *, id: str | None = None)`**
   - 属性：`call_id: str`（非空关联 ID）、`status: Status`、`error: str | None`。
-  - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），不使用整数 `.value`；`fromJson` 显式解码，既有四种终态字符串保持可读。详见[待迁移的设计契约](../../AGENT.md#31a-统一执行状态)。
+  - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），不使用整数 `.value`；`fromJson` 显式解码，既有四种终态字符串保持可读。详见[设计契约](../../AGENT.md#31a-统一执行状态)。
   - 静态方法：`validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点、非字符串键及非 JSON 对象），供 `GrepToolCall` 与 `CustomToolCall` 共用。
   - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；当 `error` 不为 `None` 时必须为非空字符串。
 

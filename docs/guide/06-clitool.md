@@ -1,7 +1,7 @@
 # 06. 自定义 CLI 工具与结构化反馈
 
 > 完整签名与校验规则见手册：[03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md)。
-> 本文的结果与起停行为采用[待实现的目标契约](../AGENT.md#322-clitool-工具通道与结构化反馈契约)。
+> 本文的结果与起停行为见[CliTool 契约](../AGENT.md#322-clitool-工具通道与结构化反馈契约)。
 
 当你需要让 Agent 交回严格符合格式要求的 JSON（甚至在一轮任务中多次提交结构化结果），靠“在提示词里叮嘱模型输出 JSON，跑完再用正则抠”往往很脆弱：模型多写两句解释、漏掉一个字段或填错一个路径，整轮任务就白跑了。
 
@@ -124,7 +124,7 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 ## 第三步：运行期与沙箱下发生了什么
 
 1. **包内固定目录，零代码生成**：`agentrig/clits/` 下固定分发 `clits.py`、`client.py`、`AGENTRIG_TOOL` 薄可执行入口与 `agentrig-cli-tools/SKILL.md`。运行时 `agentrig/clits/` 会被加到 `PATH` 头部，模型在 bash 中直接执行 `AGENTRIG_TOOL <name>`（触发 `hookQuery()`）或 `AGENTRIG_TOOL <name> '<json>'`（或 `--file <path>` / `stdin` 管道，严格拒绝重复键与 `NaN`/`Infinity`，触发 `hookReply(data)`）；在 Native `run_command` 中也可直接以 `argv: ["AGENTRIG_TOOL", "<name>", "<json>"]` 调用。
-2. **每轮服务与记录**：同一工具实例由调用方串行起停，不支持跨 Agent 并发共享。服务线程直接累积本轮记录；正常 `stop()` 停止接收新请求并完成在途处理，`stop(cancel=True)` 设置取消信号，跳过尚未开始的回调，已进入的回调仍须等待返回。清理失败返回 `FAILED` 记录并保留待释放句柄，再次 `stop()` 可重试。下一轮创建新记录，旧轮归调用方。
+2. **每轮服务与记录**：同一工具实例不并发服务多个 Agent。服务线程直接累积本轮记录；默认 `stop()` 等待在途处理与清理，成功后重复调用返回同一对象。`stop(cancel=True)` 只发布取消请求并立即返回，可在默认停止等待期间调用；已进入的回调仍运行到返回，需要等待退出时调用默认 `stop()`。清理失败为 `FAILED`，重试成功移除已解决的清理错误并恢复相应终态，业务拒收记录保留。下一轮 `start()` 创建新记录，不清空调用方持有的旧结果。
 3. **`sandbox` 自动透传**：Agent 将客户端、入口、Skill、Python 运行依赖和 socket 目录合并进生效白名单，`agent.cfg.builder` 仍是调用方原始蓝图。隔离覆盖客户端子进程；`validator` 和钩子在宿主以应用权限运行，调用方负责限定它们的实际访问。
 
 ---

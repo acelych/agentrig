@@ -2,7 +2,7 @@
 
 本节涵盖 `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool` 与 `CliToolResult`。
 
-> `Status` 和 CLI 工具按轮起停采用[待实现的目标契约](../../AGENT.md#31a-统一执行状态)。
+> `Status` 和 CLI 工具按轮起停遵循[统一执行状态契约](../../AGENT.md#31a-统一执行状态)。
 
 ---
 
@@ -197,7 +197,7 @@ match result.status:
   - `resetCancellation() -> None`：清除取消标志，由 `Agent` 在新一轮执行前调用。
   - `cancellationRequested() -> bool`：非阻塞查询是否已请求取消。
   - `waitForCancellation(timeout: float | None = None) -> bool`：阻塞等待取消信号或超时。
-  - `close() -> None`：幂等关闭，触发 `cancel()` 并禁止后续 `execute()`。
+  - `close() -> None`：幂等关闭，请求取消并等待活动命令、输出回调及管道回收完成，禁止后续 `execute()`；释放失败保留资源供重试。在执行线程的输出回调内同步调用自身 `close()` 立即抛 `RuntimeError`，避免等待自身，关闭应由调用方在回调返回后完成。
 
 ### 为什么这样设计
 
@@ -278,7 +278,8 @@ if res.status is Status.SUCCEEDED:
   - `fetch(cls, result: AgentResult) -> CliToolResult`：按 `cls.name` 从 `result.cli_tools` 中强类型取出本工具的运行结果（同时支持 `MyTool.fetch(result)` 与 `tool.fetch(result)`）。
 - **按轮 IPC 生命周期方法**（由 `Agent` 在每次 `run` / `stream` / `arun` / `astream` 期间自动调用）
   - `start(socket_path: Path) -> None`：创建本轮记录并启动服务；启动失败回收已建资源并抛异常，未停止前再次启动抛 `RuntimeError`。同一实例的起停由调用方串行管理，不支持跨 Agent 并发共享。
-  - `stop(cancel=False) -> CliToolResult`：停止接收新请求，完成在途处理并等待回调；设为 `True` 时设置内部取消事件，在 IPC 等待及进入回调前检查。已进入的宿主回调仍须等待。清理失败记录在原结果中并置 `FAILED`；返回同一记录，再次 `stop()` 可重试剩余清理。不增加清理查询或旁路收尾接口。
+  - `stop(cancel=False) -> CliToolResult`：幂等，默认停止受理并等待在途处理、回调及资源回收，返回本轮同一记录；成功后再次调用直接返回。清理失败为 `FAILED`；重试成功清除已解决的清理错误，可改为 `SUCCEEDED`，若本轮被取消则为 `CANCELLED`。提交拒收记录保留。
+  - `stop(cancel=True)`：设置内部取消事件并立即返回当前记录，不等待线程或回调；允许在正常 `stop()` 等待期间调用。服务仍在退出时记录保持 `RUNNING`，退出及清理完成后裁定终态；需要等待完成时再调用默认 `stop()`。取消不强杀已进入的回调。下一次 `start()` 必须等上轮真正退出且资源释放完成，并创建全新记录。
 
 ### 为什么这样设计
 
@@ -357,14 +358,14 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 
 ### 契约
 
-普通可变类 `CliToolResult(name)`，记录单轮 CLI 服务。服务线程直接累积原记录，`stop()` 和 `fetch()` 交付同一实例。每轮新建；旧轮由调用方持有并可编辑。
+普通可变类 `CliToolResult(name)`，记录单轮 CLI 服务。服务线程直接累积原记录，`stop()` 和 `fetch()` 取得同一实例。非阻塞取消返回后在途处理仍可更新记录；等待默认 `stop()` 返回后再编辑。每轮新建，清理重试仍更新原轮记录。
 
 - **字段**
   - `name: str`：工具名（非空字符串）。
   - `status: Status`：从 `PENDING` 开始，服务启动后 `RUNNING`；终态为 `SUCCEEDED`、`CANCELLED`、`FAILED`。零提交也可成功；提交拒绝只进 `errors`；服务或必要清理故障优先于取消。
   - `calls: int = 0`：服务已受理的提交次数。无参查询和客户端本地拒绝不计入。
   - `answers: list[JsonValue]`：被 `hookReply` 接受的原始提交，按序累积，初始为空。
-   - `errors: list[str]`：请求、服务和清理诊断，按发生顺序累积，初始为空。
+  - `errors: list[str]`：请求、服务和当前未解决的清理诊断，初始为空。重试成功移除已解决的清理诊断，不删除业务提交拒收历史。
 
 ### 为什么这样设计
 

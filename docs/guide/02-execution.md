@@ -43,7 +43,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
         print(f"未完成 ({result.status.value}): {result.error}")
 ```
 
-按[待迁移的 `Status` 契约](../AGENT.md#31a-统一执行状态)，`result.complete` 等价于 `result.status is Status.SUCCEEDED`：要求会话实际到达合法完成态且必要收尾成功。即便进程退出码为 `0`，响应截断、协议畸形、未收尾的工具调用或清理失败仍可使会话为 `FAILED`。
+按[`Status` 契约](../AGENT.md#31a-统一执行状态)，`result.complete` 等价于 `result.status is Status.SUCCEEDED`：要求会话实际到达合法完成态且必要收尾成功。即便进程退出码为 `0`，响应截断、协议畸形、未收尾的工具调用或清理失败仍可使会话为 `FAILED`。
 
 ### 同步流式：`stream`
 
@@ -137,19 +137,19 @@ asyncio.run(main())
 
 ```python
 from contextlib import aclosing, closing
-from agentrig import ToolCall
+from agentrig import Status, ToolCall
 
 # 同步流提前退出
 with closing(agent.stream(ctx, "运行全量测试并逐项排查")) as stream:
     for item in stream:
-        if isinstance(item, ToolCall) and item.status.value == "failed":
+        if isinstance(item, ToolCall) and item.status is Status.FAILED:
             break  # 退出 with 时立刻关闭生成器、终止子进程并释放锁
 
 # 异步流提前退出
 async def stop_on_first_failure(agent, ctx):
     async with aclosing(agent.astream(ctx, "运行全量测试并逐项排查")) as stream:
         async for item in stream:
-            if isinstance(item, ToolCall) and item.status.value == "failed":
+            if isinstance(item, ToolCall) and item.status is Status.FAILED:
                 break
 ```
 

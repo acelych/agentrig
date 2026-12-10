@@ -8,7 +8,7 @@
 
 业务编排、领域工具和完成条件由下游应用拥有；通用执行包只通过显式参数、来源和资源声明接入下游。提取来源与包名迁移见 [MIGRATION.md](MIGRATION.md)。
 
-> 设计迁移待实现：本文的 [`Status` 契约](#31a-统一执行状态)与 [CliTool 按轮起停](#322-clitool-工具通道与结构化反馈契约)是本轮审阅目标；当前代码和测试尚未按新契约迁移。
+> 迁移说明：统一 [`Status`](#31a-统一执行状态) 与 [CliTool 按轮起停](#322-clitool-工具通道与结构化反馈契约)已落地。旧状态类型与字符串构造参数的替换规则见 3.1A；真实模型验收仍独立于替身端到端验证。
 
 ## 1. 问题、需求与已有基础
 
@@ -459,19 +459,19 @@ Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独
 | `PENDING` | `6` | 记录已创建，尚未进入该操作的执行阶段。 |
 | `RUNNING` | `7` | 已进入执行阶段，尚未裁定结论。停止接收新请求但仍在处理在途请求也可处于此态。 |
 
-除 `PENDING`、`RUNNING` 外均为终态。以下转换描述库的写入责任；终态交付后库不再改写，调用方持有的可变记录可以自行编辑。
+除 `PENDING`、`RUNNING` 外均为终态。以下转换描述库的写入责任；调用方持有的可变记录可以自行编辑。`CliToolResult` 还可在显式清理重试时更新：已解决的清理失败不永久锁定结果。非阻塞取消返回的是当前记录，服务线程尚未退出时仍可累积已进入回调的结果；`stop()` 等待收尾后才取得完成的记录。
 
 | 对象 | 合法子集、转换与终态条件 |
 | --- | --- |
 | `AgentResult` | `PENDING → RUNNING` 在前置投影通过、进入产品执行时发生（`started=True`）；`PENDING → FAILED / CANCELLED / REJECTED / UNSUPPORTED` 用于未进入产品执行即结束；`RUNNING → SUCCEEDED / FAILED / CANCELLED / UNSUPPORTED`。`REJECTED` 只用于产品明确拒绝会话准入、尚未执行的情境；同一 Agent／Context 重入、参数错误或构造权限校验仍按既有 API 抛异常。`SUCCEEDED` 要求产品会话确实正常完成且必要收尾成功；协议不完整或必需子操作超时属于 `FAILED`，保留安全诊断。模型正文中的拒绝或答案是否满足业务目标，不由公共层裁定执行失败；产品报告的协议错误仍按真实终态处理。业务工具失败若已作为反馈交付且会话恢复，不决定整轮失败。 |
 | `ExecutionResult` | 只在返回时构造：`SUCCEEDED / FAILED / CANCELLED / REJECTED / TIMEOUT`。正常退出 0 且执行设施无故障才是 `SUCCEEDED`。自然非零退出（含外部信号导致的负退出码）、启动／管道／回调／回收故障为 `FAILED`；明确的预启动执行策略拒绝为 `REJECTED`，不启动进程。沙箱后端缺失或后端实际启动后失败为 `FAILED`。所有终态均保留已观察到的真实 `returncode`（严格 `int`，未启动或未取得则为 `None`）和已有输出；`REJECTED` 的 `returncode` 必为 `None`。 |
 | `ToolCall` | 构造或译出时即为完整 call-response 对，仅允许六个终态。按已知原生响应、准入或执行事实选状态：工具完成为 `SUCCEEDED`，工具或协议实际失败为 `FAILED`；授权拒绝为 `REJECTED`，能力不支持为 `UNSUPPORTED`；确认取消或有界工具操作超时才用 `CANCELLED` 或 `TIMEOUT`。未完成、缺少响应的调用不构造成 `ToolCall`。Serializer 不得猜测原因；目标产品不能无损重放该终态时，投影报 `UNSUPPORTED`。 |
-| `CliToolResult` | `PENDING → RUNNING`（服务启动成功）或 `PENDING → FAILED`（启动故障，`start` 回滚后抛异常）；`RUNNING → SUCCEEDED / CANCELLED / FAILED`（退出并完成收尾后裁定）。正常收尾即 `SUCCEEDED`，包括零提交、全部提交被拒、可单独反馈的验证或回调异常。取消生效且无服务故障为 `CANCELLED`；服务循环或资源清理失败为 `FAILED`，优先于取消。未停止前重复启动不创建新记录。 |
+| `CliToolResult` | `PENDING → RUNNING`（服务启动成功）或 `PENDING → FAILED`（启动故障，`start` 回滚后抛异常）；服务正常收尾为 `SUCCEEDED`，包括零提交、全部提交被拒及可单独反馈的回调异常。`stop(cancel=True)` 只发布取消请求并返回，仍在执行时保持 `RUNNING`；线程退出且回收完成后为 `CANCELLED`。首次默认 `stop()` 交付服务及清理结论，失败为 `FAILED`。后续显式 `stop()` 表示恢复或清理重试，资源全部释放后可改为 `SUCCEEDED` 或 `CANCELLED`，清除已解决的清理错误；真实服务故障诊断及历史提交拒收保留，已交付的 Agent 会话失败结论不回改。成功后再次停止保持同一记录；开始下一轮才创建新记录。 |
 
 - **结果优先级**：命令的独立故障（包括已确认的自然非零退出）优先；由本库取消／超时终止所产生的退出码只记事实，不改写终止原因。取消和超时由最先触发中止的原因决定；同一裁定点两者同时成立时取取消。迟到的取消不改写已完成的命令或工具响应。ToolCall 保留对应操作的结论，不继承会话终态；独立的工具故障优先于取消或超时，未执行的准入／能力拒绝依据实际导致未执行的检查记录。
 - **诊断字段**：命令只有自然非零退出且无设施故障时，`FAILED` 的 `error` 为 `None`，由 `returncode` 解释；启动、隔离、管道、回调或回收故障必须带非空 `error`，即便也有非零码。命令的 `REJECTED / TIMEOUT` 带非空 `error`，`SUCCEEDED / CANCELLED` 的 `error` 为 `None`。CliTool 的请求、服务与清理错误统一写入 `errors`。
 - **Agent 最终裁定**：Harness 在共享记录上写入候选会话结论；Agent 在交付前合并输出检查、工具收尾与取消，优先级为实际失败（含必需服务清理失败）→ 已裁定的准入拒绝或能力不支持 → 生效的取消 → 成功。转换只在交付前允许按该优先级修正，不允许回到 `PENDING`／`RUNNING`。会话的 `FAILED / REJECTED / UNSUPPORTED` 须有非空 `error`，收尾故障追加诊断而不替换已有说明；其余状态的 `error` 为 `None`。
-- **破坏性迁移（待实现）**：`AgentResultStatus`、`ToolStatus` 删除，不留兼容别名；Python 构造与比较使用 `Status` 成员，不接收裸整数或旧字符串作为状态参数。旧 `ExecutionResult.status == "exited"` 按真实退出码迁移为零码 `Status.SUCCEEDED`、非零 `Status.FAILED`；旧 `"failed"`／`"cancelled"`／`"timed_out"` 分别迁移到 `FAILED`／`CANCELLED`／`TIMEOUT`。ToolCall JSON 使用成员名的小写形式而非整数 `.value`，如 `succeeded`、`timeout`；`fromJson` 按对象合法集合显式解码，既有四种合法字符串保持可读，旧读取端不保证识别新增终态。
+- **破坏性迁移**：`AgentResultStatus`、`ToolStatus` 删除，不留兼容别名；Python 构造与比较使用 `Status` 成员，不接收裸整数或旧字符串作为状态参数。旧 `ExecutionResult.status == "exited"` 按真实退出码迁移为零码 `Status.SUCCEEDED`、非零 `Status.FAILED`；旧 `"failed"`／`"cancelled"`／`"timed_out"` 分别迁移到 `FAILED`／`CANCELLED`／`TIMEOUT`。ToolCall JSON 使用成员名的小写形式而非整数 `.value`，如 `succeeded`、`timeout`；`fromJson` 按对象合法集合显式解码，既有四种合法字符串保持可读，旧读取端不保证识别新增终态。
 
 ### 3.2 Harness 通信契约
 
@@ -529,19 +529,20 @@ HarnessFactory 的 `getProvidedModelList() -> tuple[ModelSpec, ...]` 是无实�
   - 可覆写实例钩子 `hookQuery() -> str | Mapping | None`：模型无参调用 `AGENTRIG_TOOL <name>`（且 stdin 为空）时由本轮服务子线程调用。默认实现返回 `{"name": self.name, "desc": self.desc, "schema": <剥离 validator 后的纯 JSON Schema>}`；子类可覆写（也可调用 `super().hookQuery()` 扩展）以返回动态说明、当前状态或候选信息。无参查询不计入 `CliToolResult.calls`；若覆写实现抛异常，则记录到 `errors` 并向客户端返回非零退出码，不击垮服务线程。
   - 可覆写实例钩子 `hookReply(data) -> str | Mapping | None`：仅当模型提交的 JSON 通过 Schema 与全部节点 `validator` 校验后，由本轮服务子线程调用。默认实现返回 `{"accepted": True}` 表示已收到并记录；子类可按需覆写（也可调用 `super().hookReply(data)` 扩展），返回值（字符串或 JSON 对象）会直接回显给薄客户端作为模型反馈。若 `hookReply` 抛出 `ValueError`，视作业务拒绝并把错误回传给模型（非零退出码，不写入 `answers`）；其他异常记为内部错误并安全返回非零退出码，不击垮服务线程。
   - 类方法 `fetch(result: AgentResult) -> CliToolResult`：按 `cls.name` 取得同一轮的原记录，未启动该工具时抛 `KeyError`。支持 `MyTool.fetch(result)` 与 `tool.fetch(result)`。
-   - `start(socket_path: Path) -> None`：创建本轮唯一记录、复位取消信号、绑定套接字并启动服务线程；启动后记录为 `RUNNING`。启动失败清理已创建资源并抛异常，不增加返回值或取消查询参数。
-   - `stop(cancel=False) -> CliToolResult`：关闭监听，停止接收新请求，等待在途处理及回调退出，清理资源并返回同一记录。`cancel=True` 设置内部取消信号；服务循环及进入回调前检查它。清理失败写入 `errors` 并置 `FAILED`，仍返回记录；再次调用 `stop` 可重试剩余清理。没有启动记录时抛 `RuntimeError`。
+  - `start(socket_path: Path) -> None`：清除当前结果引用并创建新记录，复位取消信号、绑定套接字并启动服务线程；启动后记录为 `RUNNING`。旧结果仍归调用方，不清空其内容。上轮尚未退出或仍有资源未释放时拒绝启动。启动失败清理已创建资源并抛异常，不增加返回值或取消查询参数。
+  - `stop(cancel=False) -> CliToolResult`：幂等。默认停止接收新请求，等待在途处理和回调退出并清理资源，返回本轮同一记录；已成功停止时直接返回该记录。清理失败写入 `errors` 并置 `FAILED`，再次调用可重试；成功后清除已解决的清理诊断并恢复为相应的成功或取消结果。没有启动记录时抛 `RuntimeError`。
+  - `stop(cancel=True)`：只发布内部取消请求并停止继续受理，立即返回当前记录，不执行 `join()`、不等待回调或资源回收。可以在另一线程的正常 `stop()` 等待期间调用，也可重复调用。服务线程在 IPC 等待和进入回调前检查取消，已进入的回调完成后自行退出和清理；需要等待完成时再调用默认 `stop()`。已完成轮次不因迟到的取消改判。
 - **`CliToolResult`（普通可变类，导出于 `agentrig`，定义于 `agentrig/clits/clits.py`）**
   - `CliToolResult(name)` 从非空 `name: str`、`status = Status.PENDING`、`calls = 0`、`answers: list[JsonValue] = []`、`errors: list[str] = []` 开始；每个实例独立分配列表，无 `toJson()`。
-   - 服务线程直接更新 `calls`、`answers`、`errors`，起停方法直接写 `status`；不提供这些字段的逐项包装方法。识别已受理的 `reply` 后、校验 payload 前计数，查询不计数；`hookReply` 正常返回即记录原始答案，回显和传输失败不抹去受理事实。客户端本地拒绝或服务关闭前尚未受理的提交不计数。
-   - 运行期间服务线程是提交记录的唯一写者，`stop` 等线程退出后写终态并交付。交付后调用方可编辑。新轮新建记录及列表，后续轮次不改写旧轮；显式重试清理仍操作旧轮，可追加清理诊断，原失败状态保留。普通记录类的职责是构造独立且有效的初始记录，不为公开字段额外建立状态机接口。
+  - 服务线程直接更新 `calls`、`answers`、`errors` 和服务结论，起停与清理重试直接更新同一记录；不提供逐项包装方法。识别已受理的 `reply` 后、校验 payload 前计数，查询不计数；`hookReply` 正常返回即记录原始答案，回显和传输失败不抹去受理事实。客户端本地拒绝或服务关闭前尚未受理的提交不计数。
+  - 非阻塞取消返回当前记录，不承诺内容已停止变化；默认 `stop()` 返回前等待线程退出。调用方等待收尾后再编辑记录，库不与调用方并发修改。新轮不改写旧轮；显式清理重试可以更新旧轮的状态和清理诊断，但不清除提交时发生的业务拒收。普通记录类只构造独立且有效的初始记录，不增加状态机包装接口。
 
 **按轮起停边界：**
 
-- 调用方串行调用同一实例的 `start`／`stop`；不支持将同一实例并发交给多个 Agent。未停止前再次 `start` 抛 `RuntimeError`。这属于使用前置条件，不引入跨 Agent 轮次抢占和清理凭据协议。
-- `CliTool` 保留 `_socket`、`_thread`、`_result`，仅新增 `_cancel_requested: Event`。关闭监听表达停止接收；取消事件表达跳过未进入的回调。在途连接和绑定路径由服务线程的局部变量持有，IPC 有界等待中检查取消信号。正常停止完成在途请求；取消不强杀线程，不回滚已发生的副作用。已进入的回调仍等待返回，异步 Agent 在后台等待。
-- 服务线程在退出前关闭其局部在途连接，`stop` 停止监听并等待线程，再删除绑定路径、关闭监听句柄。绑定路径从仍持有的套接字取得；删除失败时保留该句柄用于再次 `stop` 重试，不另存路径或轮次凭据。只有成功释放后才清空句柄；遗留句柄存在时拒绝新轮。清理失败保留已有答案，记录错误并返回 `FAILED`；重试不复跑请求、不把原失败改成成功。
-- Agent 仅启动并停止本轮实际启动成功的工具，按逆序调用 `stop(cancel=本轮是否取消)`，通过 `setCliTools` 交付原记录。Agent 取消时须在后台及时调用工具的取消收尾，不能等阻塞在客户端的 Harness 自行结束后才发信号。工具服务或清理故障使 Agent 结果失败，业务拒收不决定会话终态。Agent 不持有另一份结果或清理凭据。
+- `start()` 与默认 `stop()` 由生命周期拥有者串行调用，不支持同一工具并发服务多个 Agent。`stop(cancel=True)` 是允许并发的信号投递，不成为第二个清理执行者；它可以打断正常排空进入下一回调的流程，但不会强杀正在执行的回调。
+- `CliTool` 仍仅持有 `_socket`、`_thread`、`_result`、`_cancel_requested`。在途连接、路径和本轮清理诊断的临时信息归所属方法的局部变量，不增加字段、锁、清理凭据或公开查询接口。Agent 只通过 `start`／`stop` 协作，不直接读写工具私有句柄和事件。
+- 服务线程退出前释放在途连接及服务资源；首次默认 `stop()` 等待并取得该次结论，即使线程已自行退出也不跳过首次失败交付。后续显式 `stop()` 完成恢复或重试剩余清理，成功可更新原记录状态。释放失败保留现有句柄；绑定路径从仍持有的 socket 取得，不另存路径字段。已解决的清理错误移除，业务提交及服务故障诊断保留。仅有清理错误的轮次在重试成功后 `errors` 为空。成功停止后再次调用任一种 `stop` 都返回同一对象，不重新处理请求。
+- Agent 仅管理自己实际启动的工具。取消时先对本轮所有已启动工具调用非阻塞 `stop(cancel=True)`，再等待收尾；正常收尾开始后也继续投递后到的取消。默认 `stop()` 在后台完成等待，不能阻塞事件循环。最终经 `setCliTools` 交付原记录；资源清理尚失败时禁止新轮，`close()` 重试后按当前结果决定是否继续释放。不得另存结果或清理凭据，也不能以删除目录代替工具资源回收。挂载工具在所属 Agent 关闭前不转交其他 Agent。
 - **包内固定薄客户端与 Skill 注入（`agentrig/clits/`）**
   - 目录布局固定且位置无关、零动态代码生成：
     - `agentrig/clits/clits.py`：`CliTool` 与 `CliToolResult`；
@@ -746,6 +747,8 @@ stateDiagram-v2
 关闭流表示主动放弃结果：收尾保留 turns 并释放锁，但不产出最终 `AgentResult`。若需要权威的 cancelled／failed 结果，应调用 `agent.cancel()` 并继续消费到流末的 `AgentResult`；`closing`／`aclosing` 用于有意放弃结果的提前退出。
 
 临时工作区、Agent 私有 cache 授权目录与常驻 `exe` 跨调用保留。调用方可在关闭前用 `copyWorkspace(destination)` 导出内容。`Agent.close()` 依次关闭 Harness、常驻 `exe`、重试自有 CLI 轮次、删除 Agent 独占 socket 目录并调用 `cfg.close()`；调用方的工作区、上下文和文件保留。释放失败抛出错误并保留未释放资源与关闭进度，禁止新的调用；再次 `close()` 继续释放剩余资源。全部成功后幂等。
+
+`Execution._process_lock` 使用可识别当前线程持有关系的 `RLock`，覆盖一次命令执行及其回调、管道回收。其他线程调用 `close()` 等待该执行完成；输出回调在执行线程内同步关闭自身会产生自等待，因此必须立即抛 `RuntimeError`，不得删除仍在使用的资源。回调可以请求取消，实际关闭由调用方在回调返回后完成。此限制不增加运行状态字段。
 
 直接调用 `builder.build()` 的调用方拥有返回的 `AgentConfig`，须调用 `cfg.close()` 或使用 `with builder.build() as cfg:` 确定性释放其自有临时工作区和 Agent 私有 cache 目录。`AgentConfig.close()` 成功后幂等，关闭后自有临时工作区的 `cfg.env.workspace` 置为 `None`；释放失败保留资源与可重试状态。上下文管理器退出时调用 close，不吞异常，已关闭配置（`cfg.env._closed == True`）不能再次进入。`Agent(builder)` 内部构建的配置由 Agent 独占生命周期，调用方不得单独关闭 `agent.cfg`；构造回滚和正常关闭均由 Agent 调用该配置的公开 close。
 

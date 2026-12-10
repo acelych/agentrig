@@ -72,11 +72,11 @@ with Agent(review_builder) as agent:
     ...
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不持有 `HarnessFactory` 类或实例引用，只存可序列化的产品名字符串。
-- 不在 `save()` 中隐式加密或擦除 `api_key`，凭据文件权限与存放位置由调用方控制。
-- 不支持在 `Agent` 运行期间原地热更新配置。
+- 蓝图以可序列化的产品名表达 Harness 选择，构建时解析对应 Factory。
+- `save()` 按原值保存 `api_key`，调用方负责凭据文件的访问权限与存放位置。
+- 配置调整通过派生蓝图并构建新 Agent 生效。
 
 ---
 
@@ -131,11 +131,10 @@ builder = (
 )
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不把 `HOME` 或 `HOME_CONTEXTS` 自动放进沙箱白名单，避免把带密钥的 `config.json` 和其他历史对话暴露给子进程。
-- 不支持路径重映射，沙箱只做原路径白名单。
-- 不修改宿主机 `os.environ`，也不在配置期创建任何磁盘目录。
+- 沙箱按原路径白名单授权；访问 `HOME`、`HOME_CONTEXTS` 中的材料需要显式声明路径。
+- 环境变量写入蓝图自身的 `env_vals`，目录资源在 `build()` 时创建。
 
 ---
 
@@ -185,10 +184,10 @@ if models and ProviderConfigBuilder.verified(spec, models[0]):
     )
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不缓存远端模型目录到本地文件，也不在 `build()` 时隐式联网查询。
-- 不替调用方把查询结果回写进 `ProviderSpec.models`。
+- 远端模型查询由调用方在构建前显式发起，查询结果描述当次请求观察到的能力。
+- 调用方按查询结果构造 `ProviderSpec` 和 `ModelSpec`，再写入蓝图供 `build()` 消费。
 
 ---
 
@@ -233,8 +232,8 @@ builder = (
 )
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不维护全局插件注册表，只按 `agentrig.harness.__all__` 精确匹配。
-- 不在 `options()` 写入时立即检查产品专属键名；产品级选项校验统一在 `AgentConfigBuilder.validate()` 执行。
-- 不允许 `default()` 改动任何 `env.*` 字段。
+- 工厂发现以 `agentrig.harness.__all__` 的显式导出和产品名称精确匹配为准。
+- `options()` 校验 JSON 结构，`AgentConfigBuilder.validate()` 委托产品校验选项语义。
+- `default()` 的写入范围为产品名称、选项、供应商与模型；环境配置保持调用方声明的值。

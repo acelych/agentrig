@@ -13,7 +13,7 @@ from pathlib import Path
 from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
 from ...utils.context import Answer
-from ...utils.status import Status
+from ...utils.misc import Status
 from .serializer import NativeContext, NativeSerializer
 
 

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .status import Status
+from .misc import Status
 
 if TYPE_CHECKING:
     from ..clits import CliToolResult

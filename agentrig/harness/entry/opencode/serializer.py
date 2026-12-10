@@ -15,7 +15,7 @@ from ....utils.context import (
     ReadToolCall, Reasoning, ReasoningState, SubagentToolCall, ToolCall,
     WebFetchToolCall, WriteToolCall,
 )
-from ....utils.status import Status
+from ....utils.misc import Status
 
 
 class OpenCodeContext(HarnessContext):

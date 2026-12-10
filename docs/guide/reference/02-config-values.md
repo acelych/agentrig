@@ -43,10 +43,10 @@ with base.build() as cfg:
     assert cfg.harness.name == "native"
 ```
 
-### 明确不做什么
+### 职责归属
 
-- 不持有 `HarnessFactory`、`Harness` 或任何子进程句柄。
-- 不在顶层重复挂属于子配置的字段（如 `model` 归 `ProviderConfig`）。
+- `AgentConfig` 聚合配置与资源声明；产品构造归 Factory，产品运行归 Harness，进程句柄归 Execution。
+- 字段经所属子配置访问，例如选定模型通过 `cfg.provider.model` 读取。
 
 ---
 
@@ -78,7 +78,7 @@ with base.build() as cfg:
 
 ### 为什么这样设计
 
-静态蓝图输入统一留在 `cfg.builder.env` 中，`EnvConfig` 就可以只维护一份真实的运行态目录、白名单与带锁环境变量，不再出现 `workspace` / `runtime_workspace` 两套字段并存的冗余。同时 `"sandbox"` 模式下动态环境从空字典起步，从源头杜绝宿主机密钥泄漏。
+静态蓝图输入统一留在 `cfg.builder.env` 中，`EnvConfig` 维护生效的目录、白名单与带锁环境变量。`"sandbox"` 模式下环境从空字典起步，按显式配置注入所需变量。
 
 ### 用法
 
@@ -88,11 +88,11 @@ agent.cfg.env.setEnv("NO_COLOR", "1")
 snapshot = agent.cfg.env.getEnv()
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不重复保存仅供反推蓝图的静态副本。
-- 不直接构造 `bwrap` 命令或启动进程，这些归 `Execution`。
-- 虽然带有 `__del__` 兜底回收并报 `ResourceWarning`，但不应依赖 GC，始终应使用 `with` 或 `close()`。
+- 静态输入通过 `cfg.builder.env` 读取，运行态通过 `cfg.env` 读取。
+- `Execution` 根据环境配置构造沙箱命令并启动进程。
+- 使用 `with` 或 `close()` 确定性回收资源；`__del__` 提供 GC 兜底和 `ResourceWarning`。
 
 ---
 
@@ -118,9 +118,9 @@ snapshot = agent.cfg.env.getEnv()
 timeout = agent.cfg.harness.options.get("requestTimeout", 60)
 ```
 
-### 明确不做什么
+### 职责归属
 
-- 不保存 `HarnessFactory` 或 `Harness` 实例，也不解释具体产品的选项含义。
+`HarnessConfig` 保存产品名称与选项值，Factory 校验选项语义，Harness 消费生效配置。
 
 ---
 
@@ -152,9 +152,9 @@ spec = agent.cfg.provider.spec
 model = agent.cfg.provider.model
 ```
 
-### 明确不做什么
+### 职责归属
 
-- 不保存无关的其他供应商列表，不发起网络请求，不拼接具体 API 路径。
+供应商候选池与网关发现归 `ProviderConfigBuilder`；`ProviderConfig` 保存本次生效的供应商和模型，具体 Harness 负责运行协议。
 
 ---
 
@@ -175,7 +175,7 @@ model = agent.cfg.provider.model
   - `headers: Mapping[str, str] = MappingProxyType({})`：可选附加 HTTP 请求头（如企业/中转网关的 `x-api-vkey`、租户头等）；内部冻结为 `MappingProxyType` 并声明了 `field(repr=False)`，打印对象时不显示明文。
 - **方法**
   - `toJson() -> dict[str, JsonValue]`：导出包含 `name`、`api_format`、`gateway`、`api_key`、`models`、`headers` 的自包含字典（与 `ModelSpec.toJson()` 对称）；HOME 配置和 Builder 蓝图中的 `provider_config` 都直接保存这种自包含对象的数组。
-  - `fromJson(value: Mapping) -> ProviderSpec`（类方法）：严格校验字段并还原 `ProviderSpec`（兼容省略 `headers` 的旧版 5 字段文档，默认为空映射）。
+  - `fromJson(value: Mapping) -> ProviderSpec`（类方法）：严格校验字段并还原 `ProviderSpec`；`headers` 可省略，默认值为空映射。
 - **构造校验**
   - `models` 内部无重名模型；每项的 `provider` 等于 `self.name`，`api_format` 等于 `self.api_format`。
   - `headers` 必须为 `Mapping[str, str]`；头名必须为非空 ASCII token（不含空白、冒号或控制字符），头值不得含控制字符（防头注入），不允许大小写重复键，且禁止覆盖 `Authorization`、`Content-Type`、`Host`、`Content-Length` 等保留头。
@@ -206,10 +206,10 @@ provider = ProviderSpec(
 )
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不自动读取 `OPENAI_API_KEY` 等宿主机环境变量，凭据必须显式提供。
-- 不提供原地修改模型清单的方法。
+- 凭据由调用方显式提供。
+- 调整模型清单时构造新的 `ProviderSpec`。
 
 ---
 
@@ -254,10 +254,10 @@ high_model = base_model.selectEffort("high")
 assert high_model.format() == "openai/gpt-5 (high)"
 ```
 
-### 明确不做什么
+### 职责归属
 
-- 不承载采样温度等产品私有超参，那些属于 `HarnessConfig.options`。
-- 不根据 `context_window` 自动裁剪历史对话。
+- 采样温度等产品专属参数通过 `HarnessConfig.options` 配置。
+- `context_window` 描述模型容量，上层应用据此制定上下文组织与裁剪策略。
 
 ---
 
@@ -285,15 +285,15 @@ fmt = ApiFormat("openai-compatible")
 assert fmt is ApiFormat.OPENAI_COMPATIBLE
 ```
 
-### 明确不做什么
+### 职责归属
 
-- 不用来表示具体厂商名称，也不描述厂商私有扩展字段。
+`ApiFormat` 表达协议族，供应商身份由 `ProviderSpec.name` 表达，产品扩展由相应 Harness 解释。
 
 ---
 
 ## 附：`JsonValue`
 
-定义于 `agentrig/utils/values.py` 的类型别名，供静态类型检查引用：
+定义于 `agentrig/utils/misc.py` 的类型别名，供静态类型检查引用：
 
 ```python
 JsonValue: TypeAlias = (

@@ -17,7 +17,7 @@ from ..exec.execution import Execution
 from ..utils.config import AgentConfig, ModelSpec
 from ..utils.context import AgentContext, TurnContext
 from ..utils.result import AgentResult
-from ..utils.status import Status
+from ..utils.misc import Status
 from .serializer import HarnessContext, HarnessSerializer
 
 if TYPE_CHECKING:

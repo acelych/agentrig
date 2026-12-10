@@ -14,7 +14,7 @@ from threading import Lock
 from time import time_ns
 from uuid import uuid4
 
-from .status import Status
+from .misc import Status
 
 
 class SystemContext:

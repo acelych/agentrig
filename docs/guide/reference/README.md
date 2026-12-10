@@ -7,7 +7,7 @@
 1. **契约**：导入入口、构造方法、字段、属性、方法、默认值和校验规则。
 2. **为什么这样设计**：它解决了什么具体的工程问题，如果不拆出这个边界会踩什么坑。
 3. **用法**：最小但真实的调用与协作示例。
-4. **明确不做什么**：它刻意拒绝承担的职责与常见误用。
+4. **使用约定与职责归属**：接入条件、协作对象及生命周期边界。
 
 ---
 
@@ -23,7 +23,7 @@
 | 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`SystemContext`、`ProjectContext`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`CustomToolCall` | 19 |
 | 五、Harness 扩展契约与内置产品 | [05-harness-contracts.md](./05-harness-contracts.md) | `RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`、`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`、`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext` | 14 |
 
-索引对应[目标类模型](../../mmds/agent-class-model.mmd)；代码迁移后由 `tests/test_class_model_parity.py` 核对。
+索引对应[类模型](../../mmds/agent-class-model.mmd)，类型及成员由 `tests/test_class_model_parity.py` 双向核对。
 
 ---
 

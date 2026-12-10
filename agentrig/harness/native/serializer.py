@@ -10,7 +10,7 @@ from ..serializer import HarnessContext, HarnessSerializer
 from ...utils.context import (
     Answer, BashToolCall, CustomToolCall, Prompt, Reasoning, ReasoningState,
 )
-from ...utils.status import Status
+from ...utils.misc import Status
 
 
 class NativeContext(HarnessContext):

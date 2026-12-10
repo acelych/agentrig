@@ -8,8 +8,6 @@
 
 业务编排、领域工具和完成条件由下游应用拥有；通用执行包只通过显式参数、来源和资源声明接入下游。提取来源与包名迁移见 [MIGRATION.md](MIGRATION.md)。
 
-> 迁移说明：统一 [`Status`](#31a-统一执行状态) 与 [CliTool 按轮起停](#322-clitool-工具通道与结构化反馈契约)已落地。旧状态类型与字符串构造参数的替换规则见 3.1A；真实模型验收仍独立于替身端到端验证。
-
 ## 1. 问题、需求与已有基础
 
 ### 1.0 产品用例：工作、配置与扩展
@@ -89,7 +87,7 @@ AgentContext 承载调用方托管的常驻上下文和可编辑 turn 列表；�
 
 ### 1.2 设计约束
 
-- 执行职责分为 Agent 编排、HarnessFactory 产品构造、Harness 产品运行与 exec 系统操作；运行配置值与上下文定义在 utils，静态配置目录读写和构造由 `agentrig/utils/configbuilder.py` 的 AgentConfigBuilder 负责。ProviderConfigBuilder 提供静态方法取得并验证 provider 的 ModelSpec；具体 HarnessFactory 通过类方法提供产品或安装配置声明的 ModelSpec。不存在独立 ModelConfig 或参与构建校验的 `models.json` 缓存（任何可选磁盘 `cache/` 仅作可丢弃加速提示）。
+- 执行职责分为 Agent 编排、HarnessFactory 产品构造、Harness 产品运行与 exec 系统操作；运行配置值与上下文定义在 utils，静态配置目录读写和构造由 `agentrig/utils/configbuilder.py` 的 AgentConfigBuilder 负责。ProviderConfigBuilder 提供静态方法取得并验证 provider 的 ModelSpec；具体 HarnessFactory 通过类方法提供产品或安装配置声明的 ModelSpec。构建采用调用方选定的模型规格，磁盘 `cache/` 承载可重建的加速提示。
 - Agent 通过 Harness 协调执行，双方通过通用 AgentContext 交换上下文；Prompt、Reasoning、Answer 和 ToolCall 都是 TurnContext，ToolCall 再分为 8 个标准工具子类和 CustomToolCall。
 - Builder 保存 HarnessConfig(name, options)，build 时导入 `agentrig.harness`，只检查 `__all__` 明确导出的 HarnessFactory 具体子类，并按 Factory.name 精确匹配。选中的 Factory 以 `validate(builder)` 完整核实安装、可执行性、provider、模型与 options（含 `model.effort` 诚实校验与非交互拒绝 `"ask"`）；仅在 sandbox 模式下，`getRequiredPaths(env_vals, home_cache)` 使用显式环境和 Builder 派生 cache 返回 `RequiredPath` 值声明，自动并入 `EnvConfig.paths`，其中 `owned=True` 的绝对 cache 子目录由 EnvConfig 独占创建和回收，host 不受沙箱检查影响。Factory 复用公共的 POSIX 只读依赖发现，具体产品仍负责自身资源；`createHarness(config)` 原子创建同产品 Harness 与无状态 Serializer。Factory 不进入 Config，也不由 Agent 长期持有。
 - Agent 构造时创建常驻的 Execution（`agent.exe`，与 Agent、Harness 生命周期同构），运行期动态环境变量统一归口 `agent.cfg.env`（`getEnv()`／`setEnv`／`updateEnv`／`unsetEnv`）维护。单次调用创建唯一 `AgentResult`（`status: Status`，无 `error_kind`）、复位取消信号，并把常驻 `exe`、上下文、结果及可选 `on_turn` 交给 `Harness.run`。Harness 公开自己的生命周期状态，经模板方法完成投影后委托 `_run`；具体产品消费 `ExecutionResult`，在实际输出边界调用 `deserialize(source) -> list[TurnContext]`。OpenCodeContext 可按已消费 part 增量译出，NativeContext 承载单次请求或响应的 OpenAI-compatible messages；不引入平行事件类。
@@ -176,6 +174,7 @@ agentrig/
       SKILL.md
   utils/config.py     # AgentConfig、HarnessConfig、ProviderConfig 与 ModelSpec 等值
   utils/configbuilder.py  # AgentConfigBuilder、ProviderConfigBuilder、持久化及嵌套 Builder
+  utils/misc.py       # 公共 Status 枚举与 JsonValue 类型别名
   utils/              # AgentConfig、AgentContext、AgentResult 等通用值与上下文契约
   harness/            # 抽象工厂、抽象产品、公开 Factory 出口与具体产品族
   exec/               # Execution、ExecutionResult 及系统执行机制
@@ -259,7 +258,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
     result = agent.run(AgentContext(), "帮我总结这段日志")
 ```
 
-Builder build 时解析唯一 Factory 并调用 `validate(builder)`；不存在与 `default` 重合的 `prepare` 旁路。需要显式加载某个产品本机真实默认配置时，调用 `builder.harness.default(target)`。未配置全局默认时独立 Builder 默认 `host` 和 `native`。sandbox 下产品只使用显式 `env_vals` 和 `HOME_CACHE` 声明运行依赖；OpenCode 的临时材料位于每个 Agent 独占的 `cfg.env.home_cache / "opencode" / "agent-*"` 精确授权中，不写入 workspace，且非交互模式禁止 `"ask"` 权限。
+Builder build 时解析唯一 Factory 并调用 `validate(builder)`。加载产品本机默认配置使用 `builder.harness.default(target)`。未配置全局默认时独立 Builder 默认 `host` 和 `native`。sandbox 下产品使用显式 `env_vals` 和 `HOME_CACHE` 声明运行依赖；OpenCode 的临时材料位于每个 Agent 独占的 `cfg.env.home_cache / "opencode" / "agent-*"` 精确授权中，非交互权限须明确为允许或拒绝，`"ask"` 在校验时报错。
 
 ### 2.5 Agent 对象与输入契约
 
@@ -440,7 +439,7 @@ Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独
 | AgentResult | `status: Status`、`text`、`error`、`artifacts`、`cli_tools`、`complete`、`started`、`context_id`、`added_turn_ids`、`turns` 及公开更新方法 | Agent 创建并最终交付，Harness 和调用链更新同一实例。`complete` 等价于 `status is Status.SUCCEEDED`；`turns` 等于 `len(added_turn_ids)`；`cli_tools` 保存各服务返回的原记录，`tool.fetch(result)` 按工具名取出。具体 Prompt、Reasoning、Answer 与 ToolCall 在 `AgentContext.turns` 中查询。 |
 | 普通构造入口 | `Agent(builder, cli_tools=None)` | 调用方提供 Builder 与可选的单个或一组 `CliTool` 实例；Agent 负责校验、冻结配置并创建运行产品与可选工具服务线程 |
 
-`JsonValue` 定义于 utils，不依赖调用方领域类型。构造与组合规则见第 2.6 节。调用方自行判断成果是否满足目标。
+`Status` 与 `JsonValue` 定义于 `agentrig.utils.misc`，属于 Utils 的通用类型。应用通过根入口导入 `Status`，类型注解可从 `agentrig.utils` 导入 `JsonValue`。构造与组合规则见第 2.6 节。调用方自行判断成果是否满足目标。
 
 这些入口是 Python 包内的本地调用。取消是 Agent 常驻 `exe` 上的本地进程控制，不写入 context；实时执行观察通过 `stream`/`astream` 直接接收新增 `TurnContext` 与末尾 `AgentResult`，不设第二套平行事件类。远程执行需要另行设计序列化、取消与服务生命周期，不在当前范围。
 
@@ -471,7 +470,7 @@ Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独
 - **结果优先级**：命令的独立故障（包括已确认的自然非零退出）优先；由本库取消／超时终止所产生的退出码只记事实，不改写终止原因。取消和超时由最先触发中止的原因决定；同一裁定点两者同时成立时取取消。迟到的取消不改写已完成的命令或工具响应。ToolCall 保留对应操作的结论，不继承会话终态；独立的工具故障优先于取消或超时，未执行的准入／能力拒绝依据实际导致未执行的检查记录。
 - **诊断字段**：命令只有自然非零退出且无设施故障时，`FAILED` 的 `error` 为 `None`，由 `returncode` 解释；启动、隔离、管道、回调或回收故障必须带非空 `error`，即便也有非零码。命令的 `REJECTED / TIMEOUT` 带非空 `error`，`SUCCEEDED / CANCELLED` 的 `error` 为 `None`。CliTool 的请求、服务与清理错误统一写入 `errors`。
 - **Agent 最终裁定**：Harness 在共享记录上写入候选会话结论；Agent 在交付前合并输出检查、工具收尾与取消，优先级为实际失败（含必需服务清理失败）→ 已裁定的准入拒绝或能力不支持 → 生效的取消 → 成功。转换只在交付前允许按该优先级修正，不允许回到 `PENDING`／`RUNNING`。会话的 `FAILED / REJECTED / UNSUPPORTED` 须有非空 `error`，收尾故障追加诊断而不替换已有说明；其余状态的 `error` 为 `None`。
-- **破坏性迁移**：`AgentResultStatus`、`ToolStatus` 删除，不留兼容别名；Python 构造与比较使用 `Status` 成员，不接收裸整数或旧字符串作为状态参数。旧 `ExecutionResult.status == "exited"` 按真实退出码迁移为零码 `Status.SUCCEEDED`、非零 `Status.FAILED`；旧 `"failed"`／`"cancelled"`／`"timed_out"` 分别迁移到 `FAILED`／`CANCELLED`／`TIMEOUT`。ToolCall JSON 使用成员名的小写形式而非整数 `.value`，如 `succeeded`、`timeout`；`fromJson` 按对象合法集合显式解码，既有四种合法字符串保持可读，旧读取端不保证识别新增终态。
+- **类型与序列化**：Python 构造与比较使用 `Status` 成员，状态参数须为枚举实例。ToolCall JSON 使用成员名的小写形式，如 `succeeded`、`timeout`；`fromJson` 按该对象的合法状态集合显式解码。整数 `.value` 表达枚举编号，JSON 字符串表达持久化状态名称。
 
 ### 3.2 Harness 通信契约
 

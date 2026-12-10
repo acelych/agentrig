@@ -16,7 +16,7 @@ from agentrig.utils.context import (AgentContext, Answer, BashToolCall,
     CustomToolCall, EditToolCall, GlobToolCall, GrepToolCall, Prompt, ReadToolCall, Reasoning,
     ReasoningState, SubagentToolCall, WebFetchToolCall, WriteToolCall)
 from agentrig.utils.result import AgentResult
-from agentrig.utils.status import Status
+from agentrig.utils.misc import Status
 from agentrig.exec import Execution, ExecutionResult
 
 def agentConfig(workspace, *, options=None, spec=None, model=None, mode="host",

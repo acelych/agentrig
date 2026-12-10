@@ -13,7 +13,7 @@ from threading import Event, Thread
 import pytest
 
 from agentrig import CliTool
-from agentrig.utils.status import Status
+from agentrig.utils.misc import Status
 
 
 pytestmark = pytest.mark.integration

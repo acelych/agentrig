@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 import pytest
 
 from agentrig import AgentResult, CliTool, CliToolResult
-from agentrig.utils.status import Status
+from agentrig.utils.misc import Status
 
 
 pytestmark = pytest.mark.unit

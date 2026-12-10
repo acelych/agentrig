@@ -17,8 +17,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from ..utils.context import ToolCall
-from ..utils.status import Status
-from ..utils.values import JsonValue
+from ..utils.misc import JsonValue, Status
 
 if TYPE_CHECKING:
     from ..utils.result import AgentResult

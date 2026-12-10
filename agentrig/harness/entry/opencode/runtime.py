@@ -19,7 +19,7 @@ from uuid import uuid4
 from ...base import Harness, HarnessFactory, RequiredPath
 from ....utils.config import ApiFormat, ModelSpec
 from ....utils.context import Answer
-from ....utils.status import Status
+from ....utils.misc import Status
 from .serializer import OpenCodeContext, OpenCodeSerializer
 
 

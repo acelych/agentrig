@@ -38,10 +38,10 @@ ro_bin = RequiredPath(Path("/usr/bin/my-agent"), writable=False, owned=False)
 owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owned=True)
 ```
 
-#### 明确不做什么
+#### 使用约定
 
-- 禁止 `writable=False` 且 `owned=True` 的组合。
-- 不直接执行 `mkdir` 或 `rmtree`，目录生命周期归 `build()` 与 `AgentConfig.close()`。
+- `owned=True` 要求路径可写。
+- 目录创建与回收分别由 `build()` 和 `AgentConfig.close()` 管理。
 
 ---
 
@@ -70,10 +70,10 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 工厂保持无状态且只通过 `agentrig.harness.__all__` 显式发现，避免了隐式全局注册表带来的加载顺序和隐蔽副作用。共享的 `getPosixRuntimePaths()` 让每个新产品不必重复排查 Linux 沙箱依赖，同时统一守住不暴露宿主家目录的底线。
 
-#### 明确不做什么
+#### 职责归属
 
-- 不进入 `AgentConfig`，也不由 `Agent` 长期持有。
-- 不在 `getRequiredPaths()` 里把整个 `home_cache` 根目录直接声明为可写挂载，应只声明当前 Agent 的独占子目录。
+- Factory 在构造期完成校验和产品装配，运行对象通过 `AgentConfig` 读取配置。
+- 缓存资源按当前 Agent 所需的独占子目录精确声明。
 
 ---
 
@@ -99,10 +99,10 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 把运行锁、状态机、输入校验、序列化前置检查和异常收口都放在 `Harness.run()` 模板方法里，各个具体产品就不会漏掉锁检查或状态恢复。同时基类刻意不在 `finally` 里代替子类调用 `deserialize()`，让不同协议的产品按自身节奏决定何时增量反序列化。
 
-#### 明确不做什么
+#### 扩展约定
 
-- 不允许具体产品覆写公开的 `run()`；扩展点只在 `_run()`。
-- 不保存独立于 `AgentConfig` 的环境变量副本。
+- 具体产品实现 `_run()`，公开 `run()` 统一管理执行流程。
+- 运行环境始终通过同一 `AgentConfig` 读取。
 
 ---
 
@@ -124,9 +124,9 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 把协议翻译从执行循环里拆出来，使编解码规则可以在无网络、无子进程的单元测试里直接验证，也防止单个 `Harness` 类承担过多职责。
 
-#### 明确不做什么
+#### 返回约定
 
-- `deserialize()` 必须返回标准 `list[TurnContext]`，不引入产品私有的事件类型。
+`deserialize()` 返回标准 `list[TurnContext]`，供 Agent 追加历史和流式交付。
 
 ---
 

@@ -18,7 +18,7 @@ from .clits import CliTool
 from .utils.configbuilder import AgentConfigBuilder
 from .utils.context import AgentContext, PersistContext, Prompt, TurnContext
 from .utils.result import AgentResult
-from .utils.status import Status
+from .utils.misc import Status
 from .exec.execution import Execution
 
 

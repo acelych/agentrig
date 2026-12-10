@@ -10,7 +10,7 @@ from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
 from agentrig.utils.context import AgentContext, Answer, BashToolCall, CustomToolCall, Prompt, Reasoning
 from agentrig.utils.result import AgentResult
-from agentrig.utils.status import Status
+from agentrig.utils.misc import Status
 
 pytestmark = pytest.mark.unit
 

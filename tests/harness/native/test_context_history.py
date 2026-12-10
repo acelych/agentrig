@@ -9,7 +9,7 @@ from agentrig.utils.context import (
     AgentContext, Answer, BashToolCall, CustomToolCall, PersistContext, Prompt, Reasoning,
     ReasoningState, SystemContext,
 )
-from agentrig.utils.status import Status
+from agentrig.utils.misc import Status
 
 pytestmark = pytest.mark.unit
 

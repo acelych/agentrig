@@ -41,7 +41,7 @@
 ### 为什么这样设计
 
 - **只接受 `AgentConfigBuilder` 而不接受 `AgentConfig`**：防止两个 `Agent` 共享同一份带独占目录的 `AgentConfig`，避免一个关闭时删掉另一个正在用的临时目录。
-- **不拥有 `AgentContext`**：把对话记录留在调用方手里，才能做到关闭旧 `Agent`、换新模型或换新产品后直接继续同一段对话。
+- **调用方持有 `AgentContext`**：对话记录独立于 Agent 存续，调用方可在更换模型或产品后继续使用同一段对话。
 
 ### 用法
 
@@ -57,11 +57,11 @@ with Agent(AgentConfigBuilder.default()) as agent:
             print("状态:", item.status.value, "新增轮次:", item.turns)
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不保存 `AgentContext` 引用，也不在 `close()` 时自动保存或清空对话。
-- 不设全局总运行超时，不自动重试，不自动裁剪上下文。
-- 不支持单实例并发执行；需要并发时应创建多个 `Agent`。
+- 上下文由调用方持有和显式保存，`close()` 回收 Agent 自有资源。
+- 会话持续到完成、失败或取消；业务时限、重试和上下文裁剪由调用方决定。
+- 每个 Agent 串行执行；并发工作使用多个 Agent。
 
 ---
 
@@ -116,16 +116,16 @@ else:
     print(f"未完成 ({result.status.value}): {result.error}")
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不再额外增加 `error_kind` 子枚举。
-- 不内置 `toJson()`；跨会话保存的对象是 `AgentContext`，而不是单次结果回执。
+- 控制流依据 `status`，故障诊断读取 `error`。
+- `AgentResult` 用于本次调用的结果交付，跨会话对话通过 `AgentContext.save()` 保存。
 
 ---
 
 ## 3. `Status`
 
-**入口**：`from agentrig import Status`（定义于 utils）
+**入口**：`from agentrig import Status`（定义于 `agentrig/utils/misc.py`）
 
 ### 契约
 
@@ -164,9 +164,9 @@ match result.status:
         ...
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不接受运行期扩展新成员，不混入业务流程状态（如待审批、验收失败）。
+`Status` 使用本节列出的固定成员表达执行状态；审批、验收等业务状态由调用方管理。
 
 ---
 
@@ -213,11 +213,11 @@ if exec_res.status is Status.CANCELLED:
     result.markCancelled()
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不支持 `shell=True`；需要 shell 语法时必须显式传入 `["/bin/sh", "-c", ...]`。
-- 不在 `bwrap` 不可用时悄悄降级为 `"host"` 模式。
-- 不做虚拟路径重映射。
+- 命令以参数列表执行；shell 语法通过显式的 `["/bin/sh", "-c", ...]` 使用。
+- `sandbox` 依赖可用的 `bwrap`，后端不可用时返回失败。
+- 沙箱按原路径白名单挂载资源。
 
 ---
 
@@ -249,9 +249,9 @@ if res.status is Status.SUCCEEDED:
     version = res.stdout.strip()
 ```
 
-### 明确不做什么
+### 职责归属
 
-- 不代表 `AgentResult`；进程 `returncode == 0` 只是操作系统层面的事实，不直接等于会话成功。
+`ExecutionResult` 记录操作系统命令结果；Harness 依据产品协议裁定会话结论，写入 `AgentResult`。
 
 ---
 
@@ -344,11 +344,11 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 
 路径验证只确认检查时解析出的普通文件位于工作区；后续在宿主回调中打开文件时，仍由调用方控制真实访问及其竞态。
 
-### 明确不做什么
+### 使用约定
 
-- 不进入 `AgentConfigBuilder.save()` / `load()` 静态蓝图文件。
-- 不在 `Agent` 构造期偷偷替调用方打开命令执行权限；若 `Factory.canExecuteCommands(builder)` 为 `False`，直接报错拒绝。
-- 不原地修改调用方持有的 `AgentContext.persist.system.skills`（`agentrig-cli-tools` Skill 注入仅作用于单次运行的候选副本；若调用方已注册同名 skill 则直接报错）。
+- 工具实例通过 `Agent(builder, cli_tools=...)` 在运行期挂载；Builder 文件保存静态配置。
+- 调用方显式授予命令执行权限；`Factory.canExecuteCommands(builder)` 为 `False` 时构造报错。
+- `agentrig-cli-tools` Skill 注入本轮候选上下文，调用方上下文保持原值；同名 Skill 冲突时报错。
 
 ---
 
@@ -382,7 +382,7 @@ if tool_res.errors:
     print(tool_res.status.value, tool_res.errors)
 ```
 
-### 明确不做什么
+### 使用约定
 
-- 不提供 `toJson()`；跨会话保存的对象是 `AgentContext`，而非单轮工具调用回执。
-- 不跨 `Agent.run()` 累计；每次运行都会生成全新的 `CliToolResult`。
+- `CliToolResult` 是本轮内存记录，业务结果的持久化由调用方决定；对话保存使用 `AgentContext`。
+- 每次运行生成新的 `CliToolResult`，调用方可分别保留各轮记录。

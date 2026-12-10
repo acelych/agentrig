@@ -1,6 +1,6 @@
 # 四、上下文与轮次模型
 
-本节涵盖对话历史与工具记录相关的全部 20 个类，均定义于 `agentrig/utils/context.py` 并从根包 `agentrig` 导出：
+本节介绍 `agentrig/utils/context.py` 中的上下文与轮次类型，以及 `agentrig/utils/misc.py` 中的公共 `Status`；这些类型从根包 `agentrig` 导出：
 
 - **上下文容器**：`AgentContext`、`PersistContext`、`SystemContext`、`ProjectContext`
 - **轮次基类与核心内容**：`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`
@@ -50,10 +50,10 @@ ctx.save()
 restored = AgentContext.load(ctx.id)
 ```
 
-#### 明确不做什么
+#### 使用约定
 
-- 不提供 `setRevision()`。
-- 不自动截断或压缩 `turns` 列表；上下文裁剪策略交由上层业务决定。
+- `revision` 由加载与保存流程维护。
+- 上层应用直接编辑 `turns`，并决定上下文裁剪或压缩策略。
 
 ---
 
@@ -83,9 +83,9 @@ persist = PersistContext(
 )
 ```
 
-#### 明确不做什么
+#### 职责归属
 
-- 不放单轮临时指令或单轮附件，那些属于 `Prompt`。
+`PersistContext` 保存跨轮背景，`Prompt` 保存本轮指令与附件。
 
 ---
 
@@ -121,9 +121,9 @@ system = SystemContext(
 )
 ```
 
-#### 明确不做什么
+#### 使用约定
 
-- 不在构造或 `validate()` 时去读磁盘文件，文件读取统一推迟到执行前投影阶段。
+构造和 `validate()` 校验字段结构，文件正文在执行前的产品投影阶段读取。
 
 ---
 
@@ -151,9 +151,9 @@ from agentrig import ProjectContext
 project = ProjectContext(files=[Path("docs/AGENT.md")])
 ```
 
-#### 明确不做什么
+#### 使用约定
 
-- 不隐式添加任何默认文件；列表中的文件缺失、非普通文件或不可读 UTF-8 时统一在投影阶段报错。
+材料列表由调用方显式声明；文件缺失、非普通文件或不可读 UTF-8 时在投影阶段报错。
 
 ---
 
@@ -194,9 +194,9 @@ def renderTurn(turn: TurnContext) -> None:
         print(f"[回复] {turn.content}")
 ```
 
-#### 明确不做什么
+#### 使用约定
 
-- 不表示半截 token 碎片；每个 `TurnContext` 都是经过校验的完整语义记录。
+每个 `TurnContext` 都是经过校验的完整语义记录，流式接口以完整 turn 为交付单位。
 
 ---
 
@@ -225,9 +225,9 @@ from agentrig import Prompt
 p = Prompt("核对接口变更", files=[Path("docs/AGENT.md")], skills=["api-review"])
 ```
 
-#### 明确不做什么
+#### 使用约定
 
-- 不在对象里直接存储文件字节内容，仅记录路径。
+附件以路径记录，正文由 Serializer 在产品投影阶段读取。
 
 ---
 
@@ -256,9 +256,9 @@ r1 = Reasoning(ReasoningState.FULL, "先检查校验逻辑，再定位问题。"
 r2 = Reasoning(ReasoningState.UNAVAILABLE)
 ```
 
-#### 明确不做什么
+#### 职责归属
 
-- 不混入面向用户的最终答复，最终答复一律用 `Answer`。
+`Reasoning` 表达推理内容，面向用户的答复使用 `Answer`。
 
 ---
 
@@ -282,9 +282,9 @@ r2 = Reasoning(ReasoningState.UNAVAILABLE)
 answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 ```
 
-#### 明确不做什么
+#### 使用约定
 
-- 不混入推理文本或工具执行轨迹；具体产品运行时（如 `NativeHarness`）在无工具调用时会拒绝空最终答复，不伪造空结果。
+推理与工具轨迹分别使用 `Reasoning` 和 `ToolCall`。具体产品负责校验答复有效性，例如 Native 在无工具调用时要求非空最终答复。
 
 ---
 
@@ -298,7 +298,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 - **`ToolCall(call_id: str, status: Status, error: str | None = None, *, id: str | None = None)`**
   - 属性：`call_id: str`（非空关联 ID）、`status: Status`、`error: str | None`。
-  - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），不使用整数 `.value`；`fromJson` 显式解码，既有四种终态字符串保持可读。详见[设计契约](../../AGENT.md#31a-统一执行状态)。
+   - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），`fromJson` 按合法集合显式解码。详见[设计契约](../../AGENT.md#31a-统一执行状态)。
   - 静态方法：`validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点、非字符串键及非 JSON 对象），供 `GrepToolCall` 与 `CustomToolCall` 共用。
   - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；当 `error` 不为 `None` 时必须为非空字符串。
 
@@ -306,9 +306,9 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 把执行出错（`FAILED`）和策略拦阻（`REJECTED`）分开，审计时一眼就能分辨是环境故障还是权限边界按预期挡住了越界请求。
 
-#### 明确不做什么
+#### 职责归属
 
-- 基类不提供无类型的 `args: dict` / `result: Any`，具体标准工具各自声明强类型字段。
+基类保存调用身份与终态，具体标准工具声明与操作对应的强类型字段。
 
 ---
 
@@ -369,7 +369,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 - **签名**：`CustomToolCall(call_id, status, harness_name, name, request, response, error=None, *, id=None)`
 - **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: Mapping[str, JsonValue]`、`response: Mapping[str, JsonValue]`（必须为 JSON 对象并复用基类 `ToolCall.validateJsonValue` 校验）。
 - **为什么这样设计**：遇到某家产品私有工具或 MCP 工具时，硬塞进上述 8 个标准类型会扭曲含义，直接丢弃又会损失历史。`CustomToolCall` 带 `harness_name` 命名空间和严格 JSON 校验，在不污染标准工具集的前提下保留完整原始输入输出。
-- **明确不做什么**：不应用来替代本可归入 8 个标准 `ToolCall` 的常见操作，也不接受不可序列化的 Python 对象。
+- **适用范围**：可归一的操作使用标准 `ToolCall`；产品专属结构使用 `CustomToolCall`，请求和响应须为合法 JSON 对象。
 
 #### 工具调用遍历示例
 

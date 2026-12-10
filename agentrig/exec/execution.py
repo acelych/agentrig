@@ -13,7 +13,7 @@ from threading import Event, Lock, RLock, Thread
 from time import monotonic
 
 from ..utils.config import AgentConfig
-from ..utils.status import Status
+from ..utils.misc import Status
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@
 这一二分在 `ConfigBuilder` 与 `AgentConfig` 的关系中体现得最尖锐，也隐藏着一个容易被看反的张力：
 
 - **表面上看，`ConfigBuilder` 在不断被修改（像“动”），`AgentConfig` 被冻结了（像“静”）；但在本体上，二者的动静恰恰相反。**
-- **`ConfigBuilder` 面向的是“人”（调用方、配置维护者）**。它不对混乱的底层实现负责，不创建临时目录，不起进程，不持锁，只存在于无副作用的符号域中。正因为面对的是人，它自身的字段结构必须是**纯静态、规整、一眼可理解的**——可配置实例字段使用同名 callable；进程级目录基线由 `EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 三个公开类常量表达，不伪装成实例输入。也正因为它与现实世界的副作用隔着一道门，人才能放心地复制、拼接和覆盖实例配置。
+- **`ConfigBuilder` 面向的是“人”（调用方、配置维护者）**。蓝图的复制与编辑不创建临时目录、不起进程、不持锁；产品默认导入中的探测遵循第 2.2 节的执行边界。正因为面对的是人，它自身的字段结构必须是**纯静态、规整、一眼可理解的**——可配置实例字段使用同名 callable；进程级目录基线由 `EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 三个公开类常量表达，不伪装成实例输入。也正因为它与现实世界的副作用隔着一道门，人才能放心地复制、拼接和覆盖实例配置。
 - **`AgentConfig` 面向的是“事”（运行期、文件系统、沙箱、真实进程）**。跨过 `build()` 的那一刻，对象就真正进入了混乱、运动且充满偶然性的现实世界——要按需物化专属临时工作区、合并当前产品的必需白名单路径、承载资源占用与释放的真实生命周期。**正因为它身处混乱与运动之中，才必须在进入运行世界的那一瞬间把它的结构骨架和变化范围严严实实地约束起来**：它可以在运行期管理活资源，但它的可能性空间被永久封闭在当初那套 `ConfigBuilder` 的字段组合之内，绝不会在运行中凭空长出新字段、偷偷换模型或暗中扩大白名单。
 
 把这一层本体关系立住，整条配置链的核心性质就全部自然推演出来了：
@@ -38,7 +38,7 @@
 
 | 本体范畴 | 存在方式（它本质上是什么） | 项目中的具象 | 核心不变量 |
 | --- | --- | --- | --- |
-| **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、操作自由无副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；实例输入使用同名 callable + 私有存储，目录基线使用公开类常量；单向经 `build()` 跨越到运行实存 |
+| **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；实例输入使用同名 callable + 私有存储，目录基线使用公开类常量；单向经 `build()` 跨越到运行实存 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（聚合 `EnvConfig` / `HarnessConfig` / `ProviderConfig`，并携带蓝图快照 `builder`） | 唯一运行配置管理者；`EnvConfig` 只存生效运行态，`ProviderConfig` 只存生效单 `spec` 与 `model`，静态蓝图与多 provider 候选池统一保留在 `cfg.builder` 快照中；不受后续静态文件变更追改 |
 | **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）；可选借用 `CliTool` | Agent、Harness、Execution 生命周期同构。调用方可跨 Agent 复用 `CliTool`；每轮独占其 IPC 服务，工具自己的回调与句柄不进入静态蓝图。 |
 | **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
@@ -71,7 +71,7 @@
 #### 2. 诚实的边界：程序掌确定性，模型掌语义判断
 不替调用方撒谎，不替底层掩盖限制，绝不把确定性契约寄托在概率性组件或隐式魔法上。
 - **认知分工**：模型承担理解、归纳与语义生成；程序承担类型、格式、资源授权、生命周期与协议终态等确定性约束。底层 OS 进程退出码为 0 不能等同于会话正常完成，具体 Harness 必须核验产品真实终态。
-- **路径与隔离诚实**：公共路径入口只接受 `str | Path` 原样转为 `Path`，不做隐式 `expanduser`、`resolve`、`abspath` 或 `base` 拼接；沙箱**只做原路径白名单隔离，不做 source→target 虚拟映射**，不建隐藏目录；`sandbox` 不可用直接失败，不静默退回 `host`；非交互运行包统一在 `validate()` 拒绝 `"ask"`，绝不静默继承宿主交互式 `"ask"`，也不默认全放开 `"allow"`。
+- **路径与隔离诚实**：公共路径入口只接受 `str | Path` 原样转为 `Path`，不做隐式 `expanduser`、`resolve`、`abspath` 或 `base` 拼接；沙箱**只做原路径白名单隔离，不做 source→target 虚拟映射**，不建隐藏目录；`sandbox` 不可用直接失败，不静默退回 `host`。非交互运行不等待人类审批：OpenCode 默认导入将 `ask` 转为 `allow`、保留显式拒绝，并禁用 `question`；调用方直接提供的未转换 `ask` 在 `validate()` 拒绝，产品策略转换不改变执行环境的路径边界。
 - **能力与故障诚实（Fail-Closed）**：`tokenUsage` 无法可靠纳入产品内置提示或原生历史时坦诚返回 `None`，不用粗略估算冒充真实值；产品无法把 `model.effort` 真实透传给模型请求时在 `validate()` 明确拒绝，绝不用空配置静默空转；产品无法无损表达某段 `TurnContext` 序列或遇到未注册 `Prompt.skills` 时由 `Serializer` 当场报错，不静默删改；`Agent.close()` 释放失败时绝不提前置 `_closed = True` 粉饰太平，而是保留剩余句柄进入可重试的 `CLOSING`；单文件原子替换只承诺单文件，不夸大成跨文件事务。
 - **对调用方保持事实边界**：AgentRig 只承诺公开执行契约，不把调用方目标或进度伪装成执行状态，也不用包装、底层捷径或伪造的中间态遮蔽实际执行结果。
 
@@ -116,7 +116,7 @@
   - `harness.name(value)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 支持产品名或导出 Factory 类；`harness.default(target)` 通过候选 Builder 原子导入本机产品默认配置；`harness.resolveFactory(target)` 解析唯一导出 Factory）
 - **构建瞬间定界**：子 Builder 不各自提供 `build()`；纯值校验、Factory 解析、`Factory.validate(builder)`、sandbox 下 `Factory.getRequiredPaths(env_vals, home_cache)` 的 `RequiredPath` 资源声明、owned 资源物化、授权合并、单 provider/model 收敛与蓝图快照克隆，全部在根 `AgentConfigBuilder.build()` 一次完成；host 不运行沙箱专用路径发现。
 - **蓝图快照再派生（`cfg.builder`）**：`build()` 克隆一份独立的 `AgentConfigBuilder` 挂在 `AgentConfig.builder` 上；运行态 `EnvConfig` 与 `ProviderConfig` 因此无需再为回溯蓝图而重复存储静态副本。需要派生新配置、换模型或换产品时，直接通过 `AgentConfigBuilder(cfg.builder)` 拷贝该快照即可，自然与活目录句柄、运行期动态环境变量及上一个产品的自动附加路径隔离。
-- **全局默认库与蓝图文件解耦**：`AgentConfigBuilder.default()` / `getProviderList()` 只从 `EnvConfigBuilder.HOME` 读取全局静态资源；而 `builder.save(path)` / `AgentConfigBuilder.load(path)` 面向任意指定文件路径，完整序列化与还原整棵 Builder 蓝图（`env` 只含 workspace／paths／env_vals／mode），互不缠绕。
+- **全局默认库与蓝图文件解耦**：`AgentConfigBuilder.default()` 从 `EnvConfigBuilder.HOME` 读取产品选择，先导入所选 Harness 的本机默认配置，再应用保存的选项、provider 和 model；`getProviderList()` 只读取全局供应商列表。`builder.save(path)` / `AgentConfigBuilder.load(path)` 面向任意指定文件路径，完整序列化与还原整棵 Builder 蓝图（`env` 只含 workspace／paths／env_vals／mode），不重新导入产品默认值。
 - **无状态静态探测**：`ProviderConfigBuilder.getProvidedModelList(spec)` 与 `verified(spec, model=None)` 为静态方法，直接接收已校验的 `ProviderSpec` 值对象，无需拆包凭据，也无需已绑定或已保存的 Builder 实例即可测网关与拉候选。
 - **探测服从执行边界**：host 配置阶段可以执行有界产品探测；sandbox Builder 不在构建期直接启动产品进程，无法静态确认的版本与产品目录信息延后到 `Execution` 隔离内核实，或由调用方显式提供，不能用“清空环境变量”冒充文件系统隔离。
 

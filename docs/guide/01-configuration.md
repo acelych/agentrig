@@ -78,7 +78,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
     print(result.text)
 ```
 
-`default()` 会加载全局文件里的四个字段：供应商列表（`provider_config`）、默认 Harness（`default_harness`）、默认模型（`default_model`）以及该 Harness 的默认选项（`default_options`，如 `allowedTools` 或 `permissions`）。如果文件里省略了 `default_harness` 或写为 `null`，有效产品默认为 `native`。这四项决定了“连哪家模型、由哪个后端执行”，统一收口在一处后，下游脚本和业务任务就能直接调用 `default()` 拿到就跑，不必在每个项目里重复填写密钥、网关和模型选择。
+`default()` 先根据全局文件的 `default_harness` 确定产品，自动调用 `harness.default()`；接着按顶层键应用 `default_options`，设置供应商列表 `provider_config`，最后处理 `default_model`。省略 `default_harness` 或写为 `null` 时选择 `native`。`default_options` 省略、为 `{}` 或 `null` 时保留产品选项；非空时只覆盖同名顶层键，例如保存的 `permissions` 会整体替换导入的 `permissions`。直接调用 `builder.harness.options({})` 则会清空当前选项。省略 `default_model` 会保留导入的模型，显式 `null` 会清空选中模型。
 
 加载之后，可以继续在内存里覆盖任意字段，原文件不会被改动：
 
@@ -157,9 +157,9 @@ custom_oc = (
 )
 ```
 
-注意第二段代码里的书写顺序：`.provider.providers(...).provider.model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。如果本机配置里出现了交互式权限 `"ask"`，导入过程会自动将其收紧为 `"deny"` 并发出告警。
+注意第二段代码里的书写顺序：`.provider.providers(...).provider.model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。AgentRig 不等待人类审批，因此 OpenCode 默认导入会将所有 `"ask"` 转为 `"allow"`，保留显式 `"deny"`，并禁用 `question` 工具；本机没有权限声明时采用允许默认值。`AgentConfigBuilder.default()` 自动完成产品导入后，再应用 AgentRig 保存的供应商和模型。
 
-另外，`harness.default(...)` 是在临时副本上执行的。一旦读取失败，或者产品代码试图篡改 `env` 下的工作区和沙箱设置，原 `builder` 会保持原样，不会改到一半就报错退出。
+`harness.default(...)` 在临时副本上执行；如果导入抛出错误，或产品代码试图改写 `env`，原 `builder` 保持不变。OpenCode 导入只静态读取本机全局及显式指定的 JSON／JSONC 文件；host 模式下匹配默认模型时可能启动原生 CLI。无效权限会告警并回退为拒绝，默认模型无法匹配时会告警并保持未选中。
 
 ### 方法四：保存和加载独立的预设文件
 

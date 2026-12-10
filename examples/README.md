@@ -12,7 +12,7 @@
 python -m examples.clitool_multiplication
 ```
 
-默认配置需要显式允许命令执行，供模型调用 CLI 工具：
+`AgentConfigBuilder.default()` 会自动导入所选产品的默认配置，再应用 AgentRig 保存的选项、供应商和模型。OpenCode 默认导入会放行 `ask`，运行时自动处理审批请求并禁用 `question`；无需在示例里再次调用产品 `default()`。如果你在 AgentRig 中保存了限制命令执行的选项，需要调整对应配置，供模型调用 CLI 工具：
 
 | 产品 | `harness.options` 中的授权配置 |
 | --- | --- |

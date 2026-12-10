@@ -39,9 +39,9 @@
     公开静态严格 JSON 文件入口；读取拒绝重复键、非标准常量和非普通文件，写入使用 UTF-8、`0600` 与单文件原子替换。
 - **类方法**
   - `readHomeConfig() -> AgentConfigBuilder`
-    读取并校验 `EnvConfigBuilder.HOME / "config.json"`，恢复其中的 provider 与默认 Harness／模型／选项。
+    读取并校验 `EnvConfigBuilder.HOME / "config.json"`，先确定 Harness 并调用 `harness.default()`，再按顶层键应用 `default_options`，设置 `provider_config`，最后处理 `default_model`。`default_options` 省略、为 `{}` 或 `null` 时不覆盖；同名顶层键的值整体替换，不递归合并。省略 `default_model` 保留产品默认模型，显式 `null` 清空选中模型。
   - `default() -> AgentConfigBuilder`  
-    无参数。委托 `readHomeConfig()` 加载全局的供应商列表（`provider_config`）、默认 Harness（`default_harness`）、默认模型（`default_model`）和默认 Harness 选项（`default_options`）。文件缺失或内容非法时直接报错，不静默回退为空白配置。
+    无参数。委托 `readHomeConfig()` 完成产品默认导入和全局配置装配，不创建或回写全局文件。全局文件缺失或格式非法时直接报错；产品导入可按其契约发出告警，host 模式下可执行有界的原生 CLI 探测。
   - `getProviderList() -> list[ProviderSpec]`  
     无参数。只读取 `EnvConfigBuilder.HOME / "config.json"` 中的 `provider_config` 并返回 `ProviderSpec` 列表，不受全局 `default_*` 字段是否损坏的影响。
   - `load(path: str | Path) -> AgentConfigBuilder`  

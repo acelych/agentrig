@@ -116,7 +116,7 @@ Agent 通过 Harness 执行模型与工具交互；连续工作由调用方复�
 | 新 harness | 导出具体 HarnessFactory，并提供同名产品的 Harness、Serializer、Context | Factory.name 是 Builder 匹配键；Factory.validate 的 docstring 和缺项错误是配置要求入口 |
 | 指导与材料的装配 | AgentContext 的 system／project／Prompt 路径与 `skills` 字段、具体产品 Serializer；正文由调用方组合 | Serializer 以 `cfg.env.workspace` 解析相对 Path 并投影 `Prompt.skills`，双向转换 AgentContext 与产品 Context；技能发现、记忆与产品内部历史由具体产品管理 |
 | 模型与工具的接入 | 具体 Factory 的构造和原生扩展机制；Native 产品族内部提供最小模型循环与工具执行 | 模型服务客户端、工具接口与回调支持范围由具体产品决定 |
-| 执行资源与隔离 | EnvConfig 提供运行态目录、白名单与动态环境，Execution 落实命令执行 | 可见范围只由 `EnvConfig.workspace`／`paths` 决定；`home`／`home_contexts` 不自动授权，具体产品可精确声明 `home_cache` 子目录；sandbox 校验原路径白名单且不建立虚拟映射，host 不校验并由 harness 负责；非交互包拒绝 `"ask"`，不得静默继承宿主 `"ask"` |
+| 执行资源与隔离 | EnvConfig 提供运行态目录、白名单与动态环境，Execution 落实命令执行 | 可见范围只由 `EnvConfig.workspace`／`paths` 决定；`home`／`home_contexts` 不自动授权，具体产品可精确声明 `home_cache` 子目录；sandbox 校验原路径白名单且不建立虚拟映射，host 不校验并由 harness 负责；非交互运行不等待人工审批，OpenCode 校验拒绝直接传入的 `"ask"`，默认导入按第 5 节的产品规则转换权限 |
 | 运行期间协作 | 同一个 AgentResult 逐步记录本次输出与终态；`stream`／`astream` 直接产出新增 `TurnContext` | 产品私有事件由具体实现经 `HarnessContext` 表达并由 `Serializer.deserialize` 译出 |
 
 记忆、子 agent、hooks、会话分支、调度与消息网关的接入方案按具体需求确定，并复用上述扩展接口。
@@ -290,7 +290,7 @@ Builder 保存构建意图，每个 Agent 的 `AgentConfig` 统一管理运行�
 
 `paths` 是调用方为 sandbox 声明的额外授权；sandbox build 自动合并 Factory 路径写入生效 `EnvConfig.paths`，host 不做沙箱资源发现。`EnvConfig.workspace` 天然可读写。`mode` 是 `host` 或 `sandbox`。`env_vals(value)` 设置初始环境变量；运行期动态值统一由 `agent.cfg.env`（`getEnv`／`setEnv`／`updateEnv`／`unsetEnv`）维护，单条命令可局部覆盖。
 
-`harness.options(value)` 设置产品选项，`harness.options()` 读取当前值。name 与 options 是 HarnessConfig 的全部字段；配置值不引用 Factory。`build()` 调用匹配 Factory.validate(builder) 解释选项，遇到缺项、未知项、非交互禁止项（如 `"ask"`）、安装或可执行性问题时报告已提供和缺失字段名。冻结后的纯值通过 `cfg.harness` 读取。
+`harness.options(value)` 整体替换产品选项，传入 `{}` 会清空；`harness.options()` 读取当前值。name 与 options 是 HarnessConfig 的全部字段；配置值不引用 Factory。`build()` 调用匹配 Factory.validate(builder) 解释选项，遇到缺项、未知项、非交互禁止项（如 `"ask"`）、安装或可执行性问题时报告已提供和缺失字段名。冻结后的纯值通过 `cfg.harness` 读取。
 
 调用方用 Builder 选择实现、设置工作区，再将 Builder 交给 `Agent`。provider 来自已保存的 Agent 设置。以下两个 Builder 分别选择 OpenCode 和 Native：
 
@@ -315,7 +315,7 @@ agent = Agent(base.provider.model(selected))
 agent.cfg.provider.model  # 构造期固定值
 ```
 
-`AgentConfigBuilder.default()` 从 `EnvConfigBuilder.HOME / "config.json"` 一次读取并严格解析全局默认，`getProviderList()` 从同一文件只取 provider；两者不接收 home 参数。`default()` 注入 provider 与可选 `default_*`，读取失败不创建文件。`builder.save(path)` 与 `AgentConfigBuilder.load(path)` 面向独立蓝图 JSON；其中 env 固定只含 `workspace`、`paths`、`env_vals`、`mode`，不序列化 HOME 系列类常量。Builder 的 `build()` 不隐式读文件。
+`AgentConfigBuilder.default()` 从 `EnvConfigBuilder.HOME / "config.json"` 一次读取并严格解析全局默认：先确定 Harness 并调用 `harness.default()`，再按顶层键应用 `default_options`、设置 `provider_config`，最后在有 `default_model` 字段时设置模型。`default_options` 省略、为 `{}` 或 `null` 时保留产品选项；非空时只替换同名顶层键，嵌套值整体替换。`default_model` 省略时保留产品默认模型，显式 `null` 清空选中模型。`getProviderList()` 从同一文件只取 provider；两者不接收 home 参数，也不创建或回写全局文件。全局文件读取或解析错误会报错；产品导入在 host 配置阶段可执行有界的原生 CLI 探测，并保留产品自身的告警行为。`builder.save(path)` 与 `AgentConfigBuilder.load(path)` 面向独立蓝图 JSON；其中 env 固定只含 `workspace`、`paths`、`env_vals`、`mode`，不序列化 HOME 系列类常量。Builder 的 `build()` 不隐式读取全局默认文件。
 
 `default_options` 属于该全局默认文件有效的 `default_harness`；harness 省略或为 null 时有效产品为 native。`harness.name(value)` 先校验名称或导出 Factory 类，有效产品变化时原子清空当前 options，同一有效产品保留，非法输入不改变状态。调用方显式设置 harness 后再设置该产品的 options，也可用显式 `provider.model(...)`（包括 `None`）覆盖静态 `default_model`。
 
@@ -376,7 +376,7 @@ context.save(coder.cfg.env.home_contexts)
 - 调用方把本轮指令组合为 Prompt；上游使用正文、技能名和 SystemContext／ProjectContext／Prompt 直接保存的 Path。
 - `AgentContext` 是调用方持有的独立内存对象，不设 base；只有显式调用 `context.save(directory=None)` 才写盘。省略目录时使用 `EnvConfigBuilder.HOME_CONTEXTS`，显式参数始终表示 contexts 目录本身。
 - 公共路径入口接受 `str | Path`，用 `isinstance(value, (str, Path))` 校验并转为 Path 后使用；公开配置与上下文路径不做 `expanduser`、`resolve`、`abspath` 或 base 拼接，也不判断相对／绝对，路径形态由调用方负责。
-- `AgentConfigBuilder.default()` 与 `getProviderList()` 只读取 `EnvConfigBuilder.HOME / "config.json"`。`load(path)` 不恢复 HOME 系列目录；`build()` 将当时的 `HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 冻结进 EnvConfig。测试或独立配置进程若覆盖目录基线，必须在构建前成组覆盖三个类常量。
+- `AgentConfigBuilder.default()` 从 `EnvConfigBuilder.HOME / "config.json"` 确定 Harness，自动导入其本机默认配置，再应用文件配置；`getProviderList()` 只读取全局文件中的 provider。`load(path)` 不恢复 HOME 系列目录；`build()` 将当时的 `HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 冻结进 EnvConfig。测试或独立配置进程若覆盖目录基线，必须在构建前成组覆盖三个类常量。
 - `Agent.run`/`stream`/`arun`/`astream(context, prompt)` 只接收 context 与 prompt，并在开始时创建本次唯一 AgentResult、复位常驻 `agent.exe` 的取消状态。调用方错误在追加 Prompt 前抛出，不改动 context；重叠运行抛 RuntimeError。前置 `Serializer.serialize` 校验／投影始终基于含本次 Prompt 的候选上下文完成：若前置投影失败（例如 `Prompt.files` 缺失、`Prompt.skills` 未注册，或当前上下文对该产品 `UNSUPPORTED`），立即返回 `FAILED` 或 `UNSUPPORTED` 的 `AgentResult`（`added_turn_ids == ()`），**绝不修改或污染 `context.turns`**。前置投影成功后，只有产品实际返回首个有效输出 turn 时，调用方线程才先追加本次 Prompt，再按实际顺序追加输出；运行期失败或取消不删除、不回滚已经追加的 Prompt、Reasoning、Answer 或 ToolCall。若调用结束前没有任何有效输出 turn，则 Prompt 也不进入上下文，`added_turn_ids == ()`，避免把没有模型／网关响应支持的失败请求静默保留为可复用历史。`added_turn_ids` 按 turns 中的稳定 id 精确定位本次增量。AgentResult 不复制这些正文。
 - 配置按层校验：Builder 校验四个 env 蓝图输入和三个目录类常量，解析 Factory 并调用 validate；sandbox build 合并 `Factory.getRequiredPaths(env_vals, HOME_CACHE)`，host 不调用该方法。冻结后 Harness 和 exec 只通过 AgentConfig 取得配置。
 
@@ -503,7 +503,7 @@ AgentConfigBuilder 组合三个子 Builder。EnvConfigBuilder 的公开类常量
 
 静态配置读取与持久化区分 `EnvConfigBuilder.HOME/config.json` 与独立 Builder 蓝图文件，主要公开入口如下：
 
-- `AgentConfigBuilder.default()`：一次严格读取 `HOME/config.json` 并注入 provider 与可选全局默认；无参数，失败不创建文件。
+- `AgentConfigBuilder.default()`：委托 `readHomeConfig()`，按 Harness 默认导入、文件选项与 provider、文件 model 的顺序装配；无参数，失败不创建文件。
 - `AgentConfigBuilder.getProviderList()`：从同一文件只返回 provider，不解析 `default_*`；无参数。
 - `builder.save(path)`：原子保存实例蓝图；env 仅含 workspace／paths／env_vals／mode，不含 HOME 系列。
 - `AgentConfigBuilder.load(path) -> AgentConfigBuilder`：从调用方显式指定的文件路径 `path`（必填 `str | Path`，非空，拒绝符号链接与目录）读取并严格解析 Builder 蓝图 JSON（拒绝重复键、非标准 JSON 常量、未知或缺失顶层键及非法字段类型），无损恢复含全部静态字段（`env`、`harness`、`provider`、`model`）的 `AgentConfigBuilder`。
@@ -777,9 +777,11 @@ OpenCodeSerializer 以 `cfg.env.workspace` 投影上下文。sandbox 下 Factory
 
 比较采用 JSON 结构相等：数值按 JSON number 类别比较，布尔值与数字区分。后续 part 或 message 非法时，先增量译出有效前缀到 context 和 `AgentResult.text`，再报告失败。标准 ToolCall 按可表达的语义请求与结果归一，不要求重建 OpenCode 展示型 title 或已知 UI metadata；例如 1.19.4 的 `write.metadata.exists` 映射到 `WriteToolCall.existed`，webfetch 的 content type 从 `"<url> (<content-type>)"` title 取得，task 的 `metadata.sessionId` 映射到 `SubagentToolCall.task_id`。`bash.timeout`、`edit.replaceAll=true`、task 续跑参数、失败结果中的部分输出、未知 state／metadata 扩展及顶层 metadata 等无法由标准类型无损表达时，使用 CustomToolCall 保留原始值。
 
-主要命令为 `opencode import <context-file>`、`opencode run --format json --thinking --dir <workspace> --session <sessionID> <message>` 与 `opencode export <sessionID>`；产品选项可增加 `--agent`，模型增加 `--model`，选中 `effort` 映射 `--variant`。版本探测和导入／导出等操作可设有界 timeout，模型会话不设总 timeout。必要命令自然非零退出、顶层 `error`、非法 JSON、必要的会话导出失败或会话未正常到达完成态，均归入会话 `Status.FAILED`。中间工具失败后恢复并到达 `info.finish == "stop"` 的会话可正常完成。
+主要命令为 `opencode import <context-file>`、`opencode run --format json --thinking --auto --dir <workspace> --session <sessionID> <message>` 与 `opencode export <sessionID>`；产品选项可增加 `--agent`，模型增加 `--model`，选中 `effort` 映射 `--variant`。版本探测和导入／导出等操作可设有界 timeout，模型会话不设总 timeout。必要命令自然非零退出、顶层 `error`、非法 JSON、必要的会话导出失败或会话未正常到达完成态，均归入会话 `Status.FAILED`。中间工具失败后恢复并到达 `info.finish == "stop"` 的会话可正常完成。
 
-V1 permissions 为 allow／deny 字符串或原生对象（1.19.4 CLI 不接受 V2 action/resource/effect 数组）；**本包为纯非交互执行环境，`validate()` 直接拒绝 `"ask"`；调用方未显式声明 `permissions` 时默认注入 `"deny"`，传入映射时自动以 `{"*": "deny"}` 兜底，绝不静默继承宿主交互式 `"ask"`，也绝不默认放开 `"allow"`**。配置校验检查结构；运行检查核验版本、权限与环境。模型服务自身请求超时由原生配置处理，本接入不自动重试。
+V1 permissions 为 allow／deny 字符串或原生对象（1.19.4 CLI 不接受 V2 action/resource/effect 数组）。**本包为纯非交互执行环境：OpenCode `default()` 将导入的本机权限规则中的所有 `"ask"`（包括嵌套命令／路径规则）转换为 `"allow"`；没有本机权限声明时采用 OpenCode 的允许默认值。导入结果强制将 `question` 设为 `"deny"`。运行使用原生 `run --auto` 自动应答主会话及本轮新建子会话中剩余的审批请求，不等待人类操作。** 调用方随后直接配置的 `"ask"` 仍在 `validate()` 拒绝。未经过默认导入且未提供 `permissions` 的 Builder 仍采用 `"deny"`；映射仅在缺少 `*` 时前置 `{"*": "deny"}` 兜底，显式规则顺序保持不变。运行投影将最终生效的 `question` 权限置为 `"deny"`，写入顶层和所选 agent，并将拒绝规则及其后续允许例外写入原生会话，防止宿主规则重新打开已禁止的操作；`question` 拒绝始终最后生效。配置校验检查结构；运行检查核验版本、权限与环境。模型服务自身请求超时由原生配置处理，本接入不自动重试。
+
+默认导入读取本机全局 JSON／JSONC 文件及显式 `OPENCODE_CONFIG`，支持注释与尾逗号；文件发现、解析、顶层对象检查、配置合并及权限解释由 OpenCodeHarnessFactory 负责。不承诺静态复现 OpenCode 的项目、托管配置及变量／文件引用解析。OpenCode 1.19.4 新建 `task` 子会话继承父会话的拒绝规则与 `external_directory` 规则，普通允许例外不保证继承；可能因此比主会话更受限。历史中的旧 `task_id` 不构成跨运行恢复保证：产品复用旧子会话时不会重新应用本轮权限，也不保证纳入本轮 `--auto` 的审批跟踪范围。
 
 具体产品接受显式设置、路径、资源和环境；下游应用把自身配置转换后写入 Builder，产品选择由 Builder 解析 Factory。OpenCode 版本限定的调查材料见 `docs/research/`。
 

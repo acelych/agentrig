@@ -203,12 +203,12 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **类常量与定位／权限解析方法**
   - `VERSION_PATTERN`：匹配 `opencode --version` 的语义化版本正则 `v?(\d+)\.(\d+)\.(\d+)`。
   - `executable(env_vals: Mapping[str, str]) -> Path | None`（静态方法）：按给定环境的 `PATH` 解析 `opencode` 可执行文件路径。
-  - `resolvePermissions(value, *, allow_ask=False, default_deny=False) -> object`（类方法）：递归校验并解析 OpenCode 非交互权限策略；导入默认配置时可将 `"ask"` 告警降级为 `"deny"`，运行期覆盖配置时自动补齐 `"*": "deny"` 兜底。
+   - `resolvePermissions(value, *, allow_ask=False, default_deny=False) -> object`（类方法）：递归校验并解析 OpenCode 非交互权限策略；导入默认配置时将 `"ask"` 转为 `"allow"`，运行期覆盖配置时自动补齐 `"*": "deny"` 兜底。
 - **支持的 `harness.options`**
   - `agent: str`：可选 OpenCode agent 名称，默认 `"build"`；
   - `promptMode: "append" | "replace"`：系统提示词注入方式，默认 `"append"`；
-  - `permissions: "allow" | "deny" | Mapping[str, ...]`：非交互权限策略，默认 `"deny"`；`validate()` 严格拒绝 `"ask"`，不静默继承宿主交互权限。
-- **`default(builder)`**：只依据宿主机 `os.environ` 按 `OPENCODE_CONFIG`、`XDG_CONFIG_HOME/opencode/opencode.json`、`HOME/.config/opencode/opencode.json` 顺序读取本机配置（不消费 `builder.env.env_vals()`）；把其中出现的 `"ask"` 权限降级为 `"deny"` 并发出告警；清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型（调用无参 `getProvidedModelList()` 匹配，`sandbox` 模式下跳过调用外部 `opencode`）与 `options`。
+   - `permissions: "allow" | "deny" | Mapping[str, ...]`：非交互权限策略；未导入产品默认且未配置时为 `"deny"`。`validate()` 拒绝直接传入的 `"ask"`。规则按原顺序匹配，仅在缺少 `*` 时前置拒绝兜底。运行通过 `--auto` 自动应答主会话及本轮新建子会话的审批请求，并强制禁用 `question`，标量允许或通配规则不能重新启用它。旧 `task_id` 的跨运行复用不保证重新应用权限或自动应答。
+- **`default(builder)`**：依据宿主机 `os.environ` 定位 `XDG_CONFIG_HOME/opencode`（未设置时使用 `HOME/.config/opencode`），依次合并 `config.json`、`opencode.json` 和 `opencode.jsonc`，最后应用显式 `OPENCODE_CONFIG` 文件；支持 JSONC 注释与尾逗号，不消费 `builder.env.env_vals()`。将所有 `"ask"` 权限转为 `"allow"`，保留显式拒绝，没有权限声明时采用允许默认值；强制禁用 `question`。清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型（调用无参 `getProvidedModelList()` 匹配，`sandbox` 模式下跳过调用外部 `opencode`）与 `options`。
 - **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射；当显式配置了 `providers` 时，要求选定 `model.effort` 属于 OpenCode overlay 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），未配置 `providers` 时由 OpenCode 按原生目录结合 `--variant` 解析。
 - **`canExecuteCommands(builder)`**：按 `resolvePermissions(options.get("permissions", "deny"), default_deny=True)` 解析后核验是否放行 `bash` 命令执行（默认 `"deny"` 时返回 `False`）。
 - **`getRequiredPaths(env_vals, home_cache)`**：返回 `getPosixRuntimePaths(executable)` 加上一个位于 `home_cache / "opencode" / "agent-<uuid>"` 的 `RequiredPath(..., writable=True, owned=True)` 独占子目录，用于承载该实例隔离的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。

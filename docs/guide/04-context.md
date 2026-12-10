@@ -51,7 +51,7 @@ r2 = agent.run(ctx, Prompt("结合连接池配置给出最小修复方案", file
 `AgentResult` 不重复拷贝大段对话和命令输出，而是通过 `result.added_turn_ids` 指出本次新增的轮次 ID。配合 `ctx.turns`，可以很方便地做执行审计：
 
 ```python
-from agentrig import BashToolCall, EditToolCall, ToolStatus, WriteToolCall
+from agentrig import BashToolCall, EditToolCall, Status, ToolCall, WriteToolCall
 
 new_turns = [t for t in ctx.turns if t.id in r2.added_turn_ids]
 for turn in new_turns:
@@ -61,7 +61,7 @@ for turn in new_turns:
         print(f"写入 {turn.path} (existed={turn.existed})")
     elif isinstance(turn, BashToolCall):
         print(f"执行 {turn.command} -> exit={turn.exit_code}, status={turn.status.value}")
-    elif hasattr(turn, "status") and turn.status in (ToolStatus.FAILED, ToolStatus.REJECTED):
+    elif isinstance(turn, ToolCall) and turn.status is not Status.SUCCEEDED:
         print(f"工具未成功 {type(turn).__name__}: {turn.error}")
 ```
 

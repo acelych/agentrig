@@ -25,17 +25,19 @@ classDiagram
         -_startStream(context, prompt, notify=None, requestCancel=None) Tuple
     }
     namespace Utils {
-        class AgentResultStatus {
+        class Status {
             <<enumeration>>
-            PENDING
-            RUNNING
-            SUCCEEDED
-            FAILED
-            CANCELLED
-            UNSUPPORTED
+            SUCCEEDED = 0
+            FAILED = 1
+            CANCELLED = 2
+            TIMEOUT = 3
+            REJECTED = 4
+            UNSUPPORTED = 5
+            PENDING = 6
+            RUNNING = 7
         }
         class AgentResult {
-            +status : AgentResultStatus
+            +status : Status
             +text : String
             +error : Optional~String~
             +artifacts : Mapping
@@ -52,6 +54,7 @@ classDiagram
             +markSucceeded() AgentResult
             +markFailed(error) AgentResult
             +markCancelled() AgentResult
+            +markRejected(error) AgentResult
             +markUnsupported(error) AgentResult
             +setContextTurns(context_id, turn_ids) AgentResult
         }
@@ -195,16 +198,9 @@ classDiagram
         class ToolCall {
             <<abstract>>
             +call_id : String
-            +status : ToolStatus
+            +status : Status
             +error : Optional~String~
             +validateJsonValue(value)$
-        }
-        class ToolStatus {
-            <<enumeration>>
-            SUCCEEDED
-            FAILED
-            CANCELLED
-            REJECTED
         }
         class ReadToolCall {
             +path : Path
@@ -435,7 +431,7 @@ classDiagram
         }
         class ExecutionResult {
             <<value object>>
-            +status : String
+            +status : Status
             +returncode : Optional~int~
             +stdout : String
             +stderr : String
@@ -445,11 +441,13 @@ classDiagram
     }
     namespace CliTools {
         class CliToolResult {
-            <<value object>>
+            <<mutable record>>
+            +CliToolResult(name)
             +name : String
+            +status : Status
             +calls : int
-            +answers : Tuple~Object~
-            +errors : Tuple~String~
+            +answers : List~JsonValue~
+            +errors : List~String~
         }
         class CliTool {
             <<abstract>>
@@ -458,6 +456,7 @@ classDiagram
             -_socket : Optional~Socket~
             -_thread : Optional~Thread~
             -_result : Optional~CliToolResult~
+            -_cancel_requested : Event
             +CliTool()
             +__init_subclass__(**kwargs)$
             +schema() Mapping*
@@ -465,7 +464,7 @@ classDiagram
             +hookReply(data) Object
             +fetch(result : AgentResult) CliToolResult$
             +start(socket_path : Path)
-            +stop() CliToolResult
+            +stop(cancel=False) CliToolResult
         }
     }
     Agent *-- AgentConfig : cfg
@@ -477,10 +476,11 @@ classDiagram
     Agent ..> AgentResult : «create»
     Agent ..> TurnContext : stream／astream 实时产出
     Agent ..> AgentConfigBuilder : 构造参数
-    AgentResult --> AgentResultStatus : status
+    AgentResult --> Status : status
     AgentResult o-- "0..*" CliToolResult : cli_tools
     CliTool ..> AgentResult : fetch(result)
-    CliTool ..> CliToolResult : returns
+    CliTool o-- "0..1" CliToolResult : 当前轮记录
+    CliToolResult --> Status : status
     AgentConfig *-- EnvConfig : env
     AgentConfig *-- HarnessConfig : harness
     AgentConfig *-- ProviderConfig : provider
@@ -511,7 +511,7 @@ classDiagram
     Answer --|> TurnContext
     ToolCall --|> TurnContext
     Reasoning --> ReasoningState : state
-    ToolCall --> ToolStatus : status
+    ToolCall --> Status : status
     ReadToolCall --|> ToolCall
     WriteToolCall --|> ToolCall
     EditToolCall --|> ToolCall
@@ -547,3 +547,4 @@ classDiagram
     NativeHarness ..> NativeContext : executes
     Execution --> AgentConfig : cfg
     Execution ..> ExecutionResult : «create»
+    ExecutionResult --> Status : status

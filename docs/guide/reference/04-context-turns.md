@@ -4,7 +4,7 @@
 
 - **上下文容器**：`AgentContext`、`PersistContext`、`SystemContext`、`ProjectContext`
 - **轮次基类与核心内容**：`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`
-- **工具调用基类与状态**：`ToolCall`、`ToolStatus`
+- **工具调用基类与状态**：`ToolCall`、公共 [`Status`](03-runtime.md#3-status)
 - **标准工具调用与自定义兜底**：`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`CustomToolCall`
 
 整套模型让对话和工具轨迹归调用方所有，并且独立于具体执行产品，既可以直接存盘回放，也可以在产品间转移。
@@ -290,19 +290,15 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 ## 三、工具调用基类、状态与具体类型
 
-### 10. `ToolCall` 与 11. `ToolStatus`
+### 10. `ToolCall`
 
-**入口**：`from agentrig import ToolCall, ToolStatus`（`ToolCall` 为抽象基类，继承 `TurnContext`）
+**入口**：`from agentrig import Status, ToolCall`（`ToolCall` 为抽象基类，继承 `TurnContext`）
 
 #### 契约
 
-- **`ToolStatus(str, Enum)`**
-  - `SUCCEEDED = "succeeded"`：调用成功。
-  - `FAILED = "failed"`：执行报错。
-  - `CANCELLED = "cancelled"`：因取消中止。
-  - `REJECTED = "rejected"`：被权限策略、白名单或安全边界拒绝。
-- **`ToolCall(call_id: str, status: ToolStatus | str, error: str | None = None, *, id: str | None = None)`**
-  - 属性：`call_id: str`（非空关联 ID）、`status: ToolStatus`、`error: str | None`。
+- **`ToolCall(call_id: str, status: Status, error: str | None = None, *, id: str | None = None)`**
+  - 属性：`call_id: str`（非空关联 ID）、`status: Status`、`error: str | None`。
+  - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），不使用整数 `.value`；`fromJson` 显式解码，既有四种终态字符串保持可读。详见[待迁移的设计契约](../../AGENT.md#31a-统一执行状态)。
   - 静态方法：`validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点、非字符串键及非 JSON 对象），供 `GrepToolCall` 与 `CustomToolCall` 共用。
   - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；当 `error` 不为 `None` 时必须为非空字符串。
 
@@ -316,59 +312,59 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 ---
 
-### 12 至 20. 八种标准工具调用与 `CustomToolCall`
+### 11 至 19. 八种标准工具调用与 `CustomToolCall`
 
 以下 9 个具体子类均继承 `ToolCall`，均支持关键字参数 `*, id: str | None = None`，并实现 `validate()`、`toJson()` 与 `fromJson()`。
 
-#### 12. `ReadToolCall`
+#### 11. `ReadToolCall`
 - **JSON type**：`"read"`
 - **签名**：`ReadToolCall(call_id, status, path, content, truncated, offset=None, limit=None, error=None, *, id=None)`
 - **专属字段**：`path: Path`、`content: str`、`truncated: bool`（严格 `bool`）、`offset: int | None`（若提供须为非负整数 `>= 0`）、`limit: int | None`（若提供须为非负整数 `>= 0`）。
 - **设计目的**：完整记录一次读文件的路径、行范围与截断状态，回放时能清楚看到模型实际读了哪一段。
 
-#### 13. `WriteToolCall`
+#### 12. `WriteToolCall`
 - **JSON type**：`"write"`
 - **签名**：`WriteToolCall(call_id, status, path, content, existed=None, output="", error=None, *, id=None)`
 - **专属字段**：`path: Path`、`content: str`、`existed: bool | None`（写入前文件是否已存在）、`output: str`。
 - **设计目的**：通过 `existed` 区分新建文件与覆盖既有文件。
 
-#### 14. `EditToolCall`
+#### 13. `EditToolCall`
 - **JSON type**：`"edit"`
 - **签名**：`EditToolCall(call_id, status, path, line, before, after, error=None, *, id=None)`
 - **专属字段**：`path: Path`、`line: int`（严格 `int` 且 `>= 1`）、`before: str`、`after: str`。
 - **设计目的**：用结构化行号和前后片段保留局部替换记录，方便变更审阅。
 
-#### 15. `GrepToolCall`
+#### 14. `GrepToolCall`
 - **JSON type**：`"grep"`
 - **签名**：`GrepToolCall(call_id, status, pattern, matches, truncated, path=None, include=None, error=None, *, id=None)`
 - **专属字段**：`pattern: str`、`matches: tuple[Mapping[str, JsonValue], ...]`（构造时接受 `list`/`tuple` 并深拷贝冻结为元组，复用 `ToolCall.validateJsonValue` 校验）、`truncated: bool`、`path: Path | None`、`include: str | None`。
 - **设计目的**：结构化记录按内容检索的条件、命中条目和截断状态。
 
-#### 16. `GlobToolCall`
+#### 15. `GlobToolCall`
 - **JSON type**：`"glob"`
 - **签名**：`GlobToolCall(call_id, status, pattern, path=None, matches=(), truncated=False, error=None, *, id=None)`
 - **专属字段**：`pattern: str`、`path: Path | None`、`matches: tuple[Path, ...]`、`truncated: bool`。
 - **设计目的**：将按文件名通配查找与按内容搜索分开，结果保持强类型 `Path`。
 
-#### 17. `WebFetchToolCall`
+#### 16. `WebFetchToolCall`
 - **JSON type**：`"webfetch"`
 - **签名**：`WebFetchToolCall(call_id, status, url, format=None, content="", content_type=None, truncated=False, error=None, *, id=None)`
 - **专属字段**：`url: str`、`format: str | None`、`content: str`、`content_type: str | None`、`truncated: bool`。
 - **设计目的**：保留外部网页抓取的来源 URL、请求格式、响应类型和截断状态。
 
-#### 18. `SubagentToolCall`
+#### 17. `SubagentToolCall`
 - **JSON type**：`"subagent"`
 - **签名**：`SubagentToolCall(call_id, status, agent_type, description, prompt, output="", task_id=None, error=None, *, id=None)`
 - **专属字段**：`agent_type: str`、`description: str`、`prompt: str`、`output: str`、`task_id: str | None`。
 - **设计目的**：当 OpenCode 等产品内部委派子代理时，把委派指令和汇总结果留在主历史中，不变成黑盒。
 
-#### 19. `BashToolCall`
+#### 18. `BashToolCall`
 - **JSON type**：`"bash"`
 - **签名**：`BashToolCall(call_id, status, command, stdout, stderr, workdir=None, input=None, exit_code=None, error=None, *, id=None)`
 - **专属字段**：`command: str`、`stdout: str`、`stderr: str`、`workdir: Path | None`、`input: str | None`（无标准输入时规范值为 `None`）、`exit_code: int | None`（严格 `int`）。
 - **设计目的**：标准命令执行记录，同时也是 `NativeHarness` 内置工具 `run_command` 对应的轮次类型。
 
-#### 20. `CustomToolCall`
+#### 19. `CustomToolCall`
 - **入口**：`from agentrig import CustomToolCall`（JSON `"type"` 为 `"custom"`）
 - **签名**：`CustomToolCall(call_id, status, harness_name, name, request, response, error=None, *, id=None)`
 - **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: Mapping[str, JsonValue]`、`response: Mapping[str, JsonValue]`（必须为 JSON 对象并复用基类 `ToolCall.validateJsonValue` 校验）。
@@ -378,13 +374,13 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 #### 工具调用遍历示例
 
 ```python
-from agentrig import BashToolCall, CustomToolCall, ToolCall, ToolStatus
+from agentrig import BashToolCall, CustomToolCall, Status, ToolCall
 
 for turn in ctx.turns:
     if isinstance(turn, BashToolCall):
         print(f"$ {turn.command} -> exit={turn.exit_code} ({turn.status.value})")
     elif isinstance(turn, CustomToolCall):
         print(f"[{turn.harness_name}:{turn.name}] status={turn.status.value}")
-    elif isinstance(turn, ToolCall) and turn.status is not ToolStatus.SUCCEEDED:
+    elif isinstance(turn, ToolCall) and turn.status is not Status.SUCCEEDED:
         print(f"工具异常: {type(turn).__name__}: {turn.error}")
 ```

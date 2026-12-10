@@ -1,6 +1,7 @@
 # 06. 自定义 CLI 工具与结构化反馈
 
 > 完整签名与校验规则见手册：[03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md)。
+> 本文的结果与起停行为采用[待实现的目标契约](../AGENT.md#322-clitool-工具通道与结构化反馈契约)。
 
 当你需要让 Agent 交回严格符合格式要求的 JSON（甚至在一轮任务中多次提交结构化结果），靠“在提示词里叮嘱模型输出 JSON，跑完再用正则抠”往往很脆弱：模型多写两句解释、漏掉一个字段或填错一个路径，整轮任务就白跑了。
 
@@ -34,8 +35,18 @@ class FindingTool(CliTool):
     desc = "每定位一个问题就调用本工具提交一条结构化结论，可在一轮内多次提交。"
 
     def __init__(self, workspace: Path):
-        self.workspace = workspace
+        self.workspace = workspace.resolve(strict=True)
         super().__init__()
+
+    def validateFile(self, value: str) -> bool:
+        relative = Path(value)
+        if relative.is_absolute() or ".." in relative.parts:
+            return False
+        try:
+            target = (self.workspace / relative).resolve(strict=True)
+            return target.is_relative_to(self.workspace) and target.is_file()
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def schema(self):
         return {
@@ -44,7 +55,7 @@ class FindingTool(CliTool):
                 "file": {
                     "type": "string",
                     "description": "工作区内存在的相对文件路径",
-                    "validator": lambda p: (self.workspace / p).is_file(),
+                    "validator": self.validateFile,
                 },
                 "severity": {
                     "type": "string",
@@ -70,7 +81,9 @@ class FindingTool(CliTool):
 
 - **写错关键字马上报错**：构造 `FindingTool(repo)` 时就会检查 `schema()`，比如把 `required` 拼错成 `require` 会立刻抛 `ValueError`，不会静默跳过校验。
 - **`validator` 只在 Python 侧生效**：模型运行 `AGENTRIG_TOOL submit_finding`（触发默认 `hookQuery()`）查格式时，系统会自动把不可序列化的 `"validator"` 剔除，只给模型看纯净的标准 JSON Schema。
-- **`hookReply()` 也可以做业务拒收**：如果 `hookReply(data)` 抛出 `ValueError("原因")`，本次提交会被记为失败并把错误原文回传给模型，让它修正后重交。
+- **`hookReply()` 也可以做业务拒收**：如果 `hookReply(data)` 抛出 `ValueError("原因")`，错误写入 `errors` 并回传给模型，服务仍可接收重交。
+
+路径校验拒绝绝对路径、`..` 和解析后离开工作区的链接，只确认检查时的目标。这个示例不打开文件；若生产回调随后访问文件，还要由调用方约束真实访问及其竞态。
 
 ---
 
@@ -93,23 +106,26 @@ builder = (
 
 with Agent(builder, cli_tools=FindingTool(repo)) as agent:
     result = agent.run(AgentContext(), "审查当前仓库并逐条提交发现的问题")
-    report = FindingTool.fetch(result)
-    print("提交次数:", report.calls)
-    print("有效答案:", report.answers)
-    print("失败记录:", report.errors)
+    print("会话状态:", result.status.value)
+    if FindingTool.name in result.cli_tools:
+        report = FindingTool.fetch(result)
+        print("服务状态:", report.status.value)
+        print("提交次数:", report.calls)
+        print("有效答案:", report.answers)
+        print("失败记录:", report.errors)
 ```
 
 - **必须显式放开命令执行权限**：`Native` 需要在 `options` 中打开 `allowedTools: ["run_command"]`，`OpenCode` 需要通过 `permissions` 放行 `bash`（如 `{"permissions": {"bash": "allow"}}`）。未放开命令执行时，`Agent(builder, cli_tools=...)` 会直接报错拒绝构造。
 - **以 Skill 形式自动注入，不污染你的 `AgentContext`**：每轮运行时，`Agent` 会自动往候选上下文副本的 `SystemContext.skills` 注入 `agentrig-cli-tools` 目录型 Skill（对应 `agentrig/clits/agentrig-cli-tools/SKILL.md`），其 `cue` 直接列出已挂载工具名、`desc` 与快捷用法；调用方自己持有的 `context.persist` 原封不动。
-- **强类型取出结果**：用类方法 `FindingTool.fetch(result)` 即可取出本轮的 `CliToolResult(name, calls, answers, errors)`，不需要手写字符串键 `result.cli_tools["submit_finding"]`。
+- **取出本轮原记录**：`FindingTool.fetch(result)` 返回该轮的 `CliToolResult`。工具未成功启动时不在本轮结果中。业务上是否已提交有效答案应看 `answers`，服务可以在零提交时正常收尾。
 
 ---
 
 ## 第三步：运行期与沙箱下发生了什么
 
 1. **包内固定目录，零代码生成**：`agentrig/clits/` 下固定分发 `clits.py`、`client.py`、`AGENTRIG_TOOL` 薄可执行入口与 `agentrig-cli-tools/SKILL.md`。运行时 `agentrig/clits/` 会被加到 `PATH` 头部，模型在 bash 中直接执行 `AGENTRIG_TOOL <name>`（触发 `hookQuery()`）或 `AGENTRIG_TOOL <name> '<json>'`（或 `--file <path>` / `stdin` 管道，严格拒绝重复键与 `NaN`/`Infinity`，触发 `hookReply(data)`）；在 Native `run_command` 中也可直接以 `argv: ["AGENTRIG_TOOL", "<name>", "<json>"]` 调用。
-2. **每轮独立 Unix Domain Socket 子线程**：`Agent` 构造时在 `/tmp` 创建 `0700` 短路径独占目录；每次 `run` 开始时对各工具 `start(socket_path)` 启动本轮守护子线程，结束时 `stop()` 回收子线程并返回独立的 `CliToolResult`，跨轮互不串台，空闲期零后台线程。
-3. **`sandbox` 自动透传且不污染蓝图**：在 `sandbox` 模式下，`Agent` 会自动把 `agentrig/clits/`（只读，含客户端、入口与 Skill 目录）、`/bin/sh`、Python 只读运行依赖与可写 socket 目录合并进生效隔离白名单；`agent.cfg.builder` 仍保持调用方原始纯净蓝图，不影响后续派生或 `save()`。
+2. **每轮服务与记录**：同一工具实例由调用方串行起停，不支持跨 Agent 并发共享。服务线程直接累积本轮记录；正常 `stop()` 停止接收新请求并完成在途处理，`stop(cancel=True)` 设置取消信号，跳过尚未开始的回调，已进入的回调仍须等待返回。清理失败返回 `FAILED` 记录并保留待释放句柄，再次 `stop()` 可重试。下一轮创建新记录，旧轮归调用方。
+3. **`sandbox` 自动透传**：Agent 将客户端、入口、Skill、Python 运行依赖和 socket 目录合并进生效白名单，`agent.cfg.builder` 仍是调用方原始蓝图。隔离覆盖客户端子进程；`validator` 和钩子在宿主以应用权限运行，调用方负责限定它们的实际访问。
 
 ---
 

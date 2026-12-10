@@ -16,7 +16,9 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ## 核心构成
 
-- **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`CliTool`、`CliToolResult`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult` / `AgentResultStatus`。支持 `with` 上下文管理、`run` / `stream` / `arun` / `astream` 与运行期 CLI 工具挂载。
+> `Status` 与 `CliTool` 按轮起停是[待实现的设计迁移](docs/AGENT.md#31a-统一执行状态)。进程、会话、工具调用与 CLI 服务使用同一枚举，分别按自己的完成条件裁定结果。
+
+- **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`CliTool`、`CliToolResult`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult`、`Status`。支持 `with`、同步／流式／异步执行与运行期 CLI 工具挂载。
 - **`agentrig.harness`**（扩展契约与内置产品族）：定义 `HarnessFactory` / `Harness` / `HarnessSerializer` / `HarnessContext`，通过 `__all__` 显式导出具体工厂。当前内置两个产品：
   - `native`：基于独立 `python -I` 子进程的最小 OpenAI-compatible 模型循环与显式授权的 `run_command` 工具。
   - `opencode`：对接本机外部 `opencode` CLI，支持其原生工具集与逐行 NDJSON 增量输出。

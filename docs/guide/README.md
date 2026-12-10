@@ -56,14 +56,16 @@ flowchart LR
 
 ### 二、参考手册
 
-按对象和模块完整列出全部 52 个建模类的签名、字段、方法、校验规则与设计取舍。适合写代码时查参数、看边界，或者理解某项设计背后的原因。
+按对象和模块列出 51 个建模类型的签名、字段、方法和校验规则。
+
+> 执行状态和 CLI 工具生命周期示例采用[待实现的目标契约](../AGENT.md#31a-统一执行状态)。
 
 | 分卷 | 内容范围 |
 | --- | --- |
-| [手册目录](reference/README.md) | 全部 52 个类的总索引、导入规则与命名约定 |
+| [手册目录](reference/README.md) | 建模类型的总索引、导入规则与命名约定 |
 | [01. 配置构建器](reference/01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder` |
 | [02. 配置值与模型规格](reference/02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` |
-| [03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md) | `Agent`、`AgentResult`、`AgentResultStatus`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` |
+| [03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md) | `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` |
 | [04. 上下文与轮次模型](reference/04-context-turns.md) | `AgentContext`、持久背景容器、轮次基类、8 种标准工具调用与 `CustomToolCall` |
 | [05. Harness 扩展契约与内置产品](reference/05-harness-contracts.md) | `RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`，以及 Native 与 OpenCode 两套产品 |
 

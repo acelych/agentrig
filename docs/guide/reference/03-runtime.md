@@ -1,6 +1,8 @@
 # 三、运行时、执行设施与 CLI 工具
 
-本节涵盖任务执行期间参与调度、结果归口、进程隔离与 CLI 工具通道的 7 个类：`Agent`、`AgentResult`、`AgentResultStatus`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult`。
+本节涵盖 `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool` 与 `CliToolResult`。
+
+> `Status` 和 CLI 工具按轮起停采用[待实现的目标契约](../../AGENT.md#31a-统一执行状态)。
 
 ---
 
@@ -33,8 +35,8 @@
   - `tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`  
     委托当前 `Harness` 计算实际投影用量；无法准确统计时返回 `None`。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
-  - `cancel() -> None`：线程安全地委托 `exe.cancel()` 置位取消标志并终止活跃进程组（存在活跃子进程时同步等待进程组回收）。
-  - `close() -> None`：运行中调用抛出 `RuntimeError`。按 `Harness`、`Execution`、`AgentConfig` 顺序释放资源；如果某步释放失败，未释放部分允许再次调用 `close()` 重试；全部完成后再次调用幂等。
+  - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
+  - `close() -> None`：运行中调用抛出 `RuntimeError`。依次关闭 Harness、Execution、删除独占 socket 目录、关闭 AgentConfig。工具线程应在本轮 `stop()` 中完成回收。关闭失败保留未释放责任，重试 `close()`；全部释放后幂等。
 
 ### 为什么这样设计
 
@@ -71,27 +73,28 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 `AgentResult` 是单次运行的共享可变结果记录，由 `Agent` 创建并交给 `Harness` 更新，最后返回给调用方。
 
-- **构造方法**：`AgentResult()`，初始状态为 `AgentResultStatus.PENDING`。
+- **构造方法**：`AgentResult()`，初始状态为 `Status.PENDING`。
 - **实例属性**
-  - `status: AgentResultStatus`：当前状态。
+  - `status: Status`：合法子集与转换见[统一执行状态](../../AGENT.md#31a-统一执行状态)。
   - `text: str`：本轮累积的答复文本，初始为空字符串。
-  - `error: str | None`：失败或不支持时的错误说明；成功、取消或运行中时为 `None`。
+  - `error: str | None`：`FAILED`、`REJECTED`、`UNSUPPORTED` 时为非空说明，其余状态为 `None`。
   - `artifacts: dict[str, Path]`：显式登记的产物路径表。
   - `cli_tools: dict[str, CliToolResult]`：本次运行各 `CliTool` 的调用与提交结果表（推荐通过 `MyTool.fetch(result)` 强类型取出）。
   - `context_id: str`：关联的 `AgentContext.id`。
   - `added_turn_ids: tuple[str, ...]`：本次向 `context.turns` 追加的全部轮次 ID，按顺序排列且互不重复。
   - `started: bool`：是否已进入过 `RUNNING`，调用 `markRunning()` 后变为 `True`。
 - **只读属性**
-  - `complete -> bool`：等价于 `self.status is AgentResultStatus.SUCCEEDED`。
+  - `complete -> bool`：等价于 `self.status is Status.SUCCEEDED`。
   - `turns -> int`：等价于 `len(self.added_turn_ids)`。
 - **更新方法**（均返回 `self`）
   - `markRunning()`：设为 `RUNNING`、清空 `error`、置 `started = True`。
   - `appendText(text: str)`：校验 `str` 后追加到 `text`。
   - `addArtifact(name: str, path: str | Path)`：登记非空名称对应的 `Path`。
-  - `setCliTools(results: Mapping[str, CliToolResult])`：校验键名与 `CliToolResult.name` 一致后写入 `cli_tools`。
+  - `setCliTools(results: Mapping[str, CliToolResult])`：校验键名与 `CliToolResult.name` 一致后复制映射，保留各轮记录实例。
   - `markSucceeded()`：设为 `SUCCEEDED`、清空 `error`。
   - `markFailed(error: str)`：要求非空错误说明，设为 `FAILED`。
   - `markCancelled()`：设为 `CANCELLED`、清空 `error`。
+  - `markRejected(error: str)`：仅从 `PENDING` 记录未进入会话的准入拒绝，要求非空说明。
   - `markUnsupported(error: str)`：要求非空错误说明，设为 `UNSUPPORTED`。
   - `setContextTurns(context_id: str, turn_ids: tuple[str, ...] | list[str])`：校验非空且无重复后写入关联上下文与新增轮次 ID。
 
@@ -102,12 +105,12 @@ with Agent(AgentConfigBuilder.default()) as agent:
 ### 用法
 
 ```python
-from agentrig import AgentResultStatus
+from agentrig import Status
 
 result = agent.run(ctx, "运行单元测试并总结失败原因")
 if result.complete:
     print(result.text)
-elif result.status is AgentResultStatus.CANCELLED:
+elif result.status is Status.CANCELLED:
     print(f"已取消，保留了 {result.turns} 条已提交轮次")
 else:
     print(f"未完成 ({result.status.value}): {result.error}")
@@ -120,22 +123,24 @@ else:
 
 ---
 
-## 3. `AgentResultStatus`
+## 3. `Status`
 
-**入口**：`from agentrig import AgentResultStatus`（定义于 `agentrig/utils/result.py`）
+**入口**：`from agentrig import Status`（定义于 utils）
 
 ### 契约
 
-闭合六态字符串枚举（`str, Enum`）：
+闭合 `IntEnum`，成功为零，其余为非零；值的大小不表示优先级。必须显式比较枚举成员，不能用真假值判断。具体对象的合法子集、转换和优先级见[设计契约](../../AGENT.md#31a-统一执行状态)：
 
 | 成员 | 值 | 含义 |
 | --- | --- | --- |
-| `PENDING` | `"pending"` | 刚创建，尚未开始运行 |
-| `RUNNING` | `"running"` | 已通过前置投影并开始执行 |
-| `SUCCEEDED` | `"succeeded"` | 会话按产品协议到达有效完成态，不等同于进程退出码为 0 |
-| `FAILED` | `"failed"` | 执行期间出现网络、协议、工具或内部错误，必带非空 `error` |
-| `CANCELLED` | `"cancelled"` | 响应外部取消请求或流早停而终止 |
-| `UNSUPPORTED` | `"unsupported"` | 当前产品无法表达这份上下文或能力需求，必带非空 `error` |
+| `SUCCEEDED` | `0` | 达到该操作自己的正常完成条件 |
+| `FAILED` | `1` | 准备、执行、协议核验或必要清理失败 |
+| `CANCELLED` | `2` | 外部取消生效，操作未启动或中止 |
+| `TIMEOUT` | `3` | 有界操作由期限触发中止 |
+| `REJECTED` | `4` | 准入或授权规则拒绝，未执行 |
+| `UNSUPPORTED` | `5` | 产品无法无损表达输入或执行所需能力 |
+| `PENDING` | `6` | 刚创建，尚未开始运行 |
+| `RUNNING` | `7` | 已开始执行，尚未裁定结果 |
 
 ### 为什么这样设计
 
@@ -144,16 +149,18 @@ else:
 ### 用法
 
 ```python
-from agentrig import AgentResultStatus
+from agentrig import Status
 
 match result.status:
-    case AgentResultStatus.SUCCEEDED:
+    case Status.SUCCEEDED:
         ...
-    case AgentResultStatus.CANCELLED:
+    case Status.CANCELLED:
         ...
-    case AgentResultStatus.UNSUPPORTED:
+    case Status.REJECTED:
         ...
-    case AgentResultStatus.FAILED:
+    case Status.UNSUPPORTED:
+        ...
+    case Status.FAILED:
         ...
 ```
 
@@ -180,10 +187,10 @@ match result.status:
     在当前 `Execution` 上串行启动单个新会话组进程（`start_new_session=True`）：
     - `argv`：非空字符串序列，首项非空，任何参数不含 `\0`，不经 shell 解释；
     - `stdin`：UTF-8 字符串，非阻塞写入后关闭管道；
-    - `timeout`：可选有限正数（秒），仅用于版本探测、单次 HTTP、导入导出等有界操作；超时后终止整组进程并返回 `status="timed_out"`；
+    - `timeout`：可选有限正数（秒），仅用于版本探测、单次 HTTP、导入导出等有界操作；若期限触发中止且无更优先故障，回收后返回 `Status.TIMEOUT`；
     - `env`：可选单次命令覆盖变量，叠加在 `getEnv()` 副本之上，不回写 `EnvConfig`；
     - `on_stdout` / `on_stderr`：可选实时文本回调；
-    - **沙箱模式**：查找 `bwrap`，找不到时直接返回 `ExecutionResult("failed", None, error=...)`，绝不退回 `host`。启用 `--die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --cap-drop ALL`，按路径深度顺序挂载 `workspace`（`--bind`）和 `paths`（`--bind` 或 `--ro-bind`），拒绝挂载 `/`、`/proc`、`/dev` 及其下级路径，最后加上 `--proc /proc --dev /dev --chdir <workspace> -- <argv>`。
+    - **沙箱模式**：找不到 `bwrap` 时返回 `ExecutionResult(Status.FAILED, None, error=...)`，绝不退回 `host`。启用 `--die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --cap-drop ALL`，按路径深度挂载 `workspace` 和 `paths`；明确的预启动策略拒绝返回 `Status.REJECTED`。
 - **取消、终止与关闭**
   - `terminate(process) -> None`（静态方法）：向指定进程组先发 `SIGTERM` 等待 1 秒，未退出则发 `SIGKILL` 并回收。
   - `cancel() -> None`：置位取消标志；若存在活跃子进程，调用 `terminate` 结束整个进程组。
@@ -199,8 +206,10 @@ match result.status:
 ### 用法
 
 ```python
+from agentrig import Status
+
 exec_res = execution.execute(["python3", "-m", "pytest", "-q"], timeout=30)
-if exec_res.status == "cancelled":
+if exec_res.status is Status.CANCELLED:
     result.markCancelled()
 ```
 
@@ -221,21 +230,22 @@ if exec_res.status == "cancelled":
 不可变数据类（`@dataclass(frozen=True)`），表示单次操作系统命令的结果快照。
 
 - **字段**
-  - `status: str`：限定为 `"exited"`、`"timed_out"`、`"cancelled"`、`"failed"` 四者之一。
-  - `returncode: int | None`：进程退出码；当 `status == "exited"` 时必须为 `int`（拒绝 `None` 和 `bool`）。
-  - `stdout: str = ""`：完整标准输出。
-  - `stderr: str = ""`：完整标准错误。
-  - `error: str | None = None`：未能启动或执行故障时的错误描述。
+  - `status: Status`：仅 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`TIMEOUT`。
+  - `returncode: int | None`：保留已知真实退出码；正常退出 `0` 且无设施故障是 `SUCCEEDED`，自然非零退出是 `FAILED`。取消或超时导致的退出码也保留，不改写终止原因；未启动或未取得退出码为 `None`。
+  - `stdout: str = ""`、`stderr: str = ""`：已取得的输出，失败或中止时可能不完整。
+  - `error: str | None = None`：设施故障、准入拒绝或有界超时携带非空诊断；纯粹的自然非零退出只由 `returncode` 解释，`error` 为 `None`。
 
 ### 为什么这样设计
 
-把退出码和四态 `status` 分开后，调用方不需要靠猜测负退出码来分辨“进程超时了”“被用户取消了”还是“被外部信号杀掉了”。
+退出码记录进程事实，状态记录操作结论；扩展作者不用从负退出码猜测取消、超时或外部终止。
 
 ### 用法
 
 ```python
+from agentrig import Status
+
 res = execution.execute(["opencode", "--version"], timeout=5)
-if res.status == "exited" and res.returncode == 0:
+if res.status is Status.SUCCEEDED:
     version = res.stdout.strip()
 ```
 
@@ -267,13 +277,13 @@ if res.status == "exited" and res.returncode == 0:
 - **类方法**
   - `fetch(cls, result: AgentResult) -> CliToolResult`：按 `cls.name` 从 `result.cli_tools` 中强类型取出本工具的运行结果（同时支持 `MyTool.fetch(result)` 与 `tool.fetch(result)`）。
 - **按轮 IPC 生命周期方法**（由 `Agent` 在每次 `run` / `stream` / `arun` / `astream` 期间自动调用）
-  - `start(socket_path: Path) -> None`：在指定 Unix Domain Socket 路径绑定套接字并拉起本轮守护子线程；未停止前拒绝重复启动。计数、`answers` 与 `errors` 均归子线程局部状态维护。
-  - `stop() -> CliToolResult`：关闭套接字、删除 `.sock` 文件、等待子线程退出并直接返回本轮冻结的 `CliToolResult`。
+  - `start(socket_path: Path) -> None`：创建本轮记录并启动服务；启动失败回收已建资源并抛异常，未停止前再次启动抛 `RuntimeError`。同一实例的起停由调用方串行管理，不支持跨 Agent 并发共享。
+  - `stop(cancel=False) -> CliToolResult`：停止接收新请求，完成在途处理并等待回调；设为 `True` 时设置内部取消事件，在 IPC 等待及进入回调前检查。已进入的宿主回调仍须等待。清理失败记录在原结果中并置 `FAILED`；返回同一记录，再次 `stop()` 可重试剩余清理。不增加清理查询或旁路收尾接口。
 
 ### 为什么这样设计
 
 - **不进入 `AgentConfigBuilder`**：`CliTool` 含有用户子类与 Python 回调，无法静态序列化为 JSON 蓝图；放在 `Agent(builder, cli_tools=...)` 构造期传入，守住了静态蓝图与运行实存的边界。
-- **固定 `agentrig/clits/` 目录 + Unix Domain Socket + 按轮子线程**：包内固定分发 `clits.py`、`client.py`、`AGENTRIG_TOOL` 与 `agentrig-cli-tools/SKILL.md`，零代码生成且只读挂载一次即可同时覆盖客户端与 Skill 文档；Unix Domain Socket 穿透 `bwrap --unshare-ipc` 与 `--unshare-pid`；按轮 `start` / `stop` 让每轮统计天然隔离且空闲期零后台线程。
+- **按轮持有服务资源**：包内固定薄客户端与宿主线程通过 Unix socket 通信。工具可顺序复用；一次只服务一个轮次，当前轮未释放前不会被后一次启动接管。沙箱约束客户端进程；`validator` 和钩子在宿主线程以应用权限运行。
 
 ### 用法
 
@@ -286,8 +296,18 @@ class FindingTool(CliTool):
     desc = "每定位一个问题就调用本工具提交一条结构化结论。"
 
     def __init__(self, workspace: Path):
-        self.workspace = workspace
+        self.workspace = workspace.resolve(strict=True)
         super().__init__()
+
+    def validateFile(self, value: str) -> bool:
+        relative = Path(value)
+        if relative.is_absolute() or ".." in relative.parts:
+            return False
+        try:
+            target = (self.workspace / relative).resolve(strict=True)
+            return target.is_relative_to(self.workspace) and target.is_file()
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def schema(self):
         return {
@@ -296,7 +316,7 @@ class FindingTool(CliTool):
                 "file": {
                     "type": "string",
                     "description": "工作区内存在的相对文件路径",
-                    "validator": lambda p: (self.workspace / p).is_file(),
+                    "validator": self.validateFile,
                 },
                 "reason": {"type": "string", "minLength": 1},
             },
@@ -316,9 +336,12 @@ builder = (
 )
 with Agent(builder, cli_tools=FindingTool(repo)) as agent:
     result = agent.run(AgentContext(), "检查仓库并提交发现的问题")
-    tool_res = FindingTool.fetch(result)
-    print(tool_res.calls, tool_res.answers, tool_res.errors)
+    if FindingTool.name in result.cli_tools:
+        tool_res = FindingTool.fetch(result)
+        print(tool_res.status.value, tool_res.calls, tool_res.answers, tool_res.errors)
 ```
+
+路径验证只确认检查时解析出的普通文件位于工作区；后续在宿主回调中打开文件时，仍由调用方控制真实访问及其竞态。
 
 ### 明确不做什么
 
@@ -334,17 +357,18 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 
 ### 契约
 
-不可变数据类（`@dataclass(frozen=True)`），记录单次 `Agent` 运行中某一个 `CliTool` 的全部调用与提交事实。
+普通可变类 `CliToolResult(name)`，记录单轮 CLI 服务。服务线程直接累积原记录，`stop()` 和 `fetch()` 交付同一实例。每轮新建；旧轮由调用方持有并可编辑。
 
-- **字段**（4 个正交字段，无冗余派生属性，不提供 `toJson()`）
+- **字段**
   - `name: str`：工具名（非空字符串）。
-  - `calls: int = 0`：本轮模型发起提交（含通过与未通过校验）的总次数（非负严格整数；`calls > 0` 即表示模型尝试提交过；无参 `hookQuery()` 不计入）。
-  - `answers: tuple[JsonValue, ...] = ()`：本轮通过 Schema、`validator` 回调并经 `hookReply` 接受的全部 JSON 答案，按提交顺序排列（支持单轮记录多个 JSON）。
-  - `errors: tuple[str, ...] = ()`：本轮每次校验失败、`hookReply` 拒绝或钩子异常的错误记录，按发生顺序排列。
+  - `status: Status`：从 `PENDING` 开始，服务启动后 `RUNNING`；终态为 `SUCCEEDED`、`CANCELLED`、`FAILED`。零提交也可成功；提交拒绝只进 `errors`；服务或必要清理故障优先于取消。
+  - `calls: int = 0`：服务已受理的提交次数。无参查询和客户端本地拒绝不计入。
+  - `answers: list[JsonValue]`：被 `hookReply` 接受的原始提交，按序累积，初始为空。
+   - `errors: list[str]`：请求、服务和清理诊断，按发生顺序累积，初始为空。
 
 ### 为什么这样设计
 
-只保留四个彼此正交的原始事实字段，即可直接回答“是否调用、调用几次、是否给出有效答案、交了哪些 JSON、每次失败原因是什么”，避免重复派生属性和不必要的序列化包袱（与 `AgentResult` 保持同一克制原则）。
+`status` 回答服务怎样收尾，`calls`、`answers` 和 `errors` 回答本轮发生了什么。正常收尾仍可能没有有效提交。服务线程直接更新公开字段，不增加逐项包装方法；起停职责归 `CliTool`。见[设计契约](../../AGENT.md#322-clitool-工具通道与结构化反馈契约)。
 
 ### 用法
 
@@ -353,8 +377,8 @@ tool_res = FindingTool.fetch(result)
 if tool_res.answers:
     for item in tool_res.answers:
         print(item["file"], item["reason"])
-elif tool_res.errors:
-    print("提交未通过:", tool_res.errors[-1])
+if tool_res.errors:
+    print(tool_res.status.value, tool_res.errors)
 ```
 
 ### 明确不做什么

@@ -29,6 +29,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
+from agentrig import Status
 from agentrig.harness import (
     Harness,
     HarnessContext,
@@ -65,11 +66,15 @@ class AcmeSerializer(HarnessSerializer):
 class AcmeHarness(Harness):
     def _run(self, execution, context: AcmeContext, result, on_turn=None):
         probe = execution.execute(["acme", "run"], timeout=None)
-        if probe.status == "cancelled":
+        if probe.status is Status.CANCELLED:
             return result.markCancelled()
-        if probe.status != "exited" or probe.returncode != 0:
-            return result.markFailed("Acme execution failed")
-        reply = AcmeContext([{"role": "assistant", "content": probe.stdout}])
+        if probe.status is not Status.SUCCEEDED:
+            return result.markFailed(f"Acme command: {probe.status.value}, exit={probe.returncode}")
+        # 示例协议：最后一行必须是独立的完成标记。
+        content, _, finish = probe.stdout.rstrip("\n").rpartition("\n")
+        if finish != "ACME_DONE" or not content.strip():
+            return result.markFailed("Missing Acme completion marker or answer")
+        reply = AcmeContext([{"role": "assistant", "content": content}])
         for turn in self.serializer.deserialize(reply):
             if isinstance(turn, Answer):
                 result.appendText(turn.content)

@@ -40,8 +40,8 @@
 | --- | --- | --- | --- |
 | **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、操作自由无副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；实例输入使用同名 callable + 私有存储，目录基线使用公开类常量；单向经 `build()` 跨越到运行实存 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（聚合 `EnvConfig` / `HarnessConfig` / `ProviderConfig`，并携带蓝图快照 `builder`） | 唯一运行配置管理者；`EnvConfig` 只存生效运行态，`ProviderConfig` 只存生效单 `spec` 与 `model`，静态蓝图与多 provider 候选池统一保留在 `cfg.builder` 快照中；不受后续静态文件变更追改 |
-| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其不可分割的执行肢体 | `Agent` + `Harness` + `Execution`（`agent.exe`）+ 可选 `CliTool` | 三者生命周期严格同构（同生共死，支持 `with` 上下文管理）；`CliTool` 含运行期回调与 IPC 子线程，仅在构造 `Agent` 时挂载而不进入静态 `ConfigBuilder`；**主体的连续产品体验优先于底层机制的离散实现** |
-| **④ 独立记录与事实载体（Independent Record）** | 脱离单次执行主体而独立存续的对话与运行结果 | `AgentContext`、`AgentResult`（`AgentResultStatus`、`CliToolResult`） | 归属调用方，**不随 `Agent` 消亡**；追求绝对保真，不留影子副本 |
+| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）；可选借用 `CliTool` | Agent、Harness、Execution 生命周期同构。调用方可跨 Agent 复用 `CliTool`；每轮独占其 IPC 服务，工具自己的回调与句柄不进入静态蓝图。 |
+| **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
 
 这套范畴划分直接给出两条刚性的生命周期判据：
@@ -64,7 +64,7 @@
 #### 1. 唯一真相，零平行状态（拒绝伪本体）
 一个事实在系统里只能有一份真相源；在别处造出第二份影子状态或缓存，必然引发失步与补丁循环。
 - **运行配置只认 `AgentConfig`**：`Agent`、`Harness`、`Execution` 全部通过同一份 `cfg` 访问配置，连运行期动态环境变量也统一归口 `cfg.env`（`getEnv()` / `setEnv` / `updateEnv` / `unsetEnv`），`Execution` 不持有任何配置状态，谁也不越级私藏 `EnvConfig`、`ProviderConfig` 或 `ModelSpec`。
-- **单次运行结果只认一份 `AgentResult`，流式观测直出 `TurnContext`**：`Agent.run` / `stream` / `arun` / `astream` 一开头创建唯一的 `AgentResult`（状态为闭合枚举 `AgentResultStatus`，取消空壳 `error_kind`）传给 `Harness.run` 与 `_run` 就地写入，彻底消除过去 `Harness` 自持 `_status/_text/_error` 再拷贝构造结果的平行状态；流式观测直接借由 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 以 Turn 完成级实时产出 `TurnContext` 并在末尾交付权威 `AgentResult`，产品可增量消费长生命周期原生上下文，也可翻译一次性响应投影，拒绝引入平行于 `TurnContext` 的第二套 `AgentEvent` 体系。`Harness` 只保留自身的生命周期状态 `HarnessState`（`READY / RUNNING / CLOSING / CLOSED / FAULTED`）。
+- **谁产生事实，谁写入同一记录**：Harness 就地更新本轮 `AgentResult`，流式观测直出 `TurnContext`。CLI 服务线程直接累积本轮 `CliToolResult`，`stop` 等线程退出后裁定并交付原对象，不从本地计数和列表回填。结果用同一公共 `Status` 词汇，各对象按自己的完成条件取合法子集；`HarnessState` 仍只描述 Harness 自身的生命周期。见 [目标契约及迁移说明](AGENT.md#31a-统一执行状态)。
 - **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理。`HOME_CACHE`／`cfg.env.home_cache` 只承载可重建的加速提示或产品临时材料；删除内容不改变配置裁决，产品在运行前重建所需目录，运行后尽力清理本次临时材料。沙箱中的产品临时材料按 Agent 使用不同的精确授权目录，不能让一个产品根目录成为多个 Agent 互相可读写的共享授权。
 - **调用方进度不进入执行状态**：AgentRig 记录调用和上下文，不替调用方保存或推进应用进度。
 
@@ -132,10 +132,10 @@
 
 ---
 
-### 2.4 收集参数（Collecting Parameter）— 共享 `AgentResult`
+### 2.4 收集参数（Collecting Parameter）：共享单轮记录
 
 - **守卫的边界**：范畴 ④（单次运行记录 `AgentResult`）贯通范畴 ③（`Agent` → `Harness` → `#_run`），防止运行结果退化成范畴 ③ 的平行状态。
-- **结构落点**：`Agent.run` / `stream` / `arun` / `astream` 创建唯一的 `AgentResult`（状态为闭合枚举 `AgentResultStatus`，无 `error_kind`）并传给 `Harness.run(execution, context, result, on_turn=...)`；整条调用链调用其公开方法（`markRunning`、`appendText`、`addArtifact`、`markSucceeded` / `markFailed(error)` / `markCancelled` / `markUnsupported(error)`）就地累加，最终由 `Agent` 写入 `setContextTurns(context_id, added_turn_ids)` 并返回／末尾产出。具体对话与工具失败明细留在 `AgentContext.turns` 中不重复拷贝。
+- **结构落点**：Agent 与 Harness 就地更新一次会话的 `AgentResult`；Agent 合并收尾、关联新增 turn 和本轮 CLI 工具记录后交付。`CliToolResult` 按轮新建，服务线程直接更新计数、答案和诊断，起停方法直接写状态，不增加逐项包装方法或清理凭据。资源释放与重试归 `CliTool`；重试可追加诊断，保留原失败结论。正常停服务完成在途处理；取消可中断接收并跳过未进入的回调，已进入的宿主回调仍须等待。提交拒绝与服务故障是不同层次的事实。
 
 ---
 
@@ -163,7 +163,7 @@
 | --- | --- | --- |
 | **全局注册表 / Service Locator**（`HarnessProducts` / `implementations` 注入） | 把静态发现中心化并硬编码，将执行类型泄漏到下游配置与应用层 | `agentrig.harness.__all__` 显式导出 + `Factory.name` 精确解析 |
 | **运行期发现 + 磁盘缓存失效机**（`ModelConfig` / `models.json`） | 捏造了一个既非静态蓝图又无法保证符合外部现实的**伪本体** | 构建前静态直查（`ProviderConfigBuilder` / `HarnessFactory`），构造期固定 `ModelSpec` |
-| **平行结果字段 + 平行事件类**（`Harness._status` / `AgentEvent` / `AgentErrorKind`） | 将记录（范畴 ④）混入运行设施（范畴 ③），或平行复制 `TurnContext` 与 `ToolCall.status` 已有语义 | 共享 `AgentResult`（闭合 `AgentResultStatus`）+ `deserialize` 直出 `TurnContext` + `HarnessState` |
+| **平行状态词汇、结果字段或事件类** | 将记录混入运行设施，或在不同位置重复表达同一事实 | 公用 `Status` 与各自合法子集；每轮直接写原记录；`deserialize` 直出 `TurnContext`；设施生命周期保留 `HarnessState` |
 | **万能通用容器与编辑 DSL**（`BodyManager` / `Entry` / `TurnView` / 跨产品 `Serialized`） | 用泛化容器抹平领域语义，对人难用、对事又压扁丢信息 | 显式 `PersistContext` + 普通 `list[TurnContext]` + 每产品双向 `HarnessSerializer` |
 | **无归属模块级函数、God Module、裸 `dataclass` 数据袋** | 瓦解对象边界，使状态、行为与 UML 类图彻底脱节 | 行为归属明确对象；`dataclass` 仅用于维护自身不变量的不可变值对象 |
 

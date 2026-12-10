@@ -29,7 +29,7 @@ AgentRig 用四套接口和一条明确的失败边界处理这三件事。
 ### 同步等待：`run`
 
 ```python
-from agentrig import Agent, AgentConfigBuilder, AgentContext, AgentResultStatus
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Status
 
 with Agent(AgentConfigBuilder.default()) as agent:
     ctx = AgentContext()
@@ -37,13 +37,13 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
     if result.complete:
         print(result.text)
-    elif result.status is AgentResultStatus.UNSUPPORTED:
+    elif result.status is Status.UNSUPPORTED:
         print("当前产品无法表达这份上下文:", result.error)
     else:
         print(f"未完成 ({result.status.value}): {result.error}")
 ```
 
-`result.complete` 等价于 `result.status is AgentResultStatus.SUCCEEDED`。它反映的是模型会话是否真正走到了合法的完成状态，而不是底层的子进程退出码是不是 `0`。哪怕进程正常退出，只要响应被长度截断、格式畸形或者存在未收尾的工具调用，状态依然会记为 `FAILED`。
+按[待迁移的 `Status` 契约](../AGENT.md#31a-统一执行状态)，`result.complete` 等价于 `result.status is Status.SUCCEEDED`：要求会话实际到达合法完成态且必要收尾成功。即便进程退出码为 `0`，响应截断、协议畸形、未收尾的工具调用或清理失败仍可使会话为 `FAILED`。
 
 ### 同步流式：`stream`
 

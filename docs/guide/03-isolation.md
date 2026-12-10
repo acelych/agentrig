@@ -101,17 +101,19 @@ with Agent(builder) as agent:
 `agent.exe` 是当前 `Agent` 持有的 `Execution` 实例，每次执行都会即时读取 `agent.cfg.env` 里的工作区、白名单和环境变量。如果业务代码在调用大模型之前或之后，想在完全相同的隔离环境里先跑一次确定性检查（比如 `git diff --check` 或单元测试），可以直接复用它：
 
 ```python
+from agentrig import Status
+
 check = agent.exe.execute(
     ["python", "-m", "pytest", "-q"],
     timeout=30,
     on_stdout=lambda chunk: print(chunk, end=""),
     on_stderr=lambda chunk: print(chunk, end=""),
 )
-if check.status != "exited" or check.returncode != 0:
+if check.status is not Status.SUCCEEDED:
     raise RuntimeError(check.error or check.stderr)
 ```
 
-这里的 `timeout` 只用于这类有明确时间边界的命令；Agent 本身的多轮对话执行不设总超时。
+此处采用[待迁移的 `Status` 契约](../AGENT.md#31a-统一执行状态)：命令正常退出 `0` 才可能成功；自然非零退出为 `FAILED`，保留 `returncode`。这里的 `timeout` 只约束单次命令，Agent 不设总超时。
 
 ---
 

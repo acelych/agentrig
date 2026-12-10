@@ -454,21 +454,23 @@ class Agent:
         with self._cancel_lock:
             if not self._run_lock.acquire(blocking=False):
                 raise RuntimeError("Cannot close the agent while it is running")
-            try:
-                if self._closed:
-                    return
-                self._closing = True
-                if self._harness is not None:
-                    self._harness.close()
-                    self._harness = None
-                if self.exe is not None:
-                    self.exe.close()
-                    self.exe = None
-                if self.cfg is not None:
-                    self.cfg.close()
-                self._closed = True
-            finally:
+            if self._closed:
                 self._run_lock.release()
+                return
+            self._closing = True
+        try:
+            if self._harness is not None:
+                self._harness.close()
+                self._harness = None
+            if self.exe is not None:
+                self.exe.close()
+                self.exe = None
+            if self.cfg is not None:
+                self.cfg.close()
+            with self._cancel_lock:
+                self._closed = True
+        finally:
+            self._run_lock.release()
 
     def __del__(self) -> None:
         # GC fallback: explicit close remains the normal path.

@@ -1,21 +1,12 @@
 """Mutable record shared by all participants in one Agent run."""
 
 from pathlib import Path
-from enum import Enum
 
-
-class AgentResultStatus(str, Enum):
-    PENDING = "pending"
-    RUNNING = "running"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-    UNSUPPORTED = "unsupported"
-
+from .status import Status
 
 class AgentResult:
     def __init__(self):
-        self.status = AgentResultStatus.PENDING
+        self.status: Status = Status.PENDING
         self.text = ""
         self.error = None
         self.artifacts = {}
@@ -25,14 +16,14 @@ class AgentResult:
 
     @property
     def complete(self):
-        return self.status is AgentResultStatus.SUCCEEDED
+        return self.status is Status.SUCCEEDED
 
     @property
     def turns(self):
         return len(self.added_turn_ids)
 
     def markRunning(self):
-        self.status = AgentResultStatus.RUNNING
+        self.status = Status.RUNNING
         self.error = None
         self.started = True
         return self
@@ -52,25 +43,31 @@ class AgentResult:
         return self
 
     def markSucceeded(self):
-        self.status = AgentResultStatus.SUCCEEDED
+        self.status = Status.SUCCEEDED
         self.error = None
         return self
 
     def markFailed(self, error):
         if not isinstance(error, str) or not error:
             raise ValueError("failure requires error")
-        self.status, self.error = AgentResultStatus.FAILED, error
+        self.status, self.error = Status.FAILED, error
         return self
 
     def markCancelled(self):
-        self.status = AgentResultStatus.CANCELLED
+        self.status = Status.CANCELLED
         self.error = None
+        return self
+
+    def markRejected(self, error):
+        if not isinstance(error, str) or not error:
+            raise ValueError("rejection requires an error")
+        self.status, self.error = Status.REJECTED, error
         return self
 
     def markUnsupported(self, error):
         if not isinstance(error, str) or not error:
             raise ValueError("unsupported requires an error")
-        self.status, self.error = AgentResultStatus.UNSUPPORTED, error
+        self.status, self.error = Status.UNSUPPORTED, error
         return self
 
     def setContextTurns(self, context_id, turn_ids):

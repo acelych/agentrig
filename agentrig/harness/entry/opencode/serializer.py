@@ -12,9 +12,10 @@ from uuid import uuid4
 from ...serializer import HarnessContext, HarnessSerializer
 from ....utils.context import (
     Answer, BashToolCall, CustomToolCall, EditToolCall, GrepToolCall, GlobToolCall, Prompt,
-    ReadToolCall, Reasoning, ReasoningState, SubagentToolCall, ToolCall, ToolStatus,
+    ReadToolCall, Reasoning, ReasoningState, SubagentToolCall, ToolCall,
     WebFetchToolCall, WriteToolCall,
 )
+from ....utils.status import Status
 
 
 class OpenCodeContext(HarnessContext):
@@ -207,23 +208,18 @@ class OpenCodeSerializer(HarnessSerializer):
             empty_result = not turn.stdout and turn.exit_code is None
         else:
             raise NotImplementedError("OpenCode cannot replay this tool call")
-        if turn.status == ToolStatus.SUCCEEDED:
+        if turn.status is Status.SUCCEEDED:
             return tool, {"status": "completed", "input": request,
                           "output": output, "title": title,
                           "metadata": metadata,
                           "time": {"start": now, "end": now}}
-        if turn.status == ToolStatus.FAILED:
+        if turn.status is Status.FAILED:
             if turn.error is None or not empty_result:
                 raise NotImplementedError("OpenCode cannot replay this failed tool call losslessly")
             return tool, {"status": "error", "input": request,
                           "error": turn.error,
                           "time": {"start": now, "end": now}}
-        if turn.status == ToolStatus.CANCELLED:
-            if not empty_result:
-                raise NotImplementedError("OpenCode cannot replay this cancelled tool call losslessly")
-            return tool, {"status": "pending", "input": request,
-                          "raw": json.dumps(request, ensure_ascii=False, allow_nan=False)}
-        raise NotImplementedError("OpenCode cannot replay a rejected tool call")
+        raise NotImplementedError("OpenCode cannot replay this tool status losslessly")
 
     @classmethod
     def standardToolCall(cls, part, status, error):
@@ -312,7 +308,7 @@ class OpenCodeSerializer(HarnessSerializer):
             call_id = value["callID"]
             try:
                 metadata = state.get("metadata", {})
-                output = state.get("output", "") if status == ToolStatus.SUCCEEDED else ""
+                output = state.get("output", "") if status is Status.SUCCEEDED else ""
                 if value["tool"] == "write" and set(request) == {"filePath", "content"}:
                     if (not isinstance(metadata, dict)
                             or set(metadata) - {"diagnostics", "filepath", "exists", "truncated"}):
@@ -359,7 +355,7 @@ class OpenCodeSerializer(HarnessSerializer):
                         number = request.get(name)
                         if number is not None and (type(number) is not int or number < 0):
                             return None
-                    if status == ToolStatus.SUCCEEDED:
+                    if status is Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if (not isinstance(state.get("output"), str) or not isinstance(metadata, dict)
                                 or set(metadata) - {"truncated"}
@@ -375,7 +371,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or any(not isinstance(request.get(name), str)
                                    for name in ("filePath", "oldString", "newString"))
                             or not request["filePath"] or request.get("replaceAll", False) is not False
-                            or status != ToolStatus.SUCCEEDED
+                            or status is not Status.SUCCEEDED
                             or state.get("output") != "Edit applied successfully."):
                         return None
                     metadata = state.get("metadata")
@@ -392,7 +388,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or (request.get("path") is not None and not isinstance(request["path"], str))
                             or (request.get("include") is not None and not isinstance(request["include"], str))):
                         return None
-                    if status == ToolStatus.SUCCEEDED:
+                    if status is Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if not isinstance(state.get("output"), str):
                             return None
@@ -411,7 +407,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or not isinstance(request.get("command"), str) or "timeout" in request
                             or (request.get("workdir") is not None and not isinstance(request["workdir"], str))):
                         return None
-                    if status == ToolStatus.SUCCEEDED:
+                    if status is Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if (not isinstance(state.get("output"), str) or not isinstance(metadata, dict)
                                 or set(metadata) - {"output", "exit", "truncated"}
@@ -449,9 +445,9 @@ class OpenCodeSerializer(HarnessSerializer):
         if (allowed_metadata is None or (metadata is not None and (
                 not isinstance(metadata, dict) or set(metadata) - allowed_metadata))):
             return None
-        if status != ToolStatus.SUCCEEDED and state.get("output") not in (None, ""):
+        if status is not Status.SUCCEEDED and state.get("output") not in (None, ""):
             return None
-        if status != ToolStatus.SUCCEEDED and isinstance(metadata, dict):
+        if status is not Status.SUCCEEDED and isinstance(metadata, dict):
             if part["tool"] in {"write", "glob", "webfetch", "task", "read", "grep"} and metadata.get("truncated") is True:
                 return None
             if part["tool"] == "grep" and metadata.get("matches") not in (None, 0):
@@ -520,13 +516,25 @@ class OpenCodeSerializer(HarnessSerializer):
                     tool, state = self.standardToolState(turn, now)
                     part.update({"type": "tool", "callID": turn.call_id,
                                  "tool": tool, "state": state})
+                    restored = self.standardToolCall(part, turn.status, state.get("error"))
+                    if restored is None:
+                        raise NotImplementedError("OpenCode cannot replay this tool call losslessly")
+                    expected = turn.toJson()
+                    actual = restored.toJson()
+                    actual["id"] = expected["id"]
+                    if isinstance(turn, BashToolCall) and expected["input"] == "":
+                        expected["input"] = None
+                    if not OpenCodeContext.jsonEqual(actual, expected):
+                        raise NotImplementedError("OpenCode cannot replay this tool call losslessly")
                 elif isinstance(turn, CustomToolCall) and turn.harness_name == "opencode":
                     response = turn.response
                     state = deepcopy(response.get("state"))
                     if not isinstance(state, dict) or not OpenCodeContext.jsonEqual(state.get("input"), turn.request) or set(response) - {"state", "metadata", "extra"}:
                         raise NotImplementedError("OpenCode custom tool response is not replayable")
-                    expected = {"completed": ToolStatus.SUCCEEDED, "error": ToolStatus.FAILED, "pending": ToolStatus.CANCELLED, "running": ToolStatus.CANCELLED}.get(state.get("status"))
-                    if expected != turn.status or (turn.status == ToolStatus.FAILED and state.get("error") != turn.error):
+                    wire_status = state.get("status")
+                    expected = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
+                    if (expected is not turn.status or (expected is Status.FAILED
+                            and (not state.get("error") or state["error"] != turn.error))):
                         raise NotImplementedError("OpenCode custom tool status is not replayable")
                     part.update({"type": "tool", "callID": turn.call_id, "tool": turn.name, "state": state})
                     if "metadata" in response:
@@ -584,13 +592,11 @@ class OpenCodeSerializer(HarnessSerializer):
                                 or not isinstance(part.get("tool"), str) or not part["tool"]
                                 or not isinstance(part.get("callID"), str) or not part["callID"]):
                             raise ValueError("Invalid OpenCode tool part")
-                        status = {"completed": ToolStatus.SUCCEEDED, "error": ToolStatus.FAILED,
-                                  "pending": ToolStatus.CANCELLED,
-                                  "running": ToolStatus.CANCELLED}.get(state.get("status"))
+                        status = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(state.get("status"))
                         if status is None:
                             raise ValueError("Invalid OpenCode tool state")
-                        error = state.get("error") if status == ToolStatus.FAILED else None
-                        if status == ToolStatus.FAILED and (not isinstance(error, str) or not error):
+                        error = state.get("error") if status is Status.FAILED else None
+                        if status is Status.FAILED and (not isinstance(error, str) or not error):
                             raise ValueError("Invalid OpenCode tool error")
                         turn = self.standardToolCall(part, status, error)
                         if turn is None:

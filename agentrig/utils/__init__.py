@@ -4,14 +4,15 @@ from .config import (AgentConfig,
                      ProviderConfig, ProviderSpec)
 from .context import (AgentContext, PersistContext, SystemContext, ProjectContext,
                       TurnContext, Prompt, Reasoning, ReasoningState, Answer,
-                      ToolCall, ToolStatus, ReadToolCall, WriteToolCall, EditToolCall,
+                      ToolCall, ReadToolCall, WriteToolCall, EditToolCall,
                       GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall, SubagentToolCall, CustomToolCall)
-from .result import AgentResult, AgentResultStatus
+from .result import AgentResult
+from .status import Status
 from .values import JsonValue
 
 __all__ = ["AgentConfig",
            "ApiFormat", "EnvConfig", "HarnessConfig", "ModelSpec", "ProviderConfig",
            "ProviderSpec", "AgentContext", "PersistContext", "SystemContext",
            "ProjectContext", "TurnContext", "Prompt", "Reasoning", "ReasoningState",
-           "Answer", "ToolCall", "ToolStatus", "ReadToolCall", "EditToolCall",
-           "WriteToolCall", "GrepToolCall", "GlobToolCall", "BashToolCall", "WebFetchToolCall", "SubagentToolCall", "CustomToolCall", "AgentResult", "AgentResultStatus", "JsonValue"]
+           "Answer", "ToolCall", "ReadToolCall", "EditToolCall",
+           "WriteToolCall", "GrepToolCall", "GlobToolCall", "BashToolCall", "WebFetchToolCall", "SubagentToolCall", "CustomToolCall", "AgentResult", "Status", "JsonValue"]

@@ -1,6 +1,7 @@
 """Resident execution and original-path sandbox isolation."""
 
 from dataclasses import dataclass
+import json
 import math
 import os
 from pathlib import Path
@@ -8,24 +9,27 @@ import selectors
 import shutil
 import signal
 import subprocess
-from threading import Event, Lock
+from threading import Event, Lock, RLock, Thread
 from time import monotonic
 
 from ..utils.config import AgentConfig
+from ..utils.status import Status
 
 
 @dataclass(frozen=True)
 class ExecutionResult:
     """The immutable outcome of one operating-system command."""
 
-    status: str
+    status: Status
     returncode: int | None
     stdout: str = ""
     stderr: str = ""
     error: str | None = None
 
     def __post_init__(self):
-        if self.status not in {"exited", "timed_out", "cancelled", "failed"}:
+        if not isinstance(self.status, Status):
+            raise TypeError("execution status must be a Status member")
+        if self.status not in (Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.REJECTED, Status.TIMEOUT):
             raise ValueError("Invalid execution status")
         if self.returncode is not None and type(self.returncode) is not int:
             raise TypeError("returncode must be an integer or None")
@@ -33,8 +37,17 @@ class ExecutionResult:
             raise TypeError("stdout and stderr must be strings")
         if self.error is not None and not isinstance(self.error, str):
             raise TypeError("error must be a string or None")
-        if self.status == "exited" and self.returncode is None:
-            raise ValueError("exited requires a returncode")
+        if self.status is Status.SUCCEEDED and self.returncode != 0:
+            raise ValueError("success requires a zero returncode")
+        if self.status is Status.REJECTED and self.returncode is not None:
+            raise ValueError("a rejected command cannot have a returncode")
+        if self.status in (Status.SUCCEEDED, Status.CANCELLED) and self.error is not None:
+            raise ValueError("success and cancellation cannot have an error")
+        if (self.status in (Status.REJECTED, Status.TIMEOUT) or
+                self.status is Status.FAILED and self.returncode in (None, 0)) and not self.error:
+            raise ValueError("execution status requires a diagnostic")
+        if self.error == "":
+            raise ValueError("error must be nonempty or None")
 
 
 class Execution:
@@ -48,7 +61,7 @@ class Execution:
         self.cfg = cfg
         self._active_process = None
         self._cancel_requested = Event()
-        self._process_lock = Lock()
+        self._process_lock = RLock()
         self._closed = False
 
     def buildCommand(self, argv, workspace, paths):
@@ -62,7 +75,7 @@ class Execution:
                    "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL"]
         for path, writable in sorted(mounts, key=lambda item: len(item[0].parts)):
             if path == Path("/") or path == Path("/proc") or path == Path("/dev") or Path("/proc") in path.parents or Path("/dev") in path.parents:
-                raise ValueError(f"Forbidden sandbox path: {path}")
+                raise PermissionError(f"Forbidden sandbox path: {path}")
             if not path.exists():
                 raise FileNotFoundError(path)
             if not (path.is_file() or path.is_dir()):
@@ -97,106 +110,216 @@ class Execution:
                 raise ValueError("Environment values must be strings without NUL")
         if any(callback is not None and not callable(callback) for callback in (on_stdout, on_stderr)):
             raise TypeError("stream callbacks must be callable")
-        with self._process_lock:
+        def run():
             if self._closed:
                 raise RuntimeError("Execution is closed")
             if self._active_process is not None:
                 raise RuntimeError("Execution already has an active process")
             if self._cancel_requested.is_set():
-                return ExecutionResult("cancelled", None)
+                return ExecutionResult(Status.CANCELLED, None)
             workspace = self.cfg.env.workspace
             paths = self.cfg.env.paths
             values = dict(self.cfg.env.getEnv())
             values.update(overrides)
             try:
                 command = self.buildCommand(argv, workspace, paths)
+            except PermissionError as error:
+                status = Status.REJECTED if error.errno is None else Status.FAILED
+                return ExecutionResult(status, None, error=str(error) or type(error).__name__)
+            except (OSError, ValueError, RuntimeError) as error:
+                return ExecutionResult(Status.FAILED, None, error=str(error) or type(error).__name__)
+            status_read = status_write = None
+            process = None
+            try:
+                if self.cfg.env.mode == "sandbox":
+                    status_read, status_write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+                    command[1:1] = ["--json-status-fd", str(status_write)]
+                if self._cancel_requested.is_set():
+                    return ExecutionResult(Status.CANCELLED, None)
                 process = subprocess.Popen(command, cwd=workspace, env=values,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    start_new_session=True)
-            except (OSError, ValueError, RuntimeError) as error:
-                return ExecutionResult("failed", None, error=str(error))
-            self._active_process = process
-        status = "exited"
-        error = None
-        output = {"stdout": bytearray(), "stderr": bytearray()}
-        pending = {"stdout": bytearray(), "stderr": bytearray()}
-        callbacks = {"stdout": on_stdout, "stderr": on_stderr}
-        deadline = None if timeout is None else monotonic() + timeout
-        try:
-            with selectors.DefaultSelector() as selector:
-                for name in ("stdout", "stderr"):
-                    stream = getattr(process, name)
-                    os.set_blocking(stream.fileno(), False)
-                    selector.register(stream, selectors.EVENT_READ, name)
-                input_data = stdin.encode("utf-8")
-                if input_data:
-                    os.set_blocking(process.stdin.fileno(), False)
-                    selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
-                else:
-                    process.stdin.close()
-                while selector.get_map() or process.poll() is None:
-                    if deadline is not None and monotonic() >= deadline and status == "exited":
-                        status = "timed_out"
-                        self.terminate(process)
-                        deadline = None
-                    wait = 0.1 if deadline is None else max(0, min(0.1, deadline - monotonic()))
-                    for key, _ in selector.select(wait):
-                        stream, name = key.fileobj, key.data
-                        if name == "stdin":
+                    start_new_session=True, pass_fds=() if status_write is None else (status_write,))
+            except BaseException as error:
+                if isinstance(error, (OSError, ValueError, RuntimeError)):
+                    return ExecutionResult(Status.FAILED, None, error=str(error) or type(error).__name__)
+                raise
+            else:
+                self._active_process = process
+                return collect(process, status_read, status_write)
+            finally:
+                if process is None:
+                    for fd in (status_write, status_read):
+                        if fd is not None:
+                            os.close(fd)
+
+        def collect(process, status_read, status_write):
+            interruption = None
+            error = None
+            output = {"stdout": bytearray(), "stderr": bytearray()}
+            pending = {"stdout": bytearray(), "stderr": bytearray()}
+            callbacks = {"stdout": on_stdout, "stderr": on_stderr}
+            deadline = None if timeout is None else monotonic() + timeout
+            finished = Event()
+            status_lock = Lock()
+            monitor_error = None
+            natural_returncode = None
+            reaped = False
+
+            def recordFailure(exc):
+                nonlocal error
+                detail = str(exc) or type(exc).__name__
+                error = detail if error is None else f"{error}; {detail}"
+
+            def monitorInterruption():
+                nonlocal interruption, monitor_error, natural_returncode, reaped
+                while not finished.is_set():
+                    with status_lock:
+                        if finished.is_set():
+                            return
+                        if self._cancel_requested.is_set():
+                            reason = Status.CANCELLED
+                        elif deadline is not None and monotonic() >= deadline:
+                            reason = Status.TIMEOUT
+                        else:
+                            reason = None
+                        if reason is not None:
                             try:
-                                written = os.write(stream.fileno(), input_data[:65536])
-                                input_data = input_data[written:]
-                            except BrokenPipeError:
-                                input_data = b""
-                            if not input_data:
+                                natural_returncode = process.poll()
+                                try:
+                                    os.killpg(process.pid, 0)
+                                except ProcessLookupError:
+                                    natural_returncode = process.wait()
+                                else:
+                                    interruption = reason
+                                    self.terminate(process)
+                                reaped = True
+                            except Exception as exc:
+                                monitor_error = exc
+                            return
+                    delay = 0.05 if deadline is None else min(0.05, max(0, deadline - monotonic()))
+                    finished.wait(delay)
+
+            monitor = Thread(target=monitorInterruption)
+            monitoring = False
+            try:
+                if status_write is not None:
+                    os.close(status_write)
+                monitor.start()
+                monitoring = True
+                with selectors.DefaultSelector() as selector:
+                    for name in ("stdout", "stderr"):
+                        stream = getattr(process, name)
+                        os.set_blocking(stream.fileno(), False)
+                        selector.register(stream, selectors.EVENT_READ, name)
+                    input_data = stdin.encode("utf-8")
+                    if input_data:
+                        os.set_blocking(process.stdin.fileno(), False)
+                        selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+                    else:
+                        process.stdin.close()
+                    while True:
+                        with status_lock:
+                            if monitor_error is not None:
+                                raise monitor_error
+                            returncode = process.poll()
+                            if returncode is not None and interruption is None and error is None:
+                                natural_returncode = returncode
+                            if not selector.get_map() and returncode is not None:
+                                reaped = True
+                                finished.set()
+                                break
+                        for key, _ in selector.select(0.1):
+                            stream, name = key.fileobj, key.data
+                            if name == "stdin":
+                                try:
+                                    written = os.write(stream.fileno(), input_data[:65536])
+                                    input_data = input_data[written:]
+                                except BrokenPipeError:
+                                    input_data = b""
+                                if not input_data:
+                                    selector.unregister(stream)
+                                    stream.close()
+                                continue
+                            chunk = os.read(stream.fileno(), 65536)
+                            if chunk:
+                                output[name].extend(chunk)
+                                pending[name].extend(chunk)
+                            if not chunk:
                                 selector.unregister(stream)
                                 stream.close()
-                            continue
-                        chunk = os.read(stream.fileno(), 65536)
-                        if chunk:
-                            output[name].extend(chunk)
-                            pending[name].extend(chunk)
-                        if not chunk:
-                            selector.unregister(stream)
+                            while b"\n" in pending[name] or (not chunk and pending[name]):
+                                end = pending[name].find(b"\n") + 1
+                                if not end:
+                                    end = len(pending[name])
+                                line = bytes(pending[name][:end]).decode("utf-8", errors="replace")
+                                del pending[name][:end]
+                                if callbacks[name] is not None:
+                                    try:
+                                        callbacks[name](line)
+                                    except Exception as exc:
+                                        recordFailure(exc)
+                                        callbacks = {"stdout": None, "stderr": None}
+                                        with status_lock:
+                                            finished.set()
+                                            if not reaped:
+                                                self.terminate(process)
+                                                reaped = True
+            except Exception as exc:
+                recordFailure(exc)
+            finally:
+                finished.set()
+                if monitoring:
+                    monitor.join()
+                if not reaped:
+                    try:
+                        self.terminate(process)
+                        reaped = True
+                    except Exception as exc:
+                        recordFailure(exc)
+                if status_read is not None:
+                    try:
+                        if natural_returncode is not None:
+                            # Only an exec-confirmed child gets a bwrap exit record.
+                            data = os.read(status_read, 4096)
+                            records = [json.loads(line) for line in data.splitlines()]
+                            codes = [item["exit-code"] for item in records
+                                     if isinstance(item, dict) and "exit-code" in item]
+                            if len(codes) != 1 or type(codes[0]) is not int or codes[0] != natural_returncode:
+                                raise RuntimeError("Bubblewrap did not report a matching command exit via --json-status-fd")
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        recordFailure(exc)
+                    finally:
+                        try:
+                            os.close(status_read)
+                        except OSError as exc:
+                            recordFailure(exc)
+                streams = (process.stdin, process.stdout, process.stderr)
+                for stream in streams:
+                    if stream is not None and not stream.closed:
+                        try:
                             stream.close()
-                        while b"\n" in pending[name] or (not chunk and pending[name]):
-                            end = pending[name].find(b"\n") + 1
-                            if not end:
-                                end = len(pending[name])
-                            line = bytes(pending[name][:end]).decode("utf-8", errors="replace")
-                            del pending[name][:end]
-                            if callbacks[name] is not None:
-                                try:
-                                    callbacks[name](line)
-                                except Exception as exc:
-                                    status, error = "failed", str(exc)
-                                    callbacks = {"stdout": None, "stderr": None}
-                                    deadline = None
-                                    self.terminate(process)
-                process.wait()
-            with self._process_lock:
-                if self._cancel_requested.is_set() and status != "failed":
-                    status = "cancelled"
-            stdout = output["stdout"].decode("utf-8", errors="replace")
-            stderr = output["stderr"].decode("utf-8", errors="replace")
-            if self.cfg.env.mode == "sandbox" and status == "exited" and process.returncode and stderr.startswith("bwrap:"):
-                status, error = "failed", stderr.strip()
-        except Exception as exc:
-            status, error = "failed", str(exc)
-            self.terminate(process)
-            stdout = output["stdout"].decode("utf-8", errors="replace")
-            stderr = output["stderr"].decode("utf-8", errors="replace")
-        except BaseException:
-            self.terminate(process)
-            raise
-        finally:
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream is not None:
-                    stream.close()
-            with self._process_lock:
-                if self._active_process is process:
+                        except Exception as exc:
+                            recordFailure(exc)
+                if reaped and all(stream is None or stream.closed for stream in streams):
                     self._active_process = None
-        return ExecutionResult(status, process.returncode, stdout, stderr, error)
+            stdout = output["stdout"].decode("utf-8", errors="replace")
+            stderr = output["stderr"].decode("utf-8", errors="replace")
+            if error is not None or natural_returncode not in (None, 0):
+                status = Status.FAILED
+            elif interruption is Status.TIMEOUT:
+                status, error = Status.TIMEOUT, "Command timed out"
+            elif interruption is Status.CANCELLED:
+                status = Status.CANCELLED
+            else:
+                status = Status.SUCCEEDED
+            return ExecutionResult(status, process.returncode, stdout, stderr, error)
+
+        if not self._process_lock.acquire(blocking=False):
+            raise RuntimeError("Execution already has an active operation")
+        try:
+            return run()
+        finally:
+            self._process_lock.release()
 
     @staticmethod
     def terminate(process):
@@ -216,20 +339,28 @@ class Execution:
         process.wait()
 
     def cancel(self):
-        with self._process_lock:
-            if self._closed:
-                raise RuntimeError("Execution is closed")
-            self._cancel_requested.set()
-            if self._active_process is not None:
-                self.terminate(self._active_process)
+        if self._closed:
+            raise RuntimeError("Execution is closed")
+        process = self._active_process
+        self._cancel_requested.set()
+        if process is not None:
+            process.wait()
+            if self._active_process is process:
+                # The monitor records the cause before it signals the group.
+                # A reaped leader alone does not mean its group is terminated.
+                self.terminate(process)
 
     def resetCancellation(self):
-        with self._process_lock:
+        if not self._process_lock.acquire(blocking=False):
+            raise RuntimeError("Cannot reset cancellation while execution is active")
+        try:
             if self._closed:
                 raise RuntimeError("Execution is closed")
             if self._active_process is not None:
                 raise RuntimeError("Cannot reset cancellation while a process is active")
             self._cancel_requested.clear()
+        finally:
+            self._process_lock.release()
 
     def cancellationRequested(self):
         return self._cancel_requested.is_set()
@@ -241,10 +372,19 @@ class Execution:
         return self._cancel_requested.wait(timeout)
 
     def close(self):
+        # Use the ownership check also used by threading.Condition.
+        if self._process_lock._is_owned():
+            raise RuntimeError("Cannot close execution from its owning thread")
+        self._closed = True
+        self._cancel_requested.set()
         with self._process_lock:
-            if self._closed and self._active_process is None:
-                return
-            self._closed = True
+            # A concurrent reset may have cleared the request before releasing
+            # the lifecycle lock. No new execute can start after closing.
             self._cancel_requested.set()
-            if self._active_process is not None:
-                self.terminate(self._active_process)
+            process = self._active_process
+            if process is not None:
+                self.terminate(process)
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
+                self._active_process = None

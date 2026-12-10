@@ -12,8 +12,8 @@ from pathlib import Path
 
 from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
-from ...utils.context import Answer, ToolStatus
-from ...utils.result import AgentResultStatus
+from ...utils.context import Answer
+from ...utils.status import Status
 from .serializer import NativeContext, NativeSerializer
 
 
@@ -152,8 +152,6 @@ class NativeHarness(Harness):
         timeout = options.get("requestTimeout", 60)
         allowed = tuple(options.get("allowedTools", ()))
         tools = self.definitions(allowed)
-        pending = []
-        assistant = None
 
         def emit(messages):
             for turn in self.serializer.deserialize(NativeContext(messages)):
@@ -173,17 +171,17 @@ class NativeHarness(Harness):
                     payload["reasoning_effort"] = model.effort
                 process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],
                                             stdin=json.dumps(payload, ensure_ascii=False), timeout=timeout)
-                if process.status == "cancelled":
+                if process.status is Status.CANCELLED:
                     result.markCancelled()
                     return result
-                if process.status == "timed_out":
+                if process.status is Status.TIMEOUT:
                     result.markFailed(f"Model HTTP request timed out after {Decimal(str(timeout)):f} seconds")
                     return result
-                if process.status == "failed":
-                    result.markFailed("Model HTTP worker failed")
-                    return result
-                if process.returncode != 0:
-                    result.markFailed(f"Model HTTP worker exited with code {process.returncode}")
+                if process.status is not Status.SUCCEEDED:
+                    if process.status is Status.FAILED and process.error is None:
+                        result.markFailed(f"Model HTTP worker exited with code {process.returncode}")
+                    else:
+                        result.markFailed("Model HTTP worker failed")
                     return result
                 response = None
                 try:
@@ -216,58 +214,55 @@ class NativeHarness(Harness):
                         emit([message])
                     result.markFailed(f"Model response failed: {error}")
                     return result
-                pending = list(reply["tool_calls"])
+                calls = reply["tool_calls"]
                 assistant = {"role": "assistant", "content": reply["content"] or None}
-                if pending:
-                    assistant["tool_calls"] = [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in pending]
+                if calls:
+                    assistant["tool_calls"] = [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in calls]
                 if reply["reasoning"] is not None:
                     assistant["reasoning_content"] = reply["reasoning"]
                 context.messages.append(assistant)
                 emit([assistant])
-                if not reply["tool_calls"]:
+                if not calls:
                     result.markSucceeded()
                     return result
-                while pending:
-                    call = pending[0]
-                    if call["name"] != "run_command" or call["name"] not in allowed:
-                        status, error = ToolStatus.REJECTED, "tool is not allowed"
-                        response = {"status": "rejected", "error": error}
+                for call in calls:
+                    fatal_error = None
+                    if call["name"] not in self.KNOWN_TOOLS:
+                        status, error = Status.UNSUPPORTED, "unknown tool"
+                        response = {}
+                    elif call["name"] not in allowed:
+                        status, error = Status.REJECTED, "tool is not allowed"
+                        response = {}
                     else:
                         try:
                             values = self.serializer.validateRunCommand(call["arguments"])
                         except ValueError as exc:
-                            status, error = ToolStatus.REJECTED, f"invalid arguments: {exc}"
-                            response = {"status": "rejected", "error": error}
+                            status, error = Status.FAILED, f"invalid arguments: {exc}"
+                            response = {}
                         else:
                             command = execution.execute(values["argv"], stdin=values["input"])
-                            if command.status == "exited":
-                                status, error = ToolStatus.SUCCEEDED, None
-                                response = {"returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
-                            elif command.status == "cancelled":
-                                status, error = ToolStatus.CANCELLED, "command cancelled"
-                                response = {"status": "cancelled", "error": error, "returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
-                            else:
-                                status, error = ToolStatus.FAILED, "command infrastructure failed"
-                                response = {"status": "failed", "error": error, "returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
+                            status, error = command.status, None
+                            response = {"returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
+                            if status is Status.CANCELLED:
+                                error = "command cancelled"
+                            elif status is Status.REJECTED:
+                                error = "command rejected by execution policy"
+                            elif status is Status.TIMEOUT:
+                                fatal_error = error = "command timed out"
+                            elif status is Status.FAILED and command.error is not None:
+                                fatal_error = error = "command infrastructure failed"
+                    if status is not Status.SUCCEEDED:
+                        response.update(status=status.name.lower(), error=error)
                     message = {"role": "tool", "tool_call_id": call["id"],
                                "content": json.dumps(response, ensure_ascii=False)}
                     context.messages.append(message)
-                    pending.pop(0)
                     emit([{"role": "assistant", "content": None,
                            "tool_calls": assistant["tool_calls"]}, message])
-                    if status == ToolStatus.CANCELLED:
+                    if status is Status.CANCELLED:
                         result.markCancelled()
                         return result
-                    if status == ToolStatus.FAILED:
-                        result.markFailed(error)
+                    if fatal_error is not None:
+                        result.markFailed(fatal_error)
                         return result
-        finally:
-            for call in pending:
-                cancelled = result.status == AgentResultStatus.CANCELLED
-                status = ToolStatus.CANCELLED if cancelled else ToolStatus.REJECTED
-                error = "run ended before tool execution"
-                message = {"role": "tool", "tool_call_id": call["id"],
-                           "content": json.dumps({"status": status.value, "error": error})}
-                context.messages.append(message)
-                emit([{"role": "assistant", "content": None,
-                       "tool_calls": assistant["tool_calls"]}, message])
+        except KeyboardInterrupt:
+            return result.markCancelled()

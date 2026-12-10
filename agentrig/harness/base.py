@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING
 from ..exec.execution import Execution
 from ..utils.config import AgentConfig, ModelSpec
 from ..utils.context import AgentContext, TurnContext
-from ..utils.result import AgentResult, AgentResultStatus
+from ..utils.result import AgentResult
+from ..utils.status import Status
 from .serializer import HarnessContext, HarnessSerializer
 
 if TYPE_CHECKING:
@@ -158,7 +159,9 @@ class Harness(ABC):
                 else:
                     result.markRunning()
                     self._run(execution, product, result, on_turn=on_turn)
-                    if result.status not in {AgentResultStatus.SUCCEEDED, AgentResultStatus.FAILED, AgentResultStatus.CANCELLED, AgentResultStatus.UNSUPPORTED}:
+                    if not isinstance(result.status, Status) or result.status not in {
+                        Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.UNSUPPORTED,
+                    }:
                         result.markFailed("Harness execution did not set a terminal status")
             except KeyboardInterrupt:
                 result.markCancelled()

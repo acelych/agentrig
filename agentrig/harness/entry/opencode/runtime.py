@@ -18,7 +18,7 @@ from uuid import uuid4
 from ...base import Harness, HarnessFactory, RequiredPath
 from ....utils.config import ApiFormat, ModelSpec
 from ....utils.context import Answer
-from ....utils.result import AgentResultStatus
+from ....utils.status import Status
 from .serializer import OpenCodeContext, OpenCodeSerializer
 
 
@@ -144,13 +144,13 @@ class OpenCodeHarness(Harness):
 
             probe = execution.execute([program, "--version"], timeout=10, env=env)
             match = OpenCodeHarnessFactory.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
-            if probe.status == "cancelled":
+            if probe.status is Status.CANCELLED:
                 return result.markCancelled()
-            if probe.status == "timed_out":
+            if probe.status is Status.TIMEOUT:
                 return result.markFailed("OpenCode version probe timed out after 10 seconds")
-            if probe.status == "exited" and probe.returncode != 0:
+            if probe.status is Status.FAILED and probe.error is None:
                 return result.markFailed(f"OpenCode version probe exited with code {probe.returncode}")
-            if probe.status != "exited":
+            if probe.status is not Status.SUCCEEDED:
                 return result.markFailed("OpenCode version probe failed")
             if match is None:
                 return result.markFailed("OpenCode version probe returned an unrecognized version (requires >= 1.19.4)")
@@ -158,9 +158,9 @@ class OpenCodeHarness(Harness):
                 detected = ".".join(match.groups())
                 return result.markFailed(f"Incompatible OpenCode version {detected} (requires >= 1.19.4)")
             imported = execution.execute([program, "import", str(filename)], timeout=30, env=env)
-            if imported.status == "cancelled":
+            if imported.status is Status.CANCELLED:
                 return result.markCancelled()
-            if (imported.status != "exited" or imported.returncode != 0
+            if (imported.status is not Status.SUCCEEDED
                     or imported.stdout.strip() != f"Imported session: {context.session_id}"):
                 return result.markFailed("OpenCode session import failed")
             command = [program, "run", "--format", "json", "--thinking", "--dir",
@@ -183,12 +183,13 @@ class OpenCodeHarness(Harness):
                     context.event_error = True
 
             run = execution.execute(command, env=env, on_stdout=receive)
-            if run.status == "cancelled":
+            if run.status is Status.CANCELLED and not context.event_error:
                 return result.markCancelled()
             exported = execution.execute([program, "export", context.session_id], timeout=30, env=env)
-            if exported.status == "cancelled":
+            if (exported.status is Status.CANCELLED and run.status is Status.SUCCEEDED
+                    and not context.event_error):
                 return result.markCancelled()
-            export_error = exported.status != "exited" or exported.returncode != 0
+            export_error = exported.status is not Status.SUCCEEDED
             if not export_error:
                 try:
                     context.readExport(json.loads(exported.stdout))
@@ -202,8 +203,12 @@ class OpenCodeHarness(Harness):
                         if item["info"].get("role") == "assistant"
                         and item["info"]["id"] not in context.existing_ids]
             finish = messages[-1]["info"].get("finish") if messages else None
-            if (run.status != "exited" or run.returncode != 0 or context.event_error
-                    or export_error or finish != "stop"):
+            unfinished_tools = any(
+                part.get("type") == "tool" and part["state"].get("status") in ("pending", "running")
+                for item in messages for part in item["parts"]
+            ) if not export_error and not context.event_error else False
+            if (run.status is not Status.SUCCEEDED or context.event_error
+                    or export_error or finish != "stop" or unfinished_tools):
                 return result.markFailed("OpenCode run or session did not finish successfully")
             return result.markSucceeded()
         finally:
@@ -218,12 +223,13 @@ class OpenCodeHarness(Harness):
             try:
                 emit()
             except (ValueError, TypeError, NotImplementedError) as error:
-                if result.status not in (AgentResultStatus.FAILED, AgentResultStatus.CANCELLED):
+                if result.status is not Status.FAILED:
                     result.markFailed(str(error) or type(error).__name__)
             except KeyboardInterrupt:
-                result.markCancelled()
+                if result.status is not Status.FAILED:
+                    result.markCancelled()
             except BaseException as error:
-                if result.status not in (AgentResultStatus.FAILED, AgentResultStatus.CANCELLED):
+                if result.status is not Status.FAILED:
                     result.markFailed(f"{type(error).__name__}: {error}")
                 if not isinstance(error, Exception):
                     raise

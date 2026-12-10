@@ -14,6 +14,8 @@ from threading import Lock
 from time import time_ns
 from uuid import uuid4
 
+from .status import Status
+
 
 class SystemContext:
     def __init__(self, meta="", tools="", skills=None):
@@ -122,13 +124,6 @@ class ReasoningState(str, Enum):
     UNAVAILABLE = "unavailable"
 
 
-class ToolStatus(str, Enum):
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-    REJECTED = "rejected"
-
-
 class TurnContext(ABC):
     def __init__(self, id=None):
         self.id = uuid4().hex if id is None else id
@@ -160,6 +155,15 @@ class TurnContext(ABC):
             raise ValueError("turn document type does not match target class")
         arguments = dict(value)
         del arguments["type"]
+        if issubclass(target, ToolCall):
+            statuses = {status.name.lower(): status for status in (
+                Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.TIMEOUT,
+                Status.REJECTED, Status.UNSUPPORTED,
+            )}
+            status = arguments.get("status")
+            if not isinstance(status, str) or status not in statuses:
+                raise ValueError("invalid tool status document")
+            arguments["status"] = statuses[status]
         try:
             turn = target(**arguments)
         except TypeError as error:
@@ -241,7 +245,7 @@ class ToolCall(TurnContext, ABC):
     def __init__(self, call_id, status, error, *, id=None):
         super().__init__(id)
         self.call_id = call_id
-        self.status = ToolStatus(status)
+        self.status: Status = status
         self.error = error
 
     @staticmethod
@@ -266,17 +270,21 @@ class ToolCall(TurnContext, ABC):
     @abstractmethod
     def validate(self):
         super().validate()
-        if not isinstance(self.call_id, str) or not self.call_id or not isinstance(self.status, ToolStatus):
-            raise ValueError("invalid tool identity or status")
+        if not isinstance(self.call_id, str) or not self.call_id:
+            raise ValueError("invalid tool identity")
+        if not isinstance(self.status, Status):
+            raise TypeError("tool status must be a Status member")
+        if self.status in (Status.PENDING, Status.RUNNING):
+            raise ValueError("tool status must be terminal")
         if self.error is not None and (not isinstance(self.error, str) or not self.error):
             raise ValueError("invalid tool error")
-        if self.status == ToolStatus.SUCCEEDED and self.error is not None:
+        if self.status is Status.SUCCEEDED and self.error is not None:
             raise ValueError("successful tool cannot have an error")
 
     @abstractmethod
     def toJson(self):
         self.validate()
-        return {"id": self.id, "call_id": self.call_id, "status": self.status.value, "error": self.error}
+        return {"id": self.id, "call_id": self.call_id, "status": self.status.name.lower(), "error": self.error}
 
 class ReadToolCall(ToolCall):
     def __init__(self, call_id, status, path, content, truncated, offset=None, limit=None, error=None, *, id=None):

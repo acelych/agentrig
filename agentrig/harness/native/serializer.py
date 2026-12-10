@@ -8,8 +8,9 @@ from pathlib import Path
 
 from ..serializer import HarnessContext, HarnessSerializer
 from ...utils.context import (
-    Answer, BashToolCall, CustomToolCall, Prompt, Reasoning, ReasoningState, ToolStatus,
+    Answer, BashToolCall, CustomToolCall, Prompt, Reasoning, ReasoningState,
 )
+from ...utils.status import Status
 
 
 class NativeContext(HarnessContext):
@@ -236,7 +237,9 @@ class NativeSerializer(HarnessSerializer):
                 if shlex.join(argv) != turn.command:
                     raise NotImplementedError("Native cannot replay this command losslessly")
                 arguments_payload = {"argv": request["argv"], "input": request["input"]} if request["input"] else {"argv": request["argv"]}
-                response = {"returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr} if turn.status == ToolStatus.SUCCEEDED else {"status": turn.status.value, "error": turn.error, "returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr}
+                response = {"returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr}
+                if turn.status is not Status.SUCCEEDED:
+                    response.update(status=turn.status.name.lower(), error=turn.error)
                 call = {"id": turn.call_id, "type": "function", "function": {"name": "run_command", "arguments": json.dumps(arguments_payload, ensure_ascii=False)}}
                 if last == "assistant" and "tool_calls" not in messages[-1]:
                     messages[-1]["tool_calls"] = [call]
@@ -259,12 +262,24 @@ class NativeSerializer(HarnessSerializer):
                     except ValueError:
                         arguments = raw
                 call = {"id": turn.call_id, "type": "function", "function": {"name": turn.name, "arguments": arguments}}
+                reply = {"role": "tool", "tool_call_id": turn.call_id,
+                         "content": json.dumps(dict(turn.response), ensure_ascii=False, allow_nan=False)}
+                try:
+                    replayed, = self.deserialize(NativeContext([
+                        {"role": "assistant", "tool_calls": [call]}, reply,
+                    ]))
+                except (TypeError, ValueError) as error:
+                    raise NotImplementedError("Native cannot replay this tool response") from error
+                expected = turn.toJson()
+                actual = replayed.toJson()
+                actual["id"] = expected["id"]
+                if actual != expected:
+                    raise NotImplementedError("Native cannot replay this custom tool call losslessly")
                 if last == "assistant" and "tool_calls" not in messages[-1]:
                     messages[-1]["tool_calls"] = [call]
                 else:
                     messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
-                messages.append({"role": "tool", "tool_call_id": turn.call_id,
-                                 "content": json.dumps(dict(turn.response), ensure_ascii=False, allow_nan=False)})
+                messages.append(reply)
                 last = "tool"
             else:
                 raise NotImplementedError(f"Native cannot represent {type(turn).__name__}")
@@ -289,7 +304,10 @@ class NativeSerializer(HarnessSerializer):
                 request = self.parseToolArguments(function["arguments"])
             except ValueError:
                 request = {"_native_raw_arguments": function["arguments"]}
-            status = ToolStatus(response.get("status", "succeeded"))
+            wire_status = response.get("status", "succeeded")
+            status = next((item for item in Status if item.name.lower() == wire_status), None)
+            if status is None or status in (Status.PENDING, Status.RUNNING):
+                raise ValueError("Invalid native tool result status")
             error = response.get("error")
             if function["name"] == "run_command":
                 try:
@@ -300,7 +318,7 @@ class NativeSerializer(HarnessSerializer):
                     allowed = {"status", "error", "returncode", "stdout", "stderr"}
                     if set(response) - allowed:
                         raise ValueError("Unsupported native command result")
-                    if status == ToolStatus.SUCCEEDED and set(response) != {"returncode", "stdout", "stderr"}:
+                    if status is Status.SUCCEEDED and set(response) != {"returncode", "stdout", "stderr"}:
                         raise ValueError("Incomplete native command result")
                     return BashToolCall(call["id"], status, shlex.join(values["argv"]),
                                         response.get("stdout", ""), response.get("stderr", ""),

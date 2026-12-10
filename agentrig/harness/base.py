@@ -67,6 +67,11 @@ class HarnessFactory(ABC):
         return None
 
     @classmethod
+    def canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool:
+        """Check whether the current product options grant command execution."""
+        return False
+
+    @classmethod
     def getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[RequiredPath, ...]:
         return ()
 

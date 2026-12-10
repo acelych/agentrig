@@ -1,8 +1,16 @@
 """Mutable record shared by all participants in one Agent run."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .status import Status
+
+if TYPE_CHECKING:
+    from ..clits import CliToolResult
+
 
 class AgentResult:
     def __init__(self):
@@ -10,6 +18,7 @@ class AgentResult:
         self.text = ""
         self.error = None
         self.artifacts = {}
+        self.cli_tools: dict[str, CliToolResult] = {}
         self.context_id = ""
         self.added_turn_ids = ()
         self.started = False
@@ -40,6 +49,22 @@ class AgentResult:
         if not isinstance(path, (str, Path)):
             raise TypeError("artifact path must be str or Path")
         self.artifacts[name] = Path(path)
+        return self
+
+    def setCliTools(self, results: Mapping[str, CliToolResult]) -> AgentResult:
+        from ..clits import CliToolResult
+
+        if not isinstance(results, Mapping):
+            raise TypeError("CLI tool results must be a mapping")
+        snapshot = dict(results)
+        for name, result in snapshot.items():
+            if not isinstance(name, str):
+                raise TypeError("CLI tool result keys must be strings")
+            if not isinstance(result, CliToolResult):
+                raise TypeError("CLI tool result values must be CliToolResult instances")
+            if not name or name != result.name:
+                raise ValueError("CLI tool result keys must be nonempty and match the result name")
+        self.cli_tools = snapshot
         return self
 
     def markSucceeded(self):

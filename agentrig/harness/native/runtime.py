@@ -84,6 +84,15 @@ class NativeHarnessFactory(HarnessFactory):
         return {"allowedTools": ["run_command"]}
 
     @classmethod
+    def canExecuteCommands(cls, builder) -> bool:
+        tools = builder.harness.options().get("allowedTools", [])
+        return (
+            isinstance(tools, (list, tuple))
+            and all(isinstance(tool, str) and tool in NativeHarness.KNOWN_TOOLS for tool in tools)
+            and NativeHarness.RUN_COMMAND in tools
+        )
+
+    @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):
         executable = Path(sys.executable)
         candidates = [Path(__file__).with_name("transport.py")]

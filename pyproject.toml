@@ -18,7 +18,7 @@ where = ["."]
 include = ["agentrig", "agentrig.*"]
 
 [tool.setuptools.package-data]
-agentrig = ["prompts/*.md"]
+agentrig = ["prompts/*.md", "clits/AGENTRIG_TOOL", "clits/agentrig-cli-tools/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

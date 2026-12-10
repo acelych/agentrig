@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$AGENTRIG_TOOL_PYTHON" -I "$AGENTRIG_TOOL_CLIENT" "$@"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -496,6 +497,25 @@ class OpenCodeHarnessFactory(HarnessFactory):
     @classmethod
     def getHarnessOptions(cls):
         return {"permissions": {"bash": "allow"}}
+
+    @classmethod
+    def canExecuteCommands(cls, builder) -> bool:
+        try:
+            permissions = cls.resolvePermissions(
+                builder.harness.options().get("permissions", "deny"), default_deny=True,
+            )
+        except ValueError:
+            return False
+        if isinstance(permissions, Mapping):
+            # OpenCode uses the last matching rule. Tool patterns support * and ?, not character classes.
+            for tool, rule in reversed(permissions.items()):
+                pattern = tool.removesuffix(" *").replace("[", "[[]")
+                if os.name == "nt":
+                    pattern = pattern.lower()
+                if fnmatchcase("bash", pattern):
+                    return rule == "allow"
+            return False
+        return permissions == "allow"
 
     @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):

@@ -267,7 +267,7 @@ def runRound(agent, context, message: str):
     if cancellation.is_set():
         raise AssertionError(
             f"live round exceeded the {ROUND_TIMEOUT}s test watchdog; "
-            f"status={result.status} error={result.error!r} "
+            f"status={result.status.name.lower()} error={result.error!r} "
             f"events={describeEvents(events)}"
         )
     return result, events

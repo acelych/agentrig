@@ -47,6 +47,7 @@ from agentrig import (  # noqa: E402
     Answer,
     ModelSpec,
     Prompt,
+    Status,
     ToolCall,
 )
 
@@ -190,8 +191,8 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
         "Run the tests and report the exact failure. Do not modify files. "
         f"Remember this token for a later message: {nonce}",
     )
-    assert result1.status == "succeeded", (
-        f"round 1 status={result1.status} error={result1.error!r} "
+    assert result1.status is Status.SUCCEEDED, (
+        f"round 1 status={result1.status.name.lower()} error={result1.error!r} "
         f"events={describeEvents(events1)}"
     )
     assert result1.text.strip(), (
@@ -215,8 +216,8 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
         agent, context,
         "Fix the implementation without changing tests, then run tests.",
     )
-    assert result2.status == "succeeded", (
-        f"round 2 status={result2.status} error={result2.error!r} "
+    assert result2.status is Status.SUCCEEDED, (
+        f"round 2 status={result2.status.name.lower()} error={result2.error!r} "
         f"events={describeEvents(events2)}"
     )
     assert result2.complete is True
@@ -258,8 +259,8 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
         agent, loaded,
         "Return only the token I asked you to remember from my first message.",
     )
-    assert result3.status == "succeeded", (
-        f"round 3 status={result3.status} error={result3.error!r} "
+    assert result3.status is Status.SUCCEEDED, (
+        f"round 3 status={result3.status.name.lower()} error={result3.error!r} "
         f"events={describeEvents(events3)}"
     )
     assert result3.text.strip() == nonce, (

@@ -11,6 +11,7 @@ from agentrig.utils.config import AgentConfig, EnvConfig, HarnessConfig, Provide
 from agentrig.utils.configbuilder import AgentConfigBuilder
 from agentrig.utils.context import AgentContext, Answer
 from agentrig.utils.result import AgentResult
+from agentrig.utils.status import Status
 
 pytestmark = pytest.mark.unit
 
@@ -49,7 +50,7 @@ class ProductHarness(Harness):
                     if on_turn is not None:
                         on_turn(turn)
             except NotImplementedError as error:
-                if result.status not in ("failed", "cancelled"):
+                if result.status not in (Status.FAILED, Status.CANCELLED):
                     result.markFailed(str(error) or type(error).__name__)
         return result
 
@@ -64,19 +65,19 @@ def setup(tmp_path):
     return cfg, Execution(cfg), AgentContext()
 
 
-@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled", "unsupported"])
+@pytest.mark.parametrize("status", [Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.UNSUPPORTED])
 def test_shared_result_and_deserialize_all_terminal_states(setup, status):
     cfg, execution, context = setup
     def action(execution, product, result):
         assert product.workspace == cfg.env.workspace
         product.added.append(Answer("partial"))
         result.appendText("output")
-        if status == "failed":
+        if status is Status.FAILED:
             result.markFailed("failure")
-        elif status == "unsupported":
+        elif status is Status.UNSUPPORTED:
             result.markUnsupported("unsupported")
         else:
-            getattr(result, "mark" + status.capitalize())()
+            getattr(result, "mark" + status.name.capitalize())()
     harness = ProductHarness(cfg, action)
     result = AgentResult()
     turns = []
@@ -87,9 +88,9 @@ def test_shared_result_and_deserialize_all_terminal_states(setup, status):
 
 
 @pytest.mark.parametrize("error,status,propagates", [
-    (ValueError("boom"), "failed", False),
-    (KeyboardInterrupt(), "cancelled", False),
-    (SystemExit("stop"), "failed", True),
+    (ValueError("boom"), Status.FAILED, False),
+    (KeyboardInterrupt(), Status.CANCELLED, False),
+    (SystemExit("stop"), Status.FAILED, True),
 ])
 def test_exception_restores_new_turns(setup, error, status, propagates):
     cfg, execution, context = setup
@@ -112,7 +113,7 @@ def test_exception_restores_new_turns(setup, error, status, propagates):
 def test_missing_terminal_status_is_failure(setup):
     cfg, execution, context = setup
     result = ProductHarness(cfg, lambda *args: None).run(execution, context, AgentResult())
-    assert result.status == "failed" and result.error
+    assert result.status is Status.FAILED and result.error
 
 
 def test_execution_exposes_cancellation_signal(setup):
@@ -137,27 +138,27 @@ def test_unsupported_projection_and_token_usage(setup):
             raise NotImplementedError("cannot represent turn")
     harness.serializer = UnsupportedSerializer()
     result = harness.run(execution, context, AgentResult())
-    assert result.status == "unsupported" and result.error
+    assert result.status is Status.UNSUPPORTED and result.error
 
 
-@pytest.mark.parametrize("initial,expected", [("succeeded", "failed"), ("failed", "failed"), ("cancelled", "cancelled")])
+@pytest.mark.parametrize("initial,expected", [(Status.SUCCEEDED, Status.FAILED), (Status.FAILED, Status.FAILED), (Status.CANCELLED, Status.CANCELLED)])
 def test_uninterpretable_product_output_never_becomes_unsupported(setup, initial, expected):
     cfg, execution, context = setup
     class UnreadableSerializer(ProductSerializer):
         def deserialize(self, source):
             raise NotImplementedError("unrecognized product output")
     def action(execution, product, result):
-        if initial == "failed":
+        if initial is Status.FAILED:
             result.markFailed("original failure")
         else:
-            getattr(result, "mark" + initial.capitalize())()
+            getattr(result, "mark" + initial.name.capitalize())()
     harness = ProductHarness(cfg, action)
     harness.serializer = UnreadableSerializer()
     result = harness.run(execution, context, AgentResult())
     assert result.status == expected
-    if initial == "failed":
+    if initial is Status.FAILED:
         assert result.error == "original failure"
-    if initial == "succeeded":
+    if initial is Status.SUCCEEDED:
         assert result.error
 
 

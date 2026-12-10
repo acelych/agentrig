@@ -19,6 +19,7 @@ CLASS_DECLARATION = re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.MUL
 CLASS_BLOCK_START = re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
 METHOD_LINE = re.compile(r"^([+#-])\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 FIELD_LINE = re.compile(r"^([+#-])?\s*([A-Za-z_][A-Za-z0-9_]*)\b")
+ENUM_VALUE_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([+-]?\d+)\s*$")
 CONSTRUCTOR_DUNDERS = frozenset({"__init__", "__post_init__"})
 
 
@@ -93,6 +94,7 @@ class ClassModelInventory:
                 nonpub_fields: set[str] = set()
                 pub_methods: set[str] = set()
                 nonpub_methods: set[str] = set()
+                enum_values: set[str] = set()
                 for item in node.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         name = item.name
@@ -123,12 +125,20 @@ class ClassModelInventory:
                             if isinstance(target, ast.Name):
                                 attr = target.id
                                 (nonpub_fields if attr.startswith("_") else pub_fields).add(attr)
+                                if bases & {"Enum", "IntEnum"}:
+                                    try:
+                                        value = ast.literal_eval(item.value)
+                                    except (ValueError, TypeError):
+                                        continue
+                                    if type(value) is int:
+                                        enum_values.add(f"{attr}={value}")
                 inventory[node.name] = {
                     "bases": bases,
                     "pub_fields": pub_fields,
                     "nonpub_fields": nonpub_fields,
                     "pub_methods": pub_methods,
                     "nonpub_methods": nonpub_methods,
+                    "enum_values": enum_values,
                 }
         counts = Counter(declarations)
         duplicates = {name for name, count in counts.items() if count > 1}
@@ -150,6 +160,7 @@ class ClassModelInventory:
                         "nonpub_fields": set(),
                         "pub_methods": set(),
                         "nonpub_methods": set(),
+                        "enum_values": set(),
                     },
                 )
             lines = text.splitlines()
@@ -162,11 +173,17 @@ class ClassModelInventory:
                 class_name = start.group(1)
                 entry = inventory[class_name]
                 index += 1
+                is_enum = False
                 while index < len(lines) and not re.match(r"^\s*\}", lines[index]):
                     line = lines[index].strip()
                     index += 1
+                    if line == "<<enumeration>>":
+                        is_enum = True
                     if not line or line.startswith("<<"):
                         continue
+                    if is_enum and (enum_match := ENUM_VALUE_LINE.fullmatch(line)):
+                        member, value = enum_match.groups()
+                        entry["enum_values"].add(f"{member}={int(value)}")
                     method_match = METHOD_LINE.match(line)
                     if method_match:
                         vis, member = method_match.group(1), method_match.group(2)
@@ -235,6 +252,8 @@ class ClassModelInventory:
                 ("nonpub_fields_missing_in_code", nonpub_fields_missing_in_code),
                 ("nonpub_methods_missing_in_model", nonpub_methods_missing_in_model),
                 ("nonpub_methods_missing_in_code", nonpub_methods_missing_in_code),
+                ("enum_values_missing_in_model", sorted(src["enum_values"] - mmd["enum_values"])),
+                ("enum_values_missing_in_code", sorted(mmd["enum_values"] - src["enum_values"])),
             ):
                 if values:
                     parts.append(f"{label}={values}")

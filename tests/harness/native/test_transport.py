@@ -12,6 +12,7 @@ from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
 from agentrig.utils.context import AgentContext, Prompt
 from agentrig.utils.result import AgentResult
+from agentrig.utils.status import Status
 
 pytestmark = pytest.mark.integration
 
@@ -52,7 +53,7 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
         result = harness.run(
             execution, context, AgentResult(), on_turn=context.turns.append,
         )
-        assert result.status == "succeeded" and result.text == "done"
+        assert result.status is Status.SUCCEEDED and result.text == "done"
         assert requests[0][0:3] == ("/v1/chat/completions", "Bearer secret", "agentrig/0.1.0")
         assert requests[0][3]["stream"] is False
         assert requests[0][3]["reasoning_effort"] == "high"
@@ -98,7 +99,7 @@ def test_real_worker_does_not_follow_redirects(tmp_path):
         result = harness.run(
             execution, AgentContext(turns=[Prompt("work")]), AgentResult(),
         )
-        assert result.status == "failed" and result.error
+        assert result.status is Status.FAILED and result.error
         assert requests == [("POST", "/v1/chat/completions", "Bearer secret")]
     finally:
         harness.close()
@@ -147,7 +148,7 @@ def test_real_worker_forwards_provider_custom_headers(tmp_path):
     execution = Execution(cfg)
     try:
         result = harness.run(execution, AgentContext(turns=[Prompt("work")]), AgentResult())
-        assert result.status == "succeeded" and result.text == "ok"
+        assert result.status is Status.SUCCEEDED and result.text == "ok"
         assert requests == [("/v1/chat/completions", "Bearer jwt-secret", "vk-secret", "team-a")]
     finally:
         harness.close()

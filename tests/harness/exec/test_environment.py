@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from agentrig import Status
 from agentrig.exec import Execution
 
 @pytest.mark.integration
@@ -23,7 +24,7 @@ def test_host_environment_is_resident_and_overrides_are_local(tmp_path, monkeypa
     cfg.env.updateEnv({"EXEC_EXTRA": "yes"})
     code = "import os,json; print(json.dumps([os.getcwd(),os.getenv('EXEC_TEST_VALUE'),os.getenv('EXEC_EXTRA')]))"
     result = execution.execute([sys.executable, "-c", code], env={"EXEC_TEST_VALUE": "local"})
-    assert result.status == "exited" and result.returncode == 0
+    assert result.status is Status.SUCCEEDED and result.returncode == 0
     assert json.loads(result.stdout) == [str(tmp_path), "local", "yes"]
     assert snapshot["EXEC_TEST_VALUE"] == "initial"
     assert cfg.env.getEnv()["EXEC_TEST_VALUE"] == "resident"
@@ -59,7 +60,7 @@ def test_sandbox_missing_backend_fails_closed(tmp_path, monkeypatch, config):
     monkeypatch.setattr(shutil, "which", lambda _: None)
     execution = Execution(config(tmp_path, mode="sandbox"))
     result = execution.execute(["anything"])
-    assert result.status == "failed" and result.error
+    assert result.status is Status.FAILED and result.error
     execution.close()
 
 
@@ -68,7 +69,8 @@ def test_sandbox_root_and_system_mounts_rejected(tmp_path, monkeypatch, config):
     monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/bwrap")
     for path in (Path("/"), Path("/proc"), Path("/dev/null")):
         execution = Execution(config(tmp_path, mode="sandbox", paths=((path, False),)))
-        assert execution.execute(["anything"]).status == "failed"
+        result = execution.execute(["anything"])
+        assert result.status is Status.REJECTED and result.returncode is None and result.error
         execution.close()
 
 
@@ -102,8 +104,17 @@ def test_real_sandbox_boundary(tmp_path, config):
         "\nPath('created.txt').write_text('workspace')"
     )
     result = execution.execute([str(executable), "-c", script], timeout=5)
-    assert result.status == "exited" and result.returncode == 0, result.stderr
+    assert result.status is Status.SUCCEEDED and result.returncode == 0, result.stderr
     assert readonly.read_text(encoding="utf-8") == "visible"
     assert hidden.read_text(encoding="utf-8") == "secret"
     assert (tmp_path / "created.txt").read_text(encoding="utf-8") == "workspace"
+
+    backend_failure = execution.execute(["/nonexistent-agentrig-sandbox-command"], timeout=5)
+    assert backend_failure.status is Status.FAILED and backend_failure.returncode == 1
+    assert backend_failure.error
+
+    command_failure = execution.execute([str(executable), "-c",
+        "import sys; print('bwrap: command diagnostic', file=sys.stderr); sys.exit(1)"], timeout=5)
+    assert command_failure.status is Status.FAILED and command_failure.returncode == 1
+    assert command_failure.error is None
     execution.close()

@@ -9,7 +9,7 @@ import pytest
 from agentrig.utils.context import (
     AgentContext, Answer, BashToolCall, CustomToolCall, EditToolCall,
     GrepToolCall, PersistContext, ProjectContext, Prompt, ReadToolCall,
-    Reasoning, ReasoningState, SystemContext, ToolStatus, TurnContext,
+    Reasoning, ReasoningState, Status, SystemContext, TurnContext,
     WriteToolCall, GlobToolCall, WebFetchToolCall, SubagentToolCall,
 )
 
@@ -24,16 +24,16 @@ def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
     context.turns.extend([
         Prompt.fromInput(("work", ["./input.md"], ["skill"])),
         Reasoning(ReasoningState.SUMMARY, "thinking"), Answer("answer"),
-        ReadToolCall("read", ToolStatus.SUCCEEDED, "src/a", "body", False),
-        EditToolCall("edit", ToolStatus.SUCCEEDED, "src/a", 1, "a", "b"),
-        EditToolCall("edit", ToolStatus.SUCCEEDED, "src/a", 2, "c", "d"),
-        GrepToolCall("grep", ToolStatus.SUCCEEDED, "x", [{"line": 1}], False),
-        BashToolCall("bash", ToolStatus.SUCCEEDED, "true", "", "", exit_code=0),
-        CustomToolCall("custom", ToolStatus.FAILED, "product", "tool", {"x": [1]}, {"reason": "bad"}, error="bad"),
-        WriteToolCall("write", "succeeded", "a", "body", True),
-        GlobToolCall("glob", "succeeded", "*.py", matches=["a.py"]),
-        WebFetchToolCall("web", "succeeded", "https://example.test", content="body"),
-        SubagentToolCall("subagent", "succeeded", "worker", "desc", "task"),
+        ReadToolCall("read", Status.SUCCEEDED, "src/a", "body", False),
+        EditToolCall("edit", Status.SUCCEEDED, "src/a", 1, "a", "b"),
+        EditToolCall("edit", Status.SUCCEEDED, "src/a", 2, "c", "d"),
+        GrepToolCall("grep", Status.SUCCEEDED, "x", [{"line": 1}], False),
+        BashToolCall("bash", Status.SUCCEEDED, "true", "", "", exit_code=0),
+        CustomToolCall("custom", Status.FAILED, "product", "tool", {"x": [1]}, {"reason": "bad"}, error="bad"),
+        WriteToolCall("write", Status.SUCCEEDED, "a", "body", True),
+        GlobToolCall("glob", Status.SUCCEEDED, "*.py", matches=["a.py"]),
+        WebFetchToolCall("web", Status.SUCCEEDED, "https://example.test", content="body"),
+        SubagentToolCall("subagent", Status.SUCCEEDED, "worker", "desc", "task"),
     ])
     document = json.loads(json.dumps(context.toJson()))
     restored = AgentContext.fromJson(document)
@@ -80,11 +80,35 @@ def test_strict_documents_and_mutable_list_validation():
 
 def test_tool_validation_and_json_values():
     with pytest.raises(ValueError):
-        EditToolCall("id", "succeeded", "a", 0, "a", "b")
+        EditToolCall("id", Status.SUCCEEDED, "a", 0, "a", "b")
     with pytest.raises(ValueError):
-        CustomToolCall("id", "succeeded", "native", "x", {"bad": object()}, {})
+        CustomToolCall("id", Status.SUCCEEDED, "native", "x", {"bad": object()}, {})
     with pytest.raises(ValueError):
-        ReadToolCall("id", "succeeded", "a", "", False, error="bad")
+        ReadToolCall("id", Status.SUCCEEDED, "a", "", False, error="bad")
+
+
+@pytest.mark.parametrize("status,wire_value", [
+    (Status.SUCCEEDED, "succeeded"), (Status.FAILED, "failed"),
+    (Status.CANCELLED, "cancelled"), (Status.REJECTED, "rejected"),
+    (Status.TIMEOUT, "timeout"), (Status.UNSUPPORTED, "unsupported"),
+])
+def test_tool_status_json_round_trip(status, wire_value):
+    tool = ReadToolCall("read", status, "a", "", False)
+    document = tool.toJson()
+    assert document["status"] == wire_value
+    assert TurnContext.fromJson(document).status is status
+    for invalid in (status.value, False, "pending", "running"):
+        with pytest.raises(ValueError):
+            TurnContext.fromJson({**document, "status": invalid})
+
+
+def test_tool_status_requires_terminal_status_member():
+    for invalid in (0, False, "succeeded"):
+        with pytest.raises(TypeError):
+            ReadToolCall("read", invalid, "a", "", False)
+    for invalid in (Status.PENDING, Status.RUNNING):
+        with pytest.raises(ValueError):
+            ReadToolCall("read", invalid, "a", "", False)
 
 
 def test_context_public_lock_present_and_excluded_from_json():
@@ -112,8 +136,8 @@ def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
         ),
         turns=[
             Prompt.fromInput(("work", ["./input.md"], ["skill"])),
-            GrepToolCall("g1", ToolStatus.SUCCEEDED, "pat", [{"line": 1}], False),
-            CustomToolCall("c1", ToolStatus.SUCCEEDED, "native", "tool", {"nested": [1]}, {"ok": True}),
+            GrepToolCall("g1", Status.SUCCEEDED, "pat", [{"line": 1}], False),
+            CustomToolCall("c1", Status.SUCCEEDED, "native", "tool", {"nested": [1]}, {"ok": True}),
             Answer("done"),
         ],
     )

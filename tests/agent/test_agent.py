@@ -6,7 +6,7 @@ from threading import Event, Thread, get_ident
 
 import pytest
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt, EnvConfigBuilder
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt, EnvConfigBuilder, Status
 import agentrig.agent as agent_module
 from agentrig.harness import Harness, HarnessFactory, HarnessContext, HarnessSerializer
 import agentrig.harness as products
@@ -88,13 +88,13 @@ def test_run_shared_result_and_resident_execution(agent):
     agent.cfg.env.setEnv("TEST_VALUE", "first")
     result = agent.run(context, ("hello", ["relative.txt"]))
     assert result is Product.result
-    assert result.status == "succeeded"
+    assert result.status is Status.SUCCEEDED
     assert result.added_turn_ids == tuple(turn.id for turn in context.turns)
     assert context.turns[0].files == [Path("relative.txt")]
     assert context.turns[1].content == "first"
     agent.cancel()
     second = agent.run(context, "again")
-    assert second.status == "succeeded"
+    assert second.status is Status.SUCCEEDED
     assert second.added_turn_ids == tuple(turn.id for turn in context.turns[2:])
     assert agent.tokenUsage(context) == 7
 
@@ -133,7 +133,7 @@ def test_cancel_during_run_start_is_not_cleared(agent, monkeypatch):
     cancelThread.join(3)
     runThread.join(3)
     assert not cancelThread.is_alive() and not runThread.is_alive()
-    assert results[0].status == "cancelled"
+    assert results[0].status is Status.CANCELLED
 
 
 @pytest.mark.integration
@@ -171,7 +171,7 @@ def test_pre_execution_serialize_failure_does_not_mutate_context(agent, monkeypa
 
     monkeypatch.setattr(agent._harness.serializer, "serialize", unsupported)
     result = agent.run(context, "new prompt")
-    assert result.status == "unsupported"
+    assert result.status is Status.UNSUPPORTED
     assert result.added_turn_ids == ()
     assert context.turns == [existing]
 
@@ -180,7 +180,7 @@ def test_pre_execution_serialize_failure_does_not_mutate_context(agent, monkeypa
 
     monkeypatch.setattr(agent._harness.serializer, "serialize", missing_file)
     failed = agent.run(context, ("fix", ["typo.py"]))
-    assert failed.status == "failed" and failed.error
+    assert failed.status is Status.FAILED and failed.error
     assert failed.added_turn_ids == ()
     assert context.turns == [existing]
 
@@ -190,7 +190,7 @@ def test_pre_execution_serialize_failure_does_not_mutate_context(agent, monkeypa
         raise RuntimeError("network down")
     monkeypatch.setattr(agent._harness, "_run", fail_in_run)
     mid_run_fail = agent.run(context, "after validate")
-    assert mid_run_fail.status == "failed"
+    assert mid_run_fail.status is Status.FAILED
     assert context.turns == [existing]
     assert mid_run_fail.added_turn_ids == ()
 
@@ -218,7 +218,7 @@ def test_invalid_harness_output_does_not_record_prompt(agent, monkeypatch, case)
     monkeypatch.setattr(agent._harness, "run", run)
     result = agent.run(context, prompt)
 
-    assert result.status == "failed"
+    assert result.status is Status.FAILED
     assert result.added_turn_ids == ()
     assert [turn.content for turn in context.turns] == ["old"]
 
@@ -339,7 +339,7 @@ def test_runtime_exception_retains_ordered_turns(agent, monkeypatch):
         raise RuntimeError("failed")
     monkeypatch.setattr(agent._harness, "run", fail)
     result = agent.run(context, "new")
-    assert result.status == "failed"
+    assert result.status is Status.FAILED
     assert result.added_turn_ids == tuple(turn.id for turn in context.turns[1:])
 
 
@@ -350,7 +350,7 @@ def test_public_exports():
     assert all(hasattr(public, name) for name in public.__all__)
     assert {"Harness", "HarnessFactory", "Execution", "ModelConfig"}.isdisjoint(public.__all__)
     assert {"ModelConfig", "ModelEntry", "ProviderEntry", "ResourceRef", "BodyManager", "Entry"}.isdisjoint(utils.__all__)
-    assert {"Agent", "AgentContext", "AgentResult", "AgentConfigBuilder"} <= set(public.__all__)
+    assert {"Agent", "AgentContext", "AgentResult", "AgentConfigBuilder", "Status"} <= set(public.__all__)
     assert {"HarnessFactory", "NativeHarnessFactory", "OpenCodeHarnessFactory"} <= set(products.__all__)
 
 
@@ -385,7 +385,7 @@ def test_stream_yields_live_and_close_cancels_and_drains(agent, monkeypatch):
     assert [turn.content for turn in context.turns] == ["prompt", "live", "drained"]
     assert set(threads) == {caller}
     assert list(stream) == []
-    assert agent.run(context, "again").status == "cancelled"
+    assert agent.run(context, "again").status is Status.CANCELLED
 
 
 @pytest.mark.integration
@@ -411,7 +411,7 @@ def test_async_cancel_waits_for_worker_and_preserves_turns(agent, monkeypatch):
         assert [turn.content for turn in context.turns] == ["prompt", "live", "after cancel"]
         assert [item async for item in stream] == []
         result = await agent.arun(AgentContext(), "again")
-        assert result.status == "cancelled"
+        assert result.status is Status.CANCELLED
     asyncio.run(exercise())
 
 
@@ -446,7 +446,7 @@ def test_cancelled_arun_waits_for_worker_on_event_loop(agent, monkeypatch):
             await task
         assert finished.is_set()
         assert [turn.content for turn in context.turns] == ["prompt", "partial"]
-        assert (await agent.arun(context, "again")).status == "cancelled"
+        assert (await agent.arun(context, "again")).status is Status.CANCELLED
     asyncio.run(exercise())
 
 
@@ -460,7 +460,7 @@ def test_duplicate_emission_fails_without_corrupting_context(agent, monkeypatch)
         result.markSucceeded()
     monkeypatch.setattr(agent._harness, "run", run)
     result = agent.run(context, "prompt")
-    assert result.status == "failed" and result.error
+    assert result.status is Status.FAILED and result.error
     assert [turn.content for turn in context.turns] == ["prompt", "once"]
     assert result.added_turn_ids == tuple(turn.id for turn in context.turns)
 
@@ -476,7 +476,7 @@ def test_worker_base_exception_propagates_after_turns_and_unlock(agent, monkeypa
         agent.run(context, "prompt")
     assert [turn.content for turn in context.turns] == ["prompt", "partial"]
     monkeypatch.undo()
-    assert agent.run(context, "again").status == "succeeded"
+    assert agent.run(context, "again").status is Status.SUCCEEDED
 
 
 @pytest.mark.integration
@@ -493,7 +493,7 @@ def test_result_tracks_only_retained_run_turns(agent, monkeypatch):
     context.turns.append(unrelated)
     result = next(stream)
     assert result.added_turn_ids == (context.turns[0].id,)
-    assert agent.run(AgentContext(), "again").status == "succeeded"
+    assert agent.run(AgentContext(), "again").status is Status.SUCCEEDED
     context.save(agent.cfg.env.home_contexts)
     stream.close()
 
@@ -587,7 +587,7 @@ def test_astream_delivers_on_loop_thread_without_sleep(agent, monkeypatch):
         context.turns = Turns()
         items = [item async for item in agent.astream(context, "prompt")]
         assert items[0].content == "event"
-        assert items[-1].status == "succeeded"
+        assert items[-1].status is Status.SUCCEEDED
         assert items[-1].added_turn_ids == tuple(turn.id for turn in context.turns)
         assert set(appendThreads) == {caller}
         assert workerThreads and workerThreads[0] != caller
@@ -616,10 +616,10 @@ def test_astream_terminal_joins_worker_and_releases_operation(agent, monkeypatch
         stream = agent.astream(context, "prompt")
         assert (await anext(stream)).content == ""
         result = await anext(stream)
-        assert result.status == "succeeded"
+        assert result.status is Status.SUCCEEDED
         assert joined.is_set()
         assert caller not in joinThreads
-        assert (await agent.arun(AgentContext(), "again")).status == "succeeded"
+        assert (await agent.arun(AgentContext(), "again")).status is Status.SUCCEEDED
         context.save(agent.cfg.env.home_contexts)
         await stream.aclose()
 
@@ -654,7 +654,7 @@ def test_astream_base_exception_joins_worker_before_unlock(agent, monkeypatch):
         assert caller not in joinThreads
         assert [turn.content for turn in context.turns] == ["prompt", "partial"]
         monkeypatch.setattr(agent._harness, "run", original)
-        assert (await agent.arun(context, "again")).status == "succeeded"
+        assert (await agent.arun(context, "again")).status is Status.SUCCEEDED
 
     asyncio.run(exercise())
 
@@ -708,12 +708,12 @@ def test_concurrent_agents_cannot_share_context_across_execution_modes(agent_pai
         with pytest.raises(RuntimeError):
             context.fork()
         # Rejected acquisition must not leak agent_b's run lock.
-        assert agent_b.run(AgentContext(), "independent").status == "succeeded"
+        assert agent_b.run(AgentContext(), "independent").status is Status.SUCCEEDED
     finally:
         release.set()
         worker.join(3)
-    assert results[0].status == "succeeded"
-    assert agent_b.run(context, "after-run").status == "succeeded"
+    assert results[0].status is Status.SUCCEEDED
+    assert agent_b.run(context, "after-run").status is Status.SUCCEEDED
 
     # 2. Sync stream holds context.lock until AgentResult is yielded.
     def live_run(execution, candidate, result, on_turn=None):
@@ -726,9 +726,9 @@ def test_concurrent_agents_cannot_share_context_across_execution_modes(agent_pai
     with pytest.raises(RuntimeError):
         agent_b.run(context, "during-stream")
     final = next(stream)
-    assert final.status == "succeeded"
+    assert final.status is Status.SUCCEEDED
     stream.close()
-    assert agent_b.run(context, "after-stream").status == "succeeded"
+    assert agent_b.run(context, "after-stream").status is Status.SUCCEEDED
 
     # 3. Async arun & astream hold context.lock; concurrent second agent fails immediately.
     started.clear()
@@ -746,17 +746,17 @@ def test_concurrent_agents_cannot_share_context_across_execution_modes(agent_pai
                 await anext(agent_b.astream(context, "astream-b"))
         finally:
             release.set()
-        assert (await task).status == "succeeded"
-        assert (await agent_b.arun(context, "after-arun")).status == "succeeded"
+        assert (await task).status is Status.SUCCEEDED
+        assert (await agent_b.arun(context, "after-arun")).status is Status.SUCCEEDED
 
         monkeypatch.setattr(agent_a._harness, "run", live_run)
         astream = agent_a.astream(context, "astream-a")
         assert (await anext(astream)).content == "step"
         with pytest.raises(RuntimeError):
             await anext(agent_b.astream(context, "during-astream"))
-        assert (await anext(astream)).status == "succeeded"
+        assert (await anext(astream)).status is Status.SUCCEEDED
         await astream.aclose()
-        assert (await agent_b.arun(context, "after-astream")).status == "succeeded"
+        assert (await agent_b.arun(context, "after-astream")).status is Status.SUCCEEDED
 
     asyncio.run(exercise_async())
 
@@ -775,9 +775,9 @@ def test_external_context_lock_blocks_agent_without_leaking_agent_lock(agent_pai
             asyncio.run(agent_a.arun(context, "blocked-arun"))
         with pytest.raises(RuntimeError):
             asyncio.run(anext(agent_a.astream(context, "blocked-astream")))
-        assert agent_a.run(AgentContext(), "other-context").status == "succeeded"
+        assert agent_a.run(AgentContext(), "other-context").status is Status.SUCCEEDED
 
-    assert agent_a.run(context, "unblocked").status == "succeeded"
+    assert agent_a.run(context, "unblocked").status is Status.SUCCEEDED
 
 
 @pytest.mark.unit
@@ -790,10 +790,10 @@ def test_context_lock_released_after_all_exit_paths(agent_pair, monkeypatch):
     def assert_context_usable(label):
         forked = context.fork()
         assert forked.id != context.id
-        assert agent_b.run(context, f"handoff-{label}").status == "succeeded"
+        assert agent_b.run(context, f"handoff-{label}").status is Status.SUCCEEDED
 
     # 1. Normal completion.
-    assert agent_a.run(context, "normal").status == "succeeded"
+    assert agent_a.run(context, "normal").status is Status.SUCCEEDED
     assert_context_usable("normal")
 
     # 2. Pre-run validation failure (duplicate prompt.id and invalid turns).
@@ -813,7 +813,7 @@ def test_context_lock_released_after_all_exit_paths(agent_pair, monkeypatch):
         raise NotImplementedError("unsupported")
 
     monkeypatch.setattr(agent_a._harness.serializer, "serialize", unsupported)
-    assert agent_a.run(context, "unsupported").status == "unsupported"
+    assert agent_a.run(context, "unsupported").status is Status.UNSUPPORTED
     monkeypatch.setattr(agent_a._harness.serializer, "serialize", original_serialize)
     assert_context_usable("unsupported")
 
@@ -822,7 +822,7 @@ def test_context_lock_released_after_all_exit_paths(agent_pair, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(agent_a._harness, "run", fail_runtime)
-    assert agent_a.run(context, "runtime-error").status == "failed"
+    assert agent_a.run(context, "runtime-error").status is Status.FAILED
     assert_context_usable("runtime-error")
 
     def fail_fatal(execution, candidate, result, on_turn=None):
@@ -849,7 +849,7 @@ def test_context_lock_released_after_all_exit_paths(agent_pair, monkeypatch):
     assert started.wait(3)
     agent_a.cancel()
     worker.join(3)
-    assert results[0].status == "cancelled"
+    assert results[0].status is Status.CANCELLED
     assert_context_usable("cancelled")
 
     # 6. Early close of sync stream via closing().
@@ -876,7 +876,7 @@ def test_context_lock_released_after_all_exit_paths(agent_pair, monkeypatch):
                 break
         forked = context.fork()
         assert forked.id != context.id
-        assert (await agent_b.arun(context, "after-aclose")).status == "succeeded"
+        assert (await agent_b.arun(context, "after-aclose")).status is Status.SUCCEEDED
 
         started.clear()
         cancelled.clear()
@@ -889,7 +889,7 @@ def test_context_lock_released_after_all_exit_paths(agent_pair, monkeypatch):
             await task
         forked2 = context.fork()
         assert forked2.id != context.id
-        assert (await agent_b.arun(context, "after-task-cancel")).status == "succeeded"
+        assert (await agent_b.arun(context, "after-task-cancel")).status is Status.SUCCEEDED
 
     asyncio.run(exercise_async_exits())
     monkeypatch.setattr(agent_a._harness, "run", original_run)

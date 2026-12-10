@@ -4,11 +4,11 @@ from contextlib import aclosing
 import os
 import signal
 import sys
-from threading import Event, get_ident
+from threading import Event, Thread, get_ident
 
 import pytest
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Status
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer
 import agentrig.harness as products
 
@@ -116,6 +116,58 @@ class ImmediateDuplicateFactory(ProcessFactory):
         return ImmediateDuplicateHarness(config, ProcessSerializer())
 
 
+@pytest.mark.integration
+def test_execution_callback_cannot_deadlock_concurrent_agent_close(monkeypatch):
+    monkeypatch.setattr(products, "ProcessFactory", ProcessFactory, raising=False)
+    monkeypatch.setattr(products, "__all__", [*products.__all__, "ProcessFactory"])
+    agent = Agent(AgentConfigBuilder().harness.name(ProcessFactory.name))
+    execution, workspace = agent.exe, agent.cfg.env.workspace
+    callback_entered, allow_callback_close = Event(), Event()
+    callback_errors, close_errors, outcomes = [], [], []
+
+    def on_output(_):
+        callback_entered.set()
+        assert allow_callback_close.wait(5)
+        try:
+            agent.close()
+        except Exception as error:
+            callback_errors.append(error)
+
+    def execute():
+        outcomes.append(execution.execute(
+            [sys.executable, "-u", "-c", "import time; print(1); time.sleep(30)"],
+            on_stdout=on_output,
+        ))
+
+    def close():
+        try:
+            agent.close()
+        except Exception as error:
+            close_errors.append(error)
+
+    worker = Thread(target=execute, daemon=True)
+    closer = Thread(target=close, daemon=True)
+    worker.start()
+    try:
+        assert callback_entered.wait(5)
+        closer.start()
+        assert execution.waitForCancellation(timeout=5)
+        assert closer.is_alive() and workspace.is_dir()
+    finally:
+        allow_callback_close.set()
+        worker.join(5)
+        if closer.ident is not None:
+            closer.join(5)
+        elif not worker.is_alive():
+            agent.close()
+
+    assert not worker.is_alive() and not closer.is_alive()
+    assert len(callback_errors) == 1 and isinstance(callback_errors[0], RuntimeError)
+    assert not close_errors and not workspace.exists()
+    assert len(outcomes) == 1 and outcomes[0].status is Status.CANCELLED
+    agent.close()
+
+
 @pytest.mark.unit
 def test_duplicate_turn_waits_for_cleanup_before_result(tmp_path, monkeypatch):
     monkeypatch.setattr(products, "ImmediateDuplicateFactory", ImmediateDuplicateFactory, raising=False)
@@ -151,7 +203,7 @@ def test_duplicate_turn_waits_for_cleanup_before_result(tmp_path, monkeypatch):
             agent.close()
         release.set()
         result = await asyncio.wait_for(task, 5)
-        assert result.status == "failed" and result.error
+        assert result.status is Status.FAILED and result.error
 
     try:
         asyncio.run(exercise())
@@ -229,7 +281,7 @@ def test_async_cleanup_releases_locks_when_turn_append_fails(tmp_path, monkeypat
             await asyncio.wait_for(task, 5)
         context.turns = []
         monkeypatch.setattr(harness, "_run", lambda execution, product, result, on_turn=None: result.markSucceeded())
-        assert (await agent.arun(context, "again")).status == "succeeded"
+        assert (await agent.arun(context, "again")).status is Status.SUCCEEDED
 
     try:
         asyncio.run(exercise())
@@ -293,7 +345,7 @@ def test_real_process_async_cleanup(tmp_path, monkeypatch, scenario):
             else:
                 result = await asyncio.wait_for(task, 5)
                 if scenario == "duplicate":
-                    assert result.status == "failed" and result.error
+                    assert result.status is Status.FAILED and result.error
             ticks.append(loop.time())
             assert max(b - a for a, b in zip(ticks, ticks[1:])) < 0.3
             assert harness.outcome.returncode == -signal.SIGKILL
@@ -303,7 +355,7 @@ def test_real_process_async_cleanup(tmp_path, monkeypatch, scenario):
             assert harness.result.added_turn_ids == tuple(turn.id for turn in context.turns)
             assert set(append_threads) == {get_ident()}
             harness.quick = True
-            assert (await agent.arun(context, "again")).status == "succeeded"
+            assert (await agent.arun(context, "again")).status is Status.SUCCEEDED
         finally:
             if harness.pid is not None:
                 try:

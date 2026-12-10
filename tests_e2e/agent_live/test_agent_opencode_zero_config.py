@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from support import assertCleanImport, assertLastAssistant, preflight, runRound  # noqa: E402
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext  # noqa: E402
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Status  # noqa: E402
 
 
 pytestmark = [pytest.mark.e2e, pytest.mark.real_model]
@@ -42,7 +42,7 @@ def test_agent_opencode_zero_config(tmp_path):
         context = AgentContext()
         result, _ = runRound(agent, context, "Reply with exactly PONG and nothing else.")
 
-        assert result.status == "succeeded", result.error
+        assert result.status is Status.SUCCEEDED, result.error
         assert "PONG" in result.text
         assertLastAssistant(context, result, "zero config")
     finally:

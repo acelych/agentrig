@@ -6,9 +6,10 @@ import pytest
 
 from agentrig.harness.native import NativeSerializer
 from agentrig.utils.context import (
-    AgentContext, Answer, BashToolCall, PersistContext, Prompt, Reasoning,
-    ReasoningState, SystemContext, ToolStatus,
+    AgentContext, Answer, BashToolCall, CustomToolCall, PersistContext, Prompt, Reasoning,
+    ReasoningState, SystemContext,
 )
+from agentrig.utils.status import Status
 
 pytestmark = pytest.mark.unit
 
@@ -45,13 +46,13 @@ def test_stateless_translation_and_command_replay(tmp_path):
     assert [type(t) for t in first] == [Reasoning, Answer]
     assert [type(t) for t in serializer.deserialize(native)] == [Reasoning, Answer]
     native.messages.append({"role": "tool", "tool_call_id": "c", "content": json.dumps(
-        {"returncode": 3, "stdout": "out", "stderr": "err"})})
+        {"status": "failed", "error": None, "returncode": 3, "stdout": "out", "stderr": "err"})})
     translated = serializer.deserialize(native)
     assert [type(turn) for turn in translated] == [Reasoning, Answer, BashToolCall]
     tool = translated[-1]
     assert isinstance(tool, BashToolCall)
     assert (tool.command, tool.input, tool.exit_code, tool.stdout, tool.stderr, tool.status) == (
-        "printf 'a b'", "data", 3, "out", "err", ToolStatus.SUCCEEDED)
+        "printf 'a b'", "data", 3, "out", "err", Status.FAILED)
     assert len(context.turns) == 1
     replay = serializer.serialize(AgentContext(turns=[Prompt("work"), *first, tool]), tmp_path)
     assert json.loads(replay.messages[2]["tool_calls"][0]["function"]["arguments"]) == {
@@ -111,9 +112,35 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
     assert json.loads(replayed_native.messages[2]["tool_calls"][0]["function"]["arguments"]) == {"argv": ["ls", "-la"]}
 
     # Empty string input="" is treated equivalently to no stdin by OpenCode, while non-empty input/stderr still fail-close.
-    empty_in = BashToolCall("c3", ToolStatus.SUCCEEDED, "pwd", "/tmp\n", "", input="", exit_code=0)
+    empty_in = BashToolCall("c3", Status.SUCCEEDED, "pwd", "/tmp\n", "", input="", exit_code=0)
     assert opencode.serialize(AgentContext(turns=[Prompt("go"), empty_in]), tmp_path) is not None
     with pytest.raises(NotImplementedError):
-        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c4", ToolStatus.SUCCEEDED, "cat", "hi", "", input="hi", exit_code=0)]), tmp_path)
+        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c4", Status.SUCCEEDED, "cat", "hi", "", input="hi", exit_code=0)]), tmp_path)
     with pytest.raises(NotImplementedError):
-        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c5", ToolStatus.SUCCEEDED, "cmd", "", "err", input=None, exit_code=1)]), tmp_path)
+        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c5", Status.FAILED, "cmd", "", "err", input=None, exit_code=1)]), tmp_path)
+
+
+@pytest.mark.parametrize("status", [
+    Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.TIMEOUT, Status.REJECTED, Status.UNSUPPORTED,
+])
+def test_native_terminal_status_roundtrip(tmp_path, status):
+    serializer = NativeSerializer()
+    turn = BashToolCall("c", status, "pwd", "", "", exit_code=0 if status is Status.SUCCEEDED else None)
+    source = serializer.serialize(AgentContext(turns=[Prompt("go"), turn]), tmp_path)
+    restored, = serializer.deserialize(source)
+    assert restored.status is status
+
+
+def test_native_custom_response_roundtrip_preserves_original_payload(tmp_path):
+    serializer = NativeSerializer()
+    turn = CustomToolCall(
+        "c", Status.FAILED, "native", "run_command", {"_native_raw_arguments": "{"},
+        {"status": "failed", "details": {"offset": 1}},
+    )
+    source = serializer.serialize(AgentContext(turns=[Prompt("go"), turn]), tmp_path)
+    restored, = serializer.deserialize(source)
+
+    assert isinstance(restored, CustomToolCall)
+    assert (restored.call_id, restored.status, restored.error) == (turn.call_id, turn.status, turn.error)
+    assert restored.request == turn.request
+    assert restored.response == turn.response

@@ -25,6 +25,10 @@ classDiagram
         -_startStream(context, prompt, notify=None, requestCancel=None) Tuple
     }
     namespace Utils {
+        class Json {
+            <<stateless mediator>>
+            +loads(text, *, jsonc=False) JsonValue$
+        }
         class Status {
             <<enumeration>>
             SUCCEEDED = 0
@@ -479,6 +483,7 @@ classDiagram
     AgentResult --> Status : status
     AgentResult o-- "0..*" CliToolResult : cli_tools
     CliTool ..> AgentResult : fetch(result)
+    CliTool ..> Json : 严格解析 IPC 帧与提交内容
     CliTool o-- "0..1" CliToolResult : 当前轮记录
     CliToolResult --> Status : status
     AgentConfig *-- EnvConfig : env
@@ -496,6 +501,7 @@ classDiagram
     ProviderConfigBuilder *-- "0..*" ProviderSpec : providers
     ProviderConfigBuilder *-- "0..1" ModelSpec : model
     AgentConfigBuilder ..> AgentConfig : 构建并移交唯一运行配置
+    AgentConfigBuilder ..> Json : 严格解析配置文件文本
     AgentConfigBuilder ..> HarnessFactory : 从 harness.__all__ 解析／校验
     ProviderConfigBuilder ..> ModelSpec : provider 发现／验证
     HarnessFactory ..> AgentConfig : createHarness(config)
@@ -536,6 +542,7 @@ classDiagram
     HarnessSerializer ..> TurnContext : deserialize 译出
     HarnessSerializer ..> HarnessContext : creates／consumes
     OpenCodeHarnessFactory --|> HarnessFactory
+    OpenCodeHarnessFactory ..> Json : 默认导入显式启用 JSONC
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates
     OpenCodeHarnessFactory ..> OpenCodeSerializer : creates
     OpenCodeSerializer ..> OpenCodeContext : creates
@@ -544,6 +551,7 @@ classDiagram
     NativeHarnessFactory ..> NativeHarness : creates
     NativeHarnessFactory ..> NativeSerializer : creates
     NativeSerializer ..> NativeContext : creates
+    NativeSerializer ..> Json : 严格解析原生协议文本
     NativeHarness ..> NativeContext : executes
     Execution --> AgentConfig : cfg
     Execution ..> ExecutionResult : «create»

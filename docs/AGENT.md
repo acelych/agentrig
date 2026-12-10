@@ -174,7 +174,7 @@ agentrig/
       SKILL.md
   utils/config.py     # AgentConfig、HarnessConfig、ProviderConfig 与 ModelSpec 等值
   utils/configbuilder.py  # AgentConfigBuilder、ProviderConfigBuilder、持久化及嵌套 Builder
-  utils/misc.py       # 公共 Status 枚举与 JsonValue 类型别名
+  utils/misc.py       # 公共 Status 枚举、JsonValue 类型别名与无状态 Json 文本解析
   utils/              # AgentConfig、AgentContext、AgentResult 等通用值与上下文契约
   harness/            # 抽象工厂、抽象产品、公开 Factory 出口与具体产品族
   exec/               # Execution、ExecutionResult 及系统执行机制
@@ -508,7 +508,9 @@ AgentConfigBuilder 组合三个子 Builder。EnvConfigBuilder 的公开类常量
 - `builder.save(path)`：原子保存实例蓝图；env 仅含 workspace／paths／env_vals／mode，不含 HOME 系列。
 - `AgentConfigBuilder.load(path) -> AgentConfigBuilder`：从调用方显式指定的文件路径 `path`（必填 `str | Path`，非空，拒绝符号链接与目录）读取并严格解析 Builder 蓝图 JSON（拒绝重复键、非标准 JSON 常量、未知或缺失顶层键及非法字段类型），无损恢复含全部静态字段（`env`、`harness`、`provider`、`model`）的 `AgentConfigBuilder`。
 
-`AgentConfigBuilder.parseJsonFile(path)` 是公开静态严格 JSON 入口，负责普通文件检查、UTF-8 读取、重复键与非标准常量拒绝；`writeJsonFile(path, value)` 以 UTF-8、0600 权限和单文件原子替换写入 JSON。`readHomeConfig()`／`writeHomeConfig()` 唯一拥有 `HOME/config.json` 的 schema 与持久化，`default()` 委托 `readHomeConfig()`；`scripts/config.py` 只编辑 Builder 并调用这些入口，不自行拼装或原子写入 HOME 配置。`getProviderList()` 只解析 HOME 文件的顶层字段与 `provider_config`，不解析 `default_*` 的值。两类配置中的 provider 数组均直接通过 `ProviderSpec.fromJson()`／`toJson()` 往返，不设置集合解析 helper。
+`agentrig.utils.misc.Json` 是无字段、无需关闭的文本解析媒介。静态方法 `Json.loads(text, *, jsonc=False) -> JsonValue` 接受 `str`，返回任意合法 JSON 值，非法文本抛出 `ValueError`，非字符串输入抛出 `TypeError`。两种模式均拒绝任意层级的重复键、`NaN`、`Infinity`、`-Infinity` 和浮点转换后溢出为非有限数的值。仅显式启用 `jsonc=True` 时才接受字符串外的 `//` 行注释、`/* ... */` 块注释与非空对象或数组的尾逗号；注释属于空白，不得拼接 token。字符串仍按标准 JSON 解码，其内容不受 JSONC 处理影响。文件 I/O、顶层类型约束和领域校验归调用者。`Json` 不负责配置合并、路径检查、原子持久化或产品协议解释；Builder 与 Harness 均直接依赖此公共媒介，彼此不为复用解析算法而相互依赖。
+
+`AgentConfigBuilder.parseJsonFile(path)` 是公开静态严格 JSON 文件入口，负责普通文件检查、UTF-8 读取，再调用 `Json.loads`；`writeJsonFile(path, value)` 以 UTF-8、0600 权限和单文件原子替换写入 JSON。`readHomeConfig()`／`writeHomeConfig()` 唯一拥有 `HOME/config.json` 的 schema 与持久化，`default()` 委托 `readHomeConfig()`；`scripts/config.py` 只编辑 Builder 并调用这些入口，不自行拼装或原子写入 HOME 配置。`getProviderList()` 只解析 HOME 文件的顶层字段与 `provider_config`，不解析 `default_*` 的值。两类配置中的 provider 数组均直接通过 `ProviderSpec.fromJson()`／`toJson()` 往返，不设置集合解析 helper。
 
 `save(path)` 只校验蓝图结构；完整产品校验由 validate/build 完成。`HOME_CACHE` 可承载可重建提示和产品临时材料，内容不参与配置裁决；build 独占创建 owned 产品目录，产品在运行前重建被外部删除的 owned 目录，并在 finally 清理本次材料。
 
@@ -535,6 +537,8 @@ HarnessFactory 的 `getProvidedModelList() -> tuple[ModelSpec, ...]` 是无实�
   - `CliToolResult(name)` 从非空 `name: str`、`status = Status.PENDING`、`calls = 0`、`answers: list[JsonValue] = []`、`errors: list[str] = []` 开始；每个实例独立分配列表，无 `toJson()`。
   - 服务线程直接更新 `calls`、`answers`、`errors` 和服务结论，起停与清理重试直接更新同一记录；不提供逐项包装方法。识别已受理的 `reply` 后、校验 payload 前计数，查询不计数；`hookReply` 正常返回即记录原始答案，回显和传输失败不抹去受理事实。客户端本地拒绝或服务关闭前尚未受理的提交不计数。
   - 非阻塞取消返回当前记录，不承诺内容已停止变化；默认 `stop()` 返回前等待线程退出。调用方等待收尾后再编辑记录，库不与调用方并发修改。新轮不改写旧轮；显式清理重试可以更新旧轮的状态和清理诊断，但不清除提交时发生的业务拒收。普通记录类只构造独立且有效的初始记录，不增加状态机包装接口。
+
+CliTool 服务端用 `Json.loads` 严格解析 IPC 帧文本和提交的 JSON 文本，仍自行校验帧结构、Schema 和回调结果。独立薄客户端维持原有本地检查和转发协议。
 
 **按轮起停边界：**
 
@@ -781,7 +785,7 @@ OpenCodeSerializer 以 `cfg.env.workspace` 投影上下文。sandbox 下 Factory
 
 V1 permissions 为 allow／deny 字符串或原生对象（1.19.4 CLI 不接受 V2 action/resource/effect 数组）。**本包为纯非交互执行环境：OpenCode `default()` 将导入的本机权限规则中的所有 `"ask"`（包括嵌套命令／路径规则）转换为 `"allow"`；没有本机权限声明时采用 OpenCode 的允许默认值。导入结果强制将 `question` 设为 `"deny"`。运行使用原生 `run --auto` 自动应答主会话及本轮新建子会话中剩余的审批请求，不等待人类操作。** 调用方随后直接配置的 `"ask"` 仍在 `validate()` 拒绝。未经过默认导入且未提供 `permissions` 的 Builder 仍采用 `"deny"`；映射仅在缺少 `*` 时前置 `{"*": "deny"}` 兜底，显式规则顺序保持不变。运行投影将最终生效的 `question` 权限置为 `"deny"`，写入顶层和所选 agent，并将拒绝规则及其后续允许例外写入原生会话，防止宿主规则重新打开已禁止的操作；`question` 拒绝始终最后生效。配置校验检查结构；运行检查核验版本、权限与环境。模型服务自身请求超时由原生配置处理，本接入不自动重试。
 
-默认导入读取本机全局 JSON／JSONC 文件及显式 `OPENCODE_CONFIG`，支持注释与尾逗号；文件发现、解析、顶层对象检查、配置合并及权限解释由 OpenCodeHarnessFactory 负责。不承诺静态复现 OpenCode 的项目、托管配置及变量／文件引用解析。OpenCode 1.19.4 新建 `task` 子会话继承父会话的拒绝规则与 `external_directory` 规则，普通允许例外不保证继承；可能因此比主会话更受限。历史中的旧 `task_id` 不构成跨运行恢复保证：产品复用旧子会话时不会重新应用本轮权限，也不保证纳入本轮 `--auto` 的审批跟踪范围。
+默认导入读取本机全局 JSON／JSONC 文件及显式 `OPENCODE_CONFIG`，对这些配置来源显式调用 `Json.loads(text, jsonc=True)`；文件发现、顶层对象检查、配置合并及权限解释仍由 OpenCodeHarnessFactory 负责。不承诺静态复现 OpenCode 的项目、托管配置及变量／文件引用解析。OpenCode 1.19.4 新建 `task` 子会话继承父会话的拒绝规则与 `external_directory` 规则，普通允许例外不保证继承；可能因此比主会话更受限。历史中的旧 `task_id` 不构成跨运行恢复保证：产品复用旧子会话时不会重新应用本轮权限，也不保证纳入本轮 `--auto` 的审批跟踪范围。
 
 具体产品接受显式设置、路径、资源和环境；下游应用把自身配置转换后写入 Builder，产品选择由 Builder 解析 Factory。OpenCode 版本限定的调查材料见 `docs/research/`。
 
@@ -806,7 +810,7 @@ Native 的有界 HTTP worker 和 OpenCode 的版本探测在超时或非零退�
 
 模型请求只支持非流式 OpenAI-compatible chat completions。NativeSerializer 从 AgentContext 生成 NativeContext，其唯一字段 `messages` 是可发包的 API-format 投影；它不保存 AgentContext 影子、边界或消费游标。NativeHarness 在单次运行内维护请求 messages，并把每次响应所需的原生消息交给 NativeSerializer 反投影。响应缺少完整 choice、合法 finish reason 或工具调用结构时直接失败，不自动重试；推理字段同时兼容 `reasoning_content` 与 `reasoning`，非空 `refusal` 明确按模型拒答失败（保留拒答说明），非空旧版 `function_call` 明确报不支持字段，其余无害扩展元数据（如 `annotations`、`provider_specific_fields`、`tool_calls[].index` 等）宽容忽略。无 tool_calls 的最终响应必须有非空白 content；带一个或多个合法 tool calls 的中间轮 content=None 合法，工具结果按请求顺序进入后续请求并作为完整 ToolCall 译出。
 
-协议失败仍返回 failed；响应中可独立验证的 assistant 推理和文本会被译出并保留，格式错误或无法验证的工具调用绝不执行。
+`NativeSerializer.parseStrictJson(text)` 委托 `Json.loads`；工具参数的对象约束、响应结构校验及错误处理仍由 Native 产品负责。协议失败仍返回 failed；响应中可独立验证的 assistant 推理和文本会被译出并保留，格式错误或无法验证的工具调用绝不执行。
 
 HTTP 传输模块为 `agentrig/harness/native/transport.py`，只使用标准库，由常驻 `agent.exe` 作为 `python -I` 子进程启动；请求数据经 stdin 传入，stdout 只返回一个 JSON 结果，HTTP 错误不回显响应体或认证头。模型请求和 `run_command` 始终通过同一个 Execution 执行：sandbox 按 `cfg.env.paths` 原路径白名单实施隔离（不做虚拟映射），host 用于显式选择的可信本地开发，不提供隔离。
 

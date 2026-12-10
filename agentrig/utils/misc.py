@@ -1,8 +1,11 @@
-"""Shared execution status and JSON text parsing."""
+"""Shared execution status and JSON text and file operations."""
 
 import json
 import math
+import os
+import tempfile
 from enum import IntEnum
+from pathlib import Path
 from typing import TypeAlias
 
 
@@ -23,10 +26,11 @@ JsonValue: TypeAlias = (
 
 
 class Json:
-    """Decode a complete JSON value, with optional JSONC syntax."""
+    """Decode strict JSON and read or atomically write JSON files."""
 
     @staticmethod
-    def loads(text: str, *, jsonc: bool = False) -> JsonValue:
+    def decode(text: str, index: int = 0) -> tuple[JsonValue, int]:
+        """Decode one value starting at index, returning its exclusive end."""
         if not isinstance(text, str):
             raise TypeError("JSON text must be a string")
 
@@ -46,6 +50,15 @@ class Json:
             if not math.isfinite(number):
                 raise ValueError("Non-finite JSON number")
             return number
+
+        decoder = json.JSONDecoder(object_pairs_hook=objectPairs,
+                                   parse_constant=invalidConstant, parse_float=finiteFloat)
+        return decoder.raw_decode(text, index)
+
+    @staticmethod
+    def loads(text: str, *, jsonc: bool = False) -> JsonValue:
+        if not isinstance(text, str):
+            raise TypeError("JSON text must be a string")
 
         if jsonc:
             # Preserve strings and token boundaries; the decoder checks the grammar.
@@ -81,5 +94,50 @@ class Json:
                 index = end
             text = "".join(chunks)
 
-        return json.loads(text, object_pairs_hook=objectPairs,
-                          parse_constant=invalidConstant, parse_float=finiteFloat)
+        whitespace = " \t\r\n"
+        value, end = Json.decode(text, len(text) - len(text.lstrip(whitespace)))
+        if text[end:].strip(whitespace):
+            raise json.JSONDecodeError("Extra data", text, end)
+        return value
+
+    @staticmethod
+    def readFile(path: str | Path, *, jsonc: bool = False) -> JsonValue:
+        if not isinstance(path, (str, Path)):
+            raise TypeError("JSON path must be a path")
+        if isinstance(path, str) and not path.strip():
+            raise ValueError("JSON path must not be empty")
+        target = Path(path)
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError(f"JSON path must be a regular file: {target}")
+        try:
+            return Json.loads(target.read_bytes().decode("utf-8"), jsonc=jsonc)
+        except FileNotFoundError as error:
+            raise FileNotFoundError(f"JSON file not found: {target}") from error
+        except ValueError as error:
+            raise ValueError(f"Invalid JSON file: {target}") from error
+
+    @staticmethod
+    def writeFile(path: str | Path, value: JsonValue) -> None:
+        if not isinstance(path, (str, Path)):
+            raise TypeError("JSON path must be a path")
+        if isinstance(path, str) and not path.strip():
+            raise ValueError("JSON path must not be empty")
+        target = Path(path)
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError(f"JSON path must be a regular file: {target}")
+        data = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=".agentrig-", dir=target.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            raise

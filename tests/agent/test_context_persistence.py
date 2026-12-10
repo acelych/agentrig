@@ -1,9 +1,10 @@
 """Context persistence directory selection and validation."""
 import re
+import stat
 
 import pytest
 
-from agentrig import AgentContext, EnvConfigBuilder, Prompt
+from agentrig import AgentContext, EnvConfigBuilder, Json, Prompt
 
 pytestmark = pytest.mark.integration
 
@@ -32,6 +33,8 @@ def test_default_and_explicit_context_directories(tmp_path, monkeypatch):
     explicit = tmp_path / "other"
     other = AgentContext()
     other.save(explicit)
+    assert stat.S_IMODE(explicit.stat().st_mode) == 0o700
+    assert stat.S_IMODE((explicit / f"{other.id}.json").stat().st_mode) == 0o600
     assert AgentContext.listContexts(str(explicit)) == [other.id]
     assert AgentContext.load(other.id, explicit).id == other.id
     with pytest.raises(TypeError):
@@ -66,3 +69,21 @@ def test_revision_conflict_preserves_repository(tmp_path):
             context.save(invalid)
         with pytest.raises(ValueError):
             AgentContext.listContexts(invalid)
+
+
+def test_failed_context_write_does_not_advance_revision(tmp_path, monkeypatch):
+    context = AgentContext(turns=[Prompt("saved")])
+    context.save(tmp_path)
+    context.turns.append(Prompt("pending"))
+
+    def fail(path, document):
+        raise OSError("write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Json, "writeFile", staticmethod(fail))
+        with pytest.raises(OSError):
+            context.save(tmp_path)
+    assert context.revision == 1
+    assert [turn.content for turn in AgentContext.load(context.id, tmp_path).turns] == ["saved"]
+    context.save(tmp_path)
+    assert context.revision == 2

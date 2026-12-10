@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agentrig import Json
 from agentrig.utils.context import (
     AgentContext, Answer, BashToolCall, CustomToolCall, EditToolCall,
     GrepToolCall, PersistContext, ProjectContext, Prompt, ReadToolCall,
@@ -35,7 +36,7 @@ def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
         WebFetchToolCall("web", Status.SUCCEEDED, "https://example.test", content="body"),
         SubagentToolCall("subagent", Status.SUCCEEDED, "worker", "desc", "task"),
     ])
-    document = json.loads(json.dumps(context.toJson()))
+    document = Json.loads(json.dumps(context.toJson()))
     restored = AgentContext.fromJson(document)
     assert restored.toJson() == document
     assert restored.persist.system.skills["skill"][1] == Path("~/skill")

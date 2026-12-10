@@ -58,12 +58,6 @@ def test_factory_default_preserves_explicit_provider_and_model():
     assert builder.provider.model() == model
 
 
-def test_parse_strict_json_requires_text_and_decodes_valid_input():
-    with pytest.raises(ValueError):
-        NativeSerializer.parseStrictJson(b'{"items": [1, null]}')
-    assert NativeSerializer.parseStrictJson('{"items": [1, null]}') == {"items": [1, None]}
-
-
 def test_stop_cannot_contain_tool_calls():
     body = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": None,
             "tool_calls": [{"id": "1", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}]}}]}

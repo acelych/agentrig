@@ -18,16 +18,10 @@ class NativeContext(HarnessContext):
 
 
 class NativeSerializer(HarnessSerializer):
-    @classmethod
-    def parseStrictJson(cls, text):
-        if not isinstance(text, str):
-            raise ValueError("JSON text is required")
-        return Json.loads(text)
-
-    @classmethod
-    def parseToolArguments(cls, arguments):
+    @staticmethod
+    def parseToolArguments(arguments):
         try:
-            value = cls.parseStrictJson(arguments)
+            value = Json.loads(arguments)
         except (TypeError, ValueError) as error:
             raise ValueError(
                 f"arguments must be a strict JSON object: {error}"
@@ -273,7 +267,10 @@ class NativeSerializer(HarnessSerializer):
                 raise ValueError("Native tool result has no request")
             call = matches[-1]
             function = call["function"]
-            response = self.parseStrictJson(message["content"])
+            content = message.get("content")
+            if not isinstance(content, str):
+                raise ValueError("Invalid native tool result")
+            response = Json.loads(content)
             if not isinstance(response, dict):
                 raise ValueError("Invalid native tool result")
             try:

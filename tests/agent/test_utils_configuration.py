@@ -6,6 +6,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
+from agentrig import Json
 from agentrig.utils.config import (
     ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec,
 )
@@ -580,7 +581,7 @@ def test_provider_discovery_try_efforts_best_effort(monkeypatch):
         seen_requests.append((request.full_url, request.data))
         if request.full_url.endswith("/models"):
             return Response(b'{"data":[{"id":"gpt-6"},{"id":"plain"},{"id":"unrelated"},{"id":"offline"}]}')
-        payload = json.loads(request.data.decode("utf-8"))
+        payload = Json.loads(request.data.decode("utf-8"))
         name = payload["model"]
         if name == "gpt-6":
             body = json.dumps({

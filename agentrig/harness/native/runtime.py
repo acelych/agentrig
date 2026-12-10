@@ -13,7 +13,7 @@ from pathlib import Path
 from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
 from ...utils.context import Answer
-from ...utils.misc import Status
+from ...utils.misc import Json, Status
 from .serializer import NativeContext, NativeSerializer
 
 
@@ -194,7 +194,9 @@ class NativeHarness(Harness):
                     return result
                 response = None
                 try:
-                    response = self.serializer.parseStrictJson(process.stdout)
+                    if not isinstance(process.stdout, str):
+                        raise ValueError("invalid worker response")
+                    response = Json.loads(process.stdout)
                     if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                         raise ValueError("invalid worker response")
                     if not response["ok"]:
@@ -207,7 +209,7 @@ class NativeHarness(Harness):
                         return result
                     body = response.get("body")
                     if isinstance(body, str):
-                        body = self.serializer.parseStrictJson(body)
+                        body = Json.loads(body)
                     elif not isinstance(body, dict):
                         raise ValueError("invalid worker body")
                     response["body"] = body

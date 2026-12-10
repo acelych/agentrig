@@ -9,6 +9,7 @@ import warnings
 
 import pytest
 
+from agentrig import Json
 from agentrig.harness.entry import OpenCodeHarnessFactory, OpenCodeSerializer
 from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
@@ -189,7 +190,7 @@ def replayedPart(serializer, tmp_path, turn):
 
 @pytest.mark.integration
 def test_real_opencode_1_19_4_tool_samples_use_semantic_types(tmp_path):
-    document = json.loads(
+    document = Json.loads(
         Path(__file__).with_name(
             "opencode_1_19_4_tool_samples.json"
         ).read_text(encoding="utf-8")
@@ -352,7 +353,7 @@ def test_skills_remain_validated_path_references(tmp_path):
 
     product = OpenCodeSerializer().serialize(context, tmp_path)
 
-    guidance = json.loads(product.system)
+    guidance = Json.loads(product.system)
     assert guidance["skills"] == [{
         "name": "example", "cue": "Use it", "path": str(skill),
     }]
@@ -556,7 +557,7 @@ class ScriptedExecution:
             return ExecutionResult(Status.SUCCEEDED, 0, "1.19.4")
         if argv[1] == "import":
             from pathlib import Path
-            self.session = json.loads(Path(argv[2]).read_text())["info"]["id"]
+            self.session = Json.readFile(Path(argv[2]))["info"]["id"]
             return ExecutionResult(Status.SUCCEEDED, 0, "Imported session: " + self.session + "\n")
         if argv[1] == "run":
             self.cancelled = self.run_status == Status.CANCELLED
@@ -623,11 +624,11 @@ def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_ev
     assert "--thinking" in run
     assert "timeout" not in args
     assert all(call[0][0] == "/opt/opencode" for call in execution.calls)
-    provider = json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["provider"]["vendor"]
+    provider = Json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["provider"]["vendor"]
     assert provider["npm"] == "@ai-sdk/openai-compatible" and provider["options"]["apiKey"] == "secret"
     assert provider["models"]["model"]["variants"] == {"high": {"reasoningEffort": "high"}}
     assert provider["models"]["model"]["limit"] == {"context": 8192, "output": 512}
-    assert json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "deny", "question": "deny"}
+    assert Json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "deny", "question": "deny"}
     assert not list(tmp_path.glob("opencode-*-*"))
 
 
@@ -645,7 +646,7 @@ def test_run_cache_is_isolated_and_cleaned(tmp_path, status, error_event):
                 run_dir = document.parent
                 assert run_dir.parent.parent == (config.env.home_cache / "opencode").absolute()
                 assert run_dir.parent.name.startswith("agent-")
-                guidance = Path(json.loads(env["OPENCODE_CONFIG_CONTENT"])["instructions"][-1])
+                guidance = Path(Json.loads(env["OPENCODE_CONFIG_CONTENT"])["instructions"][-1])
                 assert guidance.is_file() and guidance.parent == run_dir
                 assert not list(tmp_path.iterdir())
                 for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"):
@@ -810,7 +811,7 @@ def test_permission_overlay_disables_question_for_selected_agent(tmp_path, permi
     assert harness._run(execution, product, AgentResult()).status == Status.SUCCEEDED
     argv, kwargs = execution.calls[2]
     assert argv[argv.index("--agent") + 1] == "review"
-    overlay = json.loads(kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+    overlay = Json.loads(kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
     for policy in (overlay["permission"], overlay["agent"]["review"]["permission"]):
         assert list(policy.items()) == [*expected.items(), ("question", "deny")]
 
@@ -821,7 +822,7 @@ def test_session_permission_expands_cli_home_and_preserves_literal_command_keys(
         def execute(self, argv, **kwargs):
             if argv[1] == "import":
                 home = kwargs["env"]["HOME"]
-                assert json.loads(Path(argv[2]).read_text())["info"]["permission"] == [
+                assert Json.readFile(Path(argv[2]))["info"]["permission"] == [
                     {"permission": "bash", "pattern": "*", "action": "deny"},
                     {"permission": "bash", "pattern": "question", "action": "allow"},
                     {"permission": "bash", "pattern": "todowrite", "action": "allow"},
@@ -920,7 +921,7 @@ def test_bad_export_after_answer_preserves_prefix_through_harness_final_drain(tm
             response = super().execute(argv, **kwargs)
             if argv[1] != "export":
                 return response
-            export = json.loads(response.stdout)
+            export = Json.loads(response.stdout)
             export["messages"][0]["parts"].append(bad_part)
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
     config = agentConfig(tmp_path)
@@ -945,7 +946,7 @@ def test_export_structure_error_drains_valid_prefix(tmp_path, bad_message):
             response = super().execute(argv, **kwargs)
             if argv[1] != "export":
                 return response
-            export = json.loads(response.stdout)
+            export = Json.loads(response.stdout)
             if bad_message:
                 export["messages"].append({"info": {}, "parts": []})
             else:
@@ -1097,7 +1098,7 @@ def test_provider_overlay_includes_custom_headers_when_present(tmp_path):
     execution = ScriptedExecution()
     result = harness._run(execution, product, AgentResult())
     assert result.status == Status.SUCCEEDED
-    overlay = json.loads(execution.calls[2][1]["env"]["OPENCODE_CONFIG_CONTENT"])
+    overlay = Json.loads(execution.calls[2][1]["env"]["OPENCODE_CONFIG_CONTENT"])
     assert overlay["provider"]["cannbot"]["options"] == {
         "baseURL": "https://cannbot.hicann.cn/gateway/compatible-mode/v1",
         "apiKey": "jwt-secret",

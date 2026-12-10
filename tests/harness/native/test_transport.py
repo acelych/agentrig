@@ -6,6 +6,7 @@ from threading import Thread
 
 import pytest
 
+from agentrig import Json
 from agentrig.exec.execution import Execution
 from agentrig.harness.native import NativeHarnessFactory
 from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
@@ -28,7 +29,7 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            payload = Json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
             requests.append((self.path, self.headers.get("Authorization"), self.headers.get("User-Agent"), payload))
             body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "done"}}]}).encode()
             self.send_response(200)

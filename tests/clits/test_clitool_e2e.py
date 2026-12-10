@@ -7,6 +7,7 @@ from threading import Thread
 
 import pytest
 
+from agentrig import Json
 from agentrig import (
     Agent, AgentConfigBuilder, AgentContext, ApiFormat,
     CliTool, CliToolResult, ModelSpec, ProviderSpec, Status,
@@ -57,12 +58,12 @@ class BookingModel:
     @staticmethod
     def success(output):
         assert output["returncode"] == 0, output
-        return json.loads(output["stdout"])
+        return Json.loads(output["stdout"])
 
     def respond(self, request):
         messages = request["messages"]
         latest = messages[-1]
-        feedback = {message["tool_call_id"]: json.loads(message["content"])
+        feedback = {message["tool_call_id"]: Json.loads(message["content"])
                     for message in messages if message["role"] == "tool"}
 
         if latest["role"] == "user":
@@ -101,7 +102,7 @@ def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_pat
         def do_POST(self):
             try:
                 assert self.path == "/v1/chat/completions"
-                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                request = Json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
                 message = model.respond(request)
             except Exception as error:
                 model_errors.append(error)

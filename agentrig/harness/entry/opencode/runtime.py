@@ -56,7 +56,7 @@ class OpenCodeHarness(Harness):
             else:
                 info.update({"mode": agent, "providerID": provider_id, "modelID": model_id})
         try:
-            overlay = json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
+            overlay = Json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
             if not isinstance(overlay, dict):
                 raise ValueError
             if model and self.cfg.provider.spec is not None:
@@ -219,7 +219,7 @@ class OpenCodeHarness(Harness):
             export_error = exported.status is not Status.SUCCEEDED
             if not export_error:
                 try:
-                    context.readExport(json.loads(exported.stdout))
+                    context.readExport(Json.loads(exported.stdout))
                 except (ValueError, TypeError, NotImplementedError):
                     export_error = True
                 try:
@@ -477,17 +477,6 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
     @classmethod
     def getProvidedModelList(cls):
-        def jsonPairs(items):
-            result = {}
-            for key, value in items:
-                if key in result:
-                    raise ValueError("duplicate JSON key")
-                result[key] = value
-            return result
-
-        def invalidConstant(value):
-            raise ValueError("invalid JSON constant")
-
         env_vals = dict(os.environ)
         executable = cls.executable(env_vals)
         if executable is None:
@@ -500,7 +489,6 @@ class OpenCodeHarnessFactory(HarnessFactory):
         if process.returncode:
             raise RuntimeError("OpenCode model discovery failed")
         text = process.stdout
-        decoder = json.JSONDecoder(object_pairs_hook=jsonPairs, parse_constant=invalidConstant)
         models = []
         seen = set()
         index = 0
@@ -523,7 +511,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
             while index < len(text) and text[index].isspace():
                 index += 1
             try:
-                value, index = decoder.raw_decode(text, index)
+                value, index = Json.decode(text, index)
             except ValueError:
                 raise ValueError("Invalid OpenCode model listing metadata") from None
             if not isinstance(value, dict) or value.get("providerID") != provider or value.get("id") != name:

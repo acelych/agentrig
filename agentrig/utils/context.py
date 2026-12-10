@@ -9,12 +9,11 @@ from enum import Enum
 import json
 import os
 from pathlib import Path
-import tempfile
 from threading import Lock
 from time import time_ns
 from uuid import uuid4
 
-from .misc import Status
+from .misc import Json, Status
 
 
 class SystemContext:
@@ -550,21 +549,7 @@ class AgentContext:
         newRevision = self.revision + 1
         document = self.toJson()
         document["revision"] = newRevision
-        payload = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        descriptor, temporary = tempfile.mkstemp(prefix=".context-", suffix=".tmp", dir=target_dir)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                os.fchmod(handle.fileno(), 0o600)
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-            raise
+        Json.writeFile(path, document)
         self.revision = newRevision
 
     @classmethod
@@ -583,20 +568,10 @@ class AgentContext:
                 or any(c in id for c in ("/", "\\", "\0"))):
             raise ValueError("Invalid context id")
         path = target_dir / f"{id}.json"
-        if path.is_symlink():
-            raise ValueError(f"Context must not be a symlink: {id}")
-        if not path.exists():
-            raise FileNotFoundError(f"Context does not exist: {id}")
-        if not path.is_file():
-            raise ValueError(f"Context is not a regular file: {id}")
         try:
-            raw = path.read_bytes()
+            document = Json.readFile(path)
         except FileNotFoundError as error:
             raise FileNotFoundError(f"Context does not exist: {id}") from error
-        try:
-            document = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"Context is not valid JSON: {id}") from error
         if not isinstance(document, Mapping):
             raise ValueError(f"Context document must be a mapping: {id}")
         context = cls.fromJson(document)

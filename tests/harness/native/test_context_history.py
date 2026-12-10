@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import pytest
 
+from agentrig import Json
 from agentrig.harness.native import NativeSerializer
 from agentrig.utils.context import (
     AgentContext, Answer, BashToolCall, CustomToolCall, PersistContext, Prompt, Reasoning,
@@ -22,7 +23,7 @@ def test_skills_and_files_use_workspace_and_reject_unknown(tmp_path):
         Prompt("work", ["material.txt"], ["review"]),
     ])
     serializer = NativeSerializer()
-    message = json.loads(serializer.serialize(context, tmp_path).messages[1]["content"])
+    message = Json.loads(serializer.serialize(context, tmp_path).messages[1]["content"])
     assert message["files"][0]["content"] == "material"
     assert message["skills"] == [{"name": "review", "cue": "check", "path": str(tmp_path / "skill.md")}]
     context.turns.append(Prompt("bad", skills=["missing"]))
@@ -55,7 +56,7 @@ def test_stateless_translation_and_command_replay(tmp_path):
         "printf 'a b'", "data", 3, "out", "err", Status.FAILED)
     assert len(context.turns) == 1
     replay = serializer.serialize(AgentContext(turns=[Prompt("work"), *first, tool]), tmp_path)
-    assert json.loads(replay.messages[2]["tool_calls"][0]["function"]["arguments"]) == {
+    assert Json.loads(replay.messages[2]["tool_calls"][0]["function"]["arguments"]) == {
         "argv": ["printf", "a b"], "input": "data"}
     assert [type(turn) for turn in serializer.deserialize(native)] == [Reasoning, Answer, BashToolCall]
 
@@ -109,7 +110,7 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
     oc_tool, = opencode.deserialize(exported)
     assert isinstance(oc_tool, BashToolCall)
     replayed_native = native.serialize(AgentContext(turns=[Prompt("list"), oc_tool, Prompt("next")]), tmp_path)
-    assert json.loads(replayed_native.messages[2]["tool_calls"][0]["function"]["arguments"]) == {"argv": ["ls", "-la"]}
+    assert Json.loads(replayed_native.messages[2]["tool_calls"][0]["function"]["arguments"]) == {"argv": ["ls", "-la"]}
 
     # Empty string input="" is treated equivalently to no stdin by OpenCode, while non-empty input/stderr still fail-close.
     empty_in = BashToolCall("c3", Status.SUCCEEDED, "pwd", "/tmp\n", "", input="", exit_code=0)

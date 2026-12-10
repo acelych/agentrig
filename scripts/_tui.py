@@ -684,6 +684,9 @@ def edit_json_object(
     theme: Theme = THEME,
 ) -> tuple[bool, dict | None]:
     """Edit a JSON object inline or via $EDITOR. Returns (changed, value)."""
+    # setup.py also imports this module before agentrig is available.
+    from agentrig import Json
+
     rendered = json.dumps(current or {}, ensure_ascii=False, indent=2)
     print()
     print(theme.bold(f"Current {label}:"))
@@ -715,8 +718,8 @@ def edit_json_object(
         if not raw:
             return False, current
         try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as error:
+            parsed = Json.loads(raw)
+        except ValueError as error:
             status_err(f"invalid JSON: {error}", theme=theme)
             return False, current
         if parsed is not None and not isinstance(parsed, dict):
@@ -735,8 +738,8 @@ def edit_json_object(
     if raw.lower() == "null":
         return True, None
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as error:
+        parsed = Json.loads(raw)
+    except ValueError as error:
         status_err(f"invalid JSON: {error}", theme=theme)
         return False, current
     if not isinstance(parsed, dict):

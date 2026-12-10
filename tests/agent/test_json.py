@@ -1,6 +1,9 @@
+import os
+import stat
+
 import pytest
 
-from agentrig.utils.misc import Json
+from agentrig import Json
 
 pytestmark = pytest.mark.unit
 
@@ -25,6 +28,24 @@ def test_loads_returns_json_value(text, expected):
 def test_loads_rejects_non_text(text):
     with pytest.raises(TypeError):
         Json.loads(text)
+
+
+def test_decode_returns_absolute_cursor_and_leaves_following_record():
+    prefix = 'vendor/model\n  '
+    record = '{"name": "\u2603", "limit": 12}'
+    text = prefix + record + '\n[true]'
+    value, end = Json.decode(text, len(prefix))
+    assert value == {"name": "\u2603", "limit": 12}
+    assert end == len(prefix + record)
+    assert Json.decode(text, end + 1) == ([True], len(text))
+    assert Json.decode('null trailing') == (None, 4)
+    assert Json.loads(' \r\n null \t') is None
+
+
+@pytest.mark.parametrize("record", ['{"a": {"x": 1, "x": 2}}', '[-1e999]', 'NaN', '[Infinity]', '[1,]'])
+def test_decode_rejects_invalid_prefix_values(record):
+    with pytest.raises(ValueError):
+        Json.decode('meta\n' + record + '\nnull', 5)
 
 
 def test_jsonc_preserves_strings_and_accepts_trailing_commas_and_comments():
@@ -64,3 +85,49 @@ def test_both_modes_reject_ambiguous_or_non_finite_values(text, jsonc):
 def test_jsonc_does_not_repair_invalid_syntax(text):
     with pytest.raises(ValueError):
         Json.loads(text, jsonc=True)
+
+
+def test_json_file_roundtrip_and_permissions(tmp_path):
+    target = tmp_path / "nested" / "value.json"
+    value = {"items": [1, True, None], "text": "\u2603"}
+    Json.writeFile(str(target), value)
+    assert Json.readFile(target) == value
+    assert value["text"].encode("utf-8") in target.read_bytes()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_json_file_rejects_invalid_utf8_and_requires_jsonc_opt_in(tmp_path):
+    target = tmp_path / "value.json"
+    target.write_bytes(b'"\xff"')
+    with pytest.raises(ValueError):
+        Json.readFile(target)
+    target.write_text('/* note */ [1,]', encoding="utf-8")
+    with pytest.raises(ValueError):
+        Json.readFile(target)
+    assert Json.readFile(target, jsonc=True) == [1]
+
+
+@pytest.mark.parametrize("stage", ["fsync", "replace"])
+def test_json_file_failed_write_preserves_target_and_removes_temporary_file(tmp_path, monkeypatch, stage):
+    target = tmp_path / "value.json"
+    Json.writeFile(target, [1])
+
+    def fail(*args):
+        raise OSError(stage)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, stage, fail)
+        with pytest.raises(OSError):
+            Json.writeFile(target, [2])
+    assert Json.readFile(target) == [1]
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_file_rejects_non_finite_values_without_modifying_target(tmp_path, value):
+    target = tmp_path / "value.json"
+    Json.writeFile(target, [1])
+    with pytest.raises(ValueError):
+        Json.writeFile(target, [value])
+    assert Json.readFile(target) == [1]
+    assert list(tmp_path.iterdir()) == [target]

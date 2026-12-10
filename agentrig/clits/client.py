@@ -1,7 +1,6 @@
 """Isolated standard-library client for one round-scoped CLI tool request."""
 
 import json
-import math
 import os
 import re
 import socket
@@ -41,30 +40,12 @@ if __name__ == "__main__":
         else:
             raise ValueError("Use one JSON argument, --file PATH, or JSON on stdin")
 
-        invalid_json = None
         if raw is None:
             request = {"op": "query"}
         else:
             if len(raw) > payload_limit:
                 raise ValueError("JSON submission exceeds 1 MiB")
-            text = raw.decode("utf-8")
-            # Tuples preserve JSON object pairs, including duplicate keys;
-            # arrays remain lists. The server independently validates the text.
-            try:
-                pending = [json.loads(text, object_pairs_hook=tuple, parse_constant=float)]
-                while pending:
-                    value = pending.pop()
-                    if isinstance(value, tuple):
-                        if len({key for key, _ in value}) != len(value):
-                            raise ValueError("Duplicate JSON key")
-                        pending.extend(item for _, item in value)
-                    elif isinstance(value, list):
-                        pending.extend(value)
-                    elif isinstance(value, float) and not math.isfinite(value):
-                        raise ValueError("Non-finite JSON number")
-            except (ValueError, RecursionError) as exc:
-                invalid_json = str(exc)
-            request = {"op": "reply", "json": text}
+            request = {"op": "reply", "json": raw.decode("utf-8")}
 
         frame = (json.dumps(request, separators=(",", ":")) + "\n").encode("ascii")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -82,8 +63,6 @@ if __name__ == "__main__":
             raise ValueError("Invalid CLI tool response")
         if result.get("ok") is False and result.keys() == {"ok", "error"} and isinstance(result["error"], str):
             sys.exit(result["error"])
-        if invalid_json is not None:
-            sys.exit(invalid_json)
         if result.get("ok") is not True or result.keys() != {"ok", "value"}:
             raise ValueError("Invalid CLI tool response")
         output = result["value"]

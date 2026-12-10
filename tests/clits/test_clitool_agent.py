@@ -12,7 +12,7 @@ from threading import Event
 
 import pytest
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, CliTool, Status
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, CliTool, Json, Status
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer
 import agentrig.harness as products
 
@@ -152,7 +152,7 @@ def test_cli_rounds_match_usage_and_leave_blueprint_and_persist_clean(builder, t
             assert not list(socket_dir.iterdir())
         assert context.persist.toJson() == persist
         agent.cfg.builder.save(after)
-        assert AgentConfigBuilder.parseJsonFile(before) == AgentConfigBuilder.parseJsonFile(after)
+        assert Json.readFile(before) == Json.readFile(after)
 
     assert not socket_dir.exists()
     assert len(context.turns) == 4
@@ -538,7 +538,7 @@ def test_normal_round_drains_an_in_flight_reply(builder, monkeypatch):
                     await asyncio.wait_for(wait_for_listener_to_close(socket_path), 3)
                     assert not task.done()
                     finish.set()
-                    response = json.loads(await asyncio.wait_for(reader.readline(), 3))
+                    response = Json.loads((await asyncio.wait_for(reader.readline(), 3)).decode("utf-8"))
                     assert response["ok"] is True
                 finally:
                     finish.set()

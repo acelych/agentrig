@@ -1,7 +1,6 @@
 """Resident execution and original-path sandbox isolation."""
 
 from dataclasses import dataclass
-import json
 import math
 import os
 from pathlib import Path
@@ -13,7 +12,7 @@ from threading import Event, Lock, RLock, Thread
 from time import monotonic
 
 from ..utils.config import AgentConfig
-from ..utils.misc import Status
+from ..utils.misc import Json, Status
 
 
 @dataclass(frozen=True)
@@ -281,7 +280,7 @@ class Execution:
                         if natural_returncode is not None:
                             # Only an exec-confirmed child gets a bwrap exit record.
                             data = os.read(status_read, 4096)
-                            records = [json.loads(line) for line in data.splitlines()]
+                            records = [Json.loads(line.decode("utf-8")) for line in data.splitlines()]
                             codes = [item["exit-code"] for item in records
                                      if isinstance(item, dict) and "exit-code" in item]
                             if len(codes) != 1 or type(codes[0]) is not int or codes[0] != natural_returncode:

@@ -1,9 +1,11 @@
 """Native non-streaming model loop and completed-turn delivery."""
 
 import json
+from types import SimpleNamespace
 import sys
 import pytest
 
+from agentrig import Json
 from agentrig.exec.execution import Execution, ExecutionResult
 from agentrig.harness.native import NativeHarnessFactory, NativeSerializer
 from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
@@ -74,8 +76,8 @@ def test_tool_loop_delivers_completed_turns(tmp_path):
     assert len(source.turns) == 1
     assert execution.calls[1] == (["false"], {"stdin": ""})
     assert execution.calls[0][0][:2] == [sys.executable, "-I"]
-    assert json.loads(execution.calls[0][1]["stdin"])["reasoning_effort"] == "high"
-    feedback = json.loads(json.loads(execution.calls[2][1]["stdin"])["messages"][-1]["content"])
+    assert Json.loads(execution.calls[0][1]["stdin"])["reasoning_effort"] == "high"
+    feedback = Json.loads(Json.loads(execution.calls[2][1]["stdin"])["messages"][-1]["content"])
     assert feedback == {"status": "failed", "error": None, "returncode": 3, "stdout": "out", "stderr": "err"}
     assert [type(turn) for turn in NativeSerializer().deserialize(native)] == [Answer, BashToolCall, Answer]
 
@@ -161,6 +163,17 @@ def test_worker_failure_is_reported(tmp_path):
     result = AgentResult().markRunning()
     harness(tmp_path)._run(ScriptedExecution([worker]), native, result)
     assert result.status is Status.FAILED and result.error
+
+
+@pytest.mark.parametrize("stdout", [b'{"ok": true}', '{"ok": true, "body": {"n": 1e999}}'])
+def test_invalid_worker_output_fails_the_model_turn(tmp_path, stdout):
+    worker = SimpleNamespace(status=Status.SUCCEEDED, returncode=0, stdout=stdout)
+    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
+    result = AgentResult().markRunning()
+    execution = ScriptedExecution([worker])
+    harness(tmp_path)._run(execution, native, result)
+    assert result.status is Status.FAILED and result.error
+    assert len(execution.calls) == 1
 
 
 @pytest.mark.parametrize("status,returncode,error,timeout,status_result", [

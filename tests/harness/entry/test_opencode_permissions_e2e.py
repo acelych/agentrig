@@ -9,6 +9,7 @@ from threading import Thread
 
 import pytest
 
+from agentrig import Json
 from agentrig import (
     Agent, AgentConfigBuilder, AgentContext, ApiFormat, EnvConfigBuilder, ModelSpec, ProviderSpec, Status,
 )
@@ -72,7 +73,7 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy):
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            request = Json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
             child = any(child_prompt in json.dumps(message["content"]) for message in request["messages"]
                         if message["role"] == "user")
             requests.append((child, request))

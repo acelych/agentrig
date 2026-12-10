@@ -15,7 +15,7 @@ from ....utils.context import (
     ReadToolCall, Reasoning, ReasoningState, SubagentToolCall, ToolCall,
     WebFetchToolCall, WriteToolCall,
 )
-from ....utils.misc import Status
+from ....utils.misc import Json, Status
 
 
 class OpenCodeContext(HarnessContext):
@@ -83,7 +83,7 @@ class OpenCodeContext(HarnessContext):
         return type(left) is type(right) and left == right
 
     def readEvent(self, line):
-        event = json.loads(line)
+        event = Json.loads(line)
         if not isinstance(event, dict) or event.get("sessionID") != self.session_id:
             raise ValueError("Invalid OpenCode event session")
         if event.get("type") == "error":

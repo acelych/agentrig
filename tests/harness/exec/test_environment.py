@@ -1,6 +1,5 @@
 """Integration checks for execution environment and sandbox boundaries."""
 
-import json
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +8,7 @@ import sys
 
 import pytest
 
-from agentrig import Status
+from agentrig import Json, Status
 from agentrig.exec import Execution
 
 @pytest.mark.integration
@@ -25,12 +24,12 @@ def test_host_environment_is_resident_and_overrides_are_local(tmp_path, monkeypa
     code = "import os,json; print(json.dumps([os.getcwd(),os.getenv('EXEC_TEST_VALUE'),os.getenv('EXEC_EXTRA')]))"
     result = execution.execute([sys.executable, "-c", code], env={"EXEC_TEST_VALUE": "local"})
     assert result.status is Status.SUCCEEDED and result.returncode == 0
-    assert json.loads(result.stdout) == [str(tmp_path), "local", "yes"]
+    assert Json.loads(result.stdout) == [str(tmp_path), "local", "yes"]
     assert snapshot["EXEC_TEST_VALUE"] == "initial"
     assert cfg.env.getEnv()["EXEC_TEST_VALUE"] == "resident"
     assert os.environ["EXEC_TEST_VALUE"] == "host"
     cfg.env.unsetEnv("EXEC_EXTRA")
-    assert json.loads(execution.execute([sys.executable, "-c", code]).stdout) == [str(tmp_path), "resident", None]
+    assert Json.loads(execution.execute([sys.executable, "-c", code]).stdout) == [str(tmp_path), "resident", None]
     execution.close()
 
 

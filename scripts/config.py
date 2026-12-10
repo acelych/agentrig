@@ -55,6 +55,7 @@ from agentrig import (  # noqa: E402
     AgentConfigBuilder,
     EnvConfigBuilder,
     ApiFormat,
+    Json,
     ModelSpec,
     ProviderConfigBuilder,
     ProviderSpec,
@@ -155,7 +156,7 @@ class ConfigManager:
             return None, None, None
         try:
             builder = AgentConfigBuilder.readHomeConfig()
-            doc = AgentConfigBuilder.parseJsonFile(self.config_file)
+            doc = Json.readFile(self.config_file)
             return builder, sanitize_document(doc), None
         except Exception as error:
             return None, None, str(error)

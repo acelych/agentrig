@@ -12,7 +12,7 @@ from threading import Event, Thread
 
 import pytest
 
-from agentrig import CliTool
+from agentrig import CliTool, Json
 from agentrig.utils.misc import Status
 
 
@@ -82,7 +82,7 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
             assert failure.returncode != 0
         query = invoke("report")
         assert query.returncode == 0
-        projected = json.loads(query.stdout)
+        projected = Json.loads(query.stdout)
         assert projected["category"] == "observations"
         assert projected["schema"]["properties"]["items"]["items"] == {
             "type": "integer", "minimum": 0, "maximum": 2,
@@ -96,7 +96,7 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
             (third, invoke("report", stdin=json.dumps(third, indent=2))),
         ):
             assert completed.returncode == 0
-            assert json.loads(completed.stdout) == {"accepted": True, "label": expected["label"]}
+            assert Json.loads(completed.stdout) == {"accepted": True, "label": expected["label"]}
     finally:
         initial = tool.stop()
 
@@ -172,7 +172,7 @@ def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint):
         assert oversized.returncode != 0
         completed = invoke("report", '{"items":[4],"label":"ok"}')
         assert completed.returncode == 0
-        assert json.loads(completed.stdout) == {"accepted": True, "label": "ok"}
+        assert Json.loads(completed.stdout) == {"accepted": True, "label": "ok"}
     finally:
         result = tool.stop()
     assert result.calls == len(invalid) + 1
@@ -217,7 +217,7 @@ def test_stop_drains_or_interrupts_a_partially_read_request(endpoint, monkeypatc
             assert stopper.is_alive()
             partial.sendall(b'"json":"{\\"items\\":[1],\\"label\\":\\"ok\\"}"}\n')
             with partial.makefile("rb") as source:
-                assert json.loads(source.readline()) == {"ok": True, "value": {"accepted": True, "label": "ok"}}
+                assert Json.loads(source.readline().decode("utf-8")) == {"ok": True, "value": {"accepted": True, "label": "ok"}}
         stopper.join(2)
         assert not stopper.is_alive()
     [record] = result
@@ -413,7 +413,7 @@ def test_error_feedback_encoding_failure_does_not_stop_service(endpoint, monkeyp
         assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
         accepted = invoke("report", '{"items":[1],"label":"ok"}')
         assert accepted.returncode == 0
-        assert json.loads(accepted.stdout) == {"accepted": True, "label": "ok"}
+        assert Json.loads(accepted.stdout) == {"accepted": True, "label": "ok"}
     finally:
         record = tool.stop()
     assert record.status is Status.SUCCEEDED
@@ -437,10 +437,10 @@ def test_command_and_skill_are_accessible_from_bwrap(endpoint):
     try:
         query = invoke("report", prefix=sandbox)
         assert query.returncode == 0
-        assert json.loads(query.stdout)["name"] == "report"
+        assert Json.loads(query.stdout)["name"] == "report"
         reply = invoke("report", '{"items":[1],"label":"box"}', prefix=sandbox)
         assert reply.returncode == 0
-        assert json.loads(reply.stdout)["label"] == "box"
+        assert Json.loads(reply.stdout)["label"] == "box"
         skill = files("agentrig.clits") / "agentrig-cli-tools" / "SKILL.md"
         assert subprocess.run([*sandbox, "/bin/sh", "-c", 'test -r "$1"', "sh", str(skill)],
                               timeout=5).returncode == 0

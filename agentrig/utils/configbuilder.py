@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -155,7 +154,7 @@ class ProviderConfigBuilder:
             message = body
             param = ""
             try:
-                document = json.loads(body)
+                document = Json.loads(body)
             except ValueError:
                 document = None
             if isinstance(document, dict) and isinstance(document.get("error"), dict):
@@ -219,12 +218,12 @@ class ProviderConfigBuilder:
         )
         try:
             with urlopen(request, timeout=30) as response:
-                document = json.loads(response.read().decode("utf-8"))
+                document = Json.loads(response.read().decode("utf-8"))
         except HTTPError as error:
             raise RuntimeError(f"Provider model discovery failed (HTTP {error.code})") from None
         except (URLError, OSError, TimeoutError) as error:
             raise RuntimeError("Provider model discovery failed: network error") from None
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        except ValueError as error:
             raise ValueError("Provider model discovery returned invalid JSON") from None
         if not isinstance(document, dict) or not isinstance(document.get("data"), list):
             raise ValueError("Provider model discovery returned an invalid model list")
@@ -429,49 +428,9 @@ class AgentConfigBuilder:
                     shutil.rmtree(path)
             raise
 
-    @staticmethod
-    def parseJsonFile(path):
-        if not isinstance(path, (str, Path)):
-            raise TypeError("Configuration path must be a path")
-        if isinstance(path, str) and not path.strip():
-            raise ValueError("Configuration path must not be empty")
-        target = Path(path)
-
-        if target.is_symlink() or (target.exists() and not target.is_file()):
-            raise ValueError(f"Configuration path must be a regular file: {target}")
-        try:
-            return Json.loads(target.read_bytes().decode("utf-8"))
-        except FileNotFoundError as error:
-            raise FileNotFoundError(f"Agent configuration not found: {target}") from error
-        except ValueError as error:
-            raise ValueError("Agent configuration is invalid") from error
-
-    @staticmethod
-    def writeJsonFile(path, value):
-        if not isinstance(path, (str, Path)):
-            raise TypeError("Configuration path must be a path")
-        if isinstance(path, str) and not path.strip():
-            raise ValueError("Configuration path must not be empty")
-        target = Path(path)
-        if target.is_symlink() or (target.exists() and not target.is_file()):
-            raise ValueError(f"Configuration path must be a regular file: {target}")
-        data = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=".agentrig-", dir=target.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, target)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-
     @classmethod
     def readHomeConfig(cls):
-        document = cls.parseJsonFile(EnvConfigBuilder.home() / "config.json")
+        document = Json.readFile(EnvConfigBuilder.home() / "config.json")
         allowed = {"provider_config", "default_harness", "default_model", "default_options"}
         if not isinstance(document, dict) or "provider_config" not in document or set(document) - allowed:
             raise ValueError("Invalid configuration fields")
@@ -500,7 +459,7 @@ class AgentConfigBuilder:
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(home, 0o700)
         model = self.provider.model()
-        self.writeJsonFile(home / "config.json", {
+        Json.writeFile(home / "config.json", {
             "provider_config": [spec.toJson() for spec in self.provider.providers().values()],
             "default_harness": self.harness.name(),
             "default_model": None if model is None else model.toJson(),
@@ -513,7 +472,7 @@ class AgentConfigBuilder:
 
     @classmethod
     def getProviderList(cls):
-        document = cls.parseJsonFile(EnvConfigBuilder.home() / "config.json")
+        document = Json.readFile(EnvConfigBuilder.home() / "config.json")
         allowed = {"provider_config", "default_harness", "default_model", "default_options"}
         if not isinstance(document, dict) or "provider_config" not in document or set(document) - allowed:
             raise ValueError("Invalid configuration fields")
@@ -526,7 +485,7 @@ class AgentConfigBuilder:
 
     @classmethod
     def load(cls, path):
-        document = cls.parseJsonFile(path)
+        document = Json.readFile(path)
         if not isinstance(document, dict) or set(document) != {"env", "harness", "provider_config", "model"}:
             raise ValueError("Invalid configuration fields")
         env = document["env"]
@@ -567,13 +526,6 @@ class AgentConfigBuilder:
         return builder
 
     def save(self, path):
-        if not isinstance(path, (str, Path)):
-            raise TypeError("EnvConfig path must be a path")
-        if isinstance(path, str) and not path.strip() or isinstance(path, Path) and not path.parts:
-            raise ValueError("EnvConfig path must not be empty")
-        target = Path(path)
-        if target.is_symlink() or target.is_dir():
-            raise ValueError(f"Configuration path must be a regular file: {target}")
         workspace = self.env.workspace()
         paths = self.env.paths()
         env_vals = self.env.env_vals()
@@ -595,4 +547,4 @@ class AgentConfigBuilder:
             "provider_config": [spec.toJson() for spec in providers.values()],
             "model": None if model is None else model.toJson(),
         }
-        self.writeJsonFile(target, document)
+        Json.writeFile(path, document)

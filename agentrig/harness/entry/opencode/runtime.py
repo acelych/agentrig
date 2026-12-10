@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from fnmatch import fnmatchcase
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -89,6 +90,10 @@ class OpenCodeHarness(Harness):
             permissions = OpenCodeHarnessFactory.resolvePermissions(
                 options.get("permissions", "deny"), default_deny=True,
             )
+            if isinstance(permissions, str):
+                permissions = {"*": permissions}
+            permissions.pop("question", None)
+            permissions["question"] = "deny"
             overlay["permission"] = permissions
             overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
             if options.get("promptMode", "append") == "replace":
@@ -128,6 +133,28 @@ class OpenCodeHarness(Harness):
                     directory = run_dir / name
                     directory.mkdir(mode=0o700)
                     env[key] = str(directory)
+            # --auto handles residual asks. Keep denies and following exceptions
+            # at session priority so a host rule cannot reopen a denied action.
+            rules = []
+            home = (env.get("HOME", environment.get("HOME")) if os.name != "nt"
+                    else environment.get("USERPROFILE"))
+            for tool, rule in permissions.items():
+                patterns = {"*": rule} if isinstance(rule, str) else rule
+                for pattern, action in patterns.items():
+                    if not rules and action == "allow":
+                        continue
+                    prefix = ("~" if pattern == "~" or pattern.startswith("~/")
+                              else "$HOME" if pattern.startswith("$HOME") else "")
+                    if prefix:
+                        if not home:
+                            if os.name == "posix":
+                                import pwd
+                                home = pwd.getpwuid(os.geteuid()).pw_dir
+                            else:
+                                home = str(Path.home())
+                        pattern = home + pattern[len(prefix):]
+                    rules.append({"permission": tool, "pattern": pattern, "action": action})
+            context.document["info"]["permission"] = rules
             if options.get("promptMode", "append") == "append":
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
                                                  prefix="opencode-guidance-", delete=False) as stream:
@@ -164,7 +191,7 @@ class OpenCodeHarness(Harness):
             if (imported.status is not Status.SUCCEEDED
                     or imported.stdout.strip() != f"Imported session: {context.session_id}"):
                 return result.markFailed("OpenCode session import failed")
-            command = [program, "run", "--format", "json", "--thinking", "--dir",
+            command = [program, "run", "--format", "json", "--thinking", "--auto", "--dir",
                        str(context.workspace), "--session", context.session_id]
             if "agent" in options or options.get("promptMode") == "replace":
                 command.extend(["--agent", agent])
@@ -254,49 +281,122 @@ class OpenCodeHarnessFactory(HarnessFactory):
         def invalidConstant(value):
             raise ValueError("invalid JSON constant")
 
-        env = dict(os.environ)
-        has_explicit = "OPENCODE_CONFIG" in env
-        explicit = env.get("OPENCODE_CONFIG")
-        if has_explicit:
-            if not isinstance(explicit, str) or not explicit.strip():
-                raise ValueError("OpenCode explicit configuration path is invalid")
-            path = Path(explicit)
-        else:
-            xdg = env.get("XDG_CONFIG_HOME")
-            candidates = ([Path(xdg) / "opencode" / "opencode.json"] if xdg else [])
-            home = env.get("HOME")
-            if home:
-                candidates.append(Path(home) / ".config" / "opencode" / "opencode.json")
-            path = next((candidate for candidate in candidates if candidate.exists()), None)
+        def finiteFloat(token):
+            number = float(token)
+            if not math.isfinite(number):
+                raise ValueError("Non-finite JSON number")
+            return number
 
-        options = {"permissions": "deny"}
-        if path is None:
-            warnings.warn("OpenCode configuration was not found; permissions default to deny", stacklevel=2)
-            document = {}
-        else:
+        def parseConfig(text):
+            # Preserve strings and token boundaries; the decoder checks the grammar.
+            chunks = []
+            index = 0
+            previous = None
+            trailing = None
+            while index < len(text):
+                char = text[index]
+                if text.startswith("//", index):
+                    index += 2
+                    while index < len(text) and text[index] not in "\r\n":
+                        index += 1
+                    chunks.append(" ")
+                    continue
+                if text.startswith("/*", index):
+                    end = text.find("*/", index + 2)
+                    if end < 0:
+                        raise ValueError("Unterminated JSONC comment")
+                    index = end + 2
+                    chunks.append(" ")
+                    continue
+                end = index + 1
+                if char == '"':
+                    _, end = json.decoder.scanstring(text, end)
+                if char not in " \t\r\n":
+                    if char in "]}" and trailing is not None:
+                        chunks[trailing] = " "
+                    trailing = (len(chunks) if char == "," and previous is not None
+                                and previous not in "{[,:" else None)
+                    previous = char
+                chunks.append(text[index:end])
+                index = end
+            return json.loads("".join(chunks), object_pairs_hook=jsonPairs,
+                              parse_constant=invalidConstant, parse_float=finiteFloat)
+
+        def mergeConfig(target, source):
+            for key, value in source.items():
+                current = target.get(key)
+                if isinstance(current, dict) and isinstance(value, dict):
+                    mergeConfig(current, value)
+                else:
+                    target[key] = value
+
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        directory = (Path(xdg) if xdg else Path.home() / ".config") / "opencode"
+        paths = [directory / name for name in ("config.json", "opencode.json", "opencode.jsonc")]
+        paths = [path for path in paths if path.exists()]
+        explicit = os.environ.get("OPENCODE_CONFIG")
+        if explicit is not None:
+            if not explicit.strip():
+                raise ValueError("OpenCode explicit configuration path is invalid")
+            paths.append(Path(explicit))
+
+        options = {}
+        document = {}
+        for path in paths:
             try:
                 if not path.is_file():
                     raise ValueError("not a regular file")
-                document = json.loads(
-                    path.read_text(encoding="utf-8"),
-                    object_pairs_hook=jsonPairs,
-                    parse_constant=invalidConstant,
-                )
-                if not isinstance(document, dict):
+                source = parseConfig(path.read_text(encoding="utf-8"))
+                if not isinstance(source, dict):
                     raise ValueError("not an object")
+                # OpenCode decodes a scalar permission as a wildcard rule
+                # before merging. Keep the scalar form when no object is involved.
+                earlier, later = document.get("permission"), source.get("permission")
+                if isinstance(earlier, dict) and later in ("allow", "ask", "deny"):
+                    source["permission"] = {"*": later}
+                elif isinstance(later, dict) and earlier in ("allow", "ask", "deny"):
+                    document["permission"] = {"*": earlier}
+                mergeConfig(document, source)
             except (OSError, UnicodeError, ValueError):
                 raise ValueError("OpenCode configuration is not a readable valid JSON object") from None
-        agent = document.get("agent")
+        agent = document.get("default_agent", document.get("agent"))
         if isinstance(agent, str) and agent.strip():
             options["agent"] = agent
-        if "permission" in document:
-            try:
-                options["permissions"] = cls.resolvePermissions(document["permission"], allow_ask=True)
-            except ValueError:
-                warnings.warn("Invalid OpenCode permission; permissions default to deny", stacklevel=2)
+        agents = document.get("agent")
+        selected_agent = agents.get(options.get("agent", "build")) if isinstance(agents, dict) else None
+        try:
+            permissions = document.get("permission", "allow")
+            if isinstance(selected_agent, dict) and "permission" in selected_agent:
+                agent_permissions = selected_agent["permission"]
+                if permissions in ("allow", "ask", "deny"):
+                    permissions = {"*": permissions}
+                if agent_permissions in ("allow", "ask", "deny"):
+                    agent_permissions = {"*": agent_permissions}
+                if not isinstance(permissions, dict) or not isinstance(agent_permissions, dict):
+                    raise ValueError("Invalid non-interactive permission")
+                # Agent rules follow global rules. Move overridden keys to their later position.
+                for tool, rule in agent_permissions.items():
+                    earlier = permissions.pop(tool, None)
+                    if isinstance(rule, dict):
+                        if earlier in ("allow", "ask", "deny"):
+                            earlier = {"*": earlier}
+                        if isinstance(earlier, dict):
+                            earlier = {key: action for key, action in earlier.items() if key not in rule}
+                            mergeConfig(earlier, rule)
+                            rule = earlier
+                    permissions[tool] = rule
+            permissions = cls.resolvePermissions(permissions, allow_ask=True)
+        except ValueError:
+            warnings.warn("Invalid OpenCode permission; permissions default to deny", stacklevel=2)
+            permissions = "deny"
+        if isinstance(permissions, str):
+            permissions = {"*": permissions}
+        permissions.pop("question", None)
+        permissions["question"] = "deny"
+        options["permissions"] = permissions
         model = document.get("model")
         selected = None
-        if model is None and path is not None:
+        if model is None and paths:
             warnings.warn("OpenCode configuration does not declare a default model", stacklevel=2)
         elif model is not None:
             if builder.env.mode() == "sandbox":
@@ -327,15 +427,20 @@ class OpenCodeHarnessFactory(HarnessFactory):
         if isinstance(value, Mapping):
             if any(not isinstance(key, str) or not key for key in value):
                 raise ValueError("Invalid non-interactive permission key")
-            result = {"*": "deny"} if default_deny else {}
+            for key, rule in value.items():
+                if isinstance(rule, Mapping) and (
+                    key in {"todowrite", "question", "webfetch", "websearch", "doom_loop"}
+                    or any(isinstance(action, Mapping) for action in rule.values())
+                ):
+                    raise ValueError("Invalid non-interactive permission rule")
+            result = {"*": "deny"} if default_deny and "*" not in value else {}
             result.update({
                 key: cls.resolvePermissions(item, allow_ask=allow_ask, default_deny=default_deny)
                 for key, item in value.items()
             })
             return result
         if allow_ask and value == "ask":
-            warnings.warn("OpenCode ask permission was changed to deny", stacklevel=2)
-            return "deny"
+            return "allow"
         if isinstance(value, str) and value in ("allow", "deny"):
             return value
         raise ValueError("Invalid non-interactive permission")

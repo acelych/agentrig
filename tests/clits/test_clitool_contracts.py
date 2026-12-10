@@ -88,7 +88,7 @@ def test_native_requires_a_valid_tool_grant(options, expected):
         ({"permissions": {"bash": "deny"}}, False),
         ({"permissions": {"*": "allow"}}, True),
         ({"permissions": {"*": "allow", "bash": "deny"}}, False),
-        ({"permissions": {"bash": "allow", "*": "deny"}}, True),
+        ({"permissions": {"bash": "allow", "*": "deny"}}, False),
         ({"permissions": {"*": "allow", "bash": "ask"}}, False),
         ({"permissions": {"bash": "allow", "read": "invalid"}}, False),
         ({"permissions": {"bash": {"echo *": "allow"}}}, False),

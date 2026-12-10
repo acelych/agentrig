@@ -149,7 +149,18 @@ def test_save_and_load_reject_invalid_targets_and_documents(tmp_path):
         AgentConfigBuilder.load(corrupt)
 
 
-def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saved_options", [{}, None])
+def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch, saved_options):
+    from agentrig.harness import OpenCodeHarnessFactory
+
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    native_config = xdg / "opencode" / "opencode.jsonc"
+    native_config.parent.mkdir(parents=True)
+    native_config.write_text('{"model": "local/fallback", "permission": {"bash": "ask", "question": "allow"}}')
+    discovered = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "fallback")
+    monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(lambda cls: (discovered,)))
     home = tmp_path / ".agents" / "agentrig"
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
@@ -164,14 +175,15 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch)
         "provider_config": _global_provider_document(),
         "default_harness": "opencode",
         "default_model": _sample_model().toJson(),
-        "default_options": {"agent": "build"},
+        "default_options": saved_options,
     }), encoding="utf-8")
 
     loaded = AgentConfigBuilder.default()
     assert loaded.env.workspace() is None
     assert loaded.env.mode() == "host"
     assert loaded.harness.name() == "opencode"
-    assert loaded.harness.options() == {"agent": "build"}
+    assert loaded.harness.options() == {"permissions": {"bash": "allow", "question": "deny"}}
+    assert OpenCodeHarnessFactory.canExecuteCommands(loaded)
     assert loaded.provider.model() == _sample_model()
     assert loaded.provider.providers() == {"vendor": _sample_provider()}
     assert AgentConfigBuilder.getProviderList() == [_sample_provider()]
@@ -231,16 +243,35 @@ def test_failed_atomic_replace_preserves_blueprint(tmp_path, monkeypatch):
     assert list(tmp_path.glob(".agentrig-*")) == []
 
 
-def test_config_script_reads_root_with_shared_default_parser(tmp_path):
+def test_config_script_reads_root_with_shared_default_parser(tmp_path, monkeypatch):
+    from scripts.config import ConfigManager
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    for name in ("HOME", "HOME_CONTEXTS", "HOME_CACHE"):
+        monkeypatch.setattr(EnvConfigBuilder, name, getattr(EnvConfigBuilder, name))
     root = tmp_path / "config"
     root.mkdir()
     config = root / "config.json"
-    config.write_text(json.dumps({"provider_config": [], "default_harness": "opencode"}), encoding="utf-8")
+    config.write_text(json.dumps({
+        "provider_config": _global_provider_document(),
+        "default_harness": "opencode",
+        "default_model": _sample_model().toJson(),
+    }), encoding="utf-8")
     script = Path(__file__).parents[2] / "scripts" / "config.py"
     result = subprocess.run([sys.executable, str(script), "--root", str(root), "--show"],
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0
     assert '"default_harness": "opencode"' in result.stdout
+
+    manager = ConfigManager(root)
+    builder, _, error = manager.load()
+    assert error is None and builder is not None
+    assert manager.apply_patch(builder, {"default_options": {"agent": "build"}}) is not None
+    persisted = AgentConfigBuilder.parseJsonFile(config)
+    assert persisted["provider_config"] == _global_provider_document()
+    assert persisted["default_model"] == _sample_model().toJson()
+
     config.write_text(json.dumps({"provider_config": [], "unknown": 1}), encoding="utf-8")
     result = subprocess.run([sys.executable, str(script), "--root", str(root), "--show"],
                             capture_output=True, text=True, check=False)

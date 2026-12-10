@@ -20,12 +20,13 @@ def test_default_overwrites_previous_provider_and_model(monkeypatch, tmp_path):
     local = ModelSpec("other", ApiFormat.OPENAI, "local")
     builder = AgentConfigBuilder().env.env_vals({"RUNTIME_ONLY": "yes"})
     builder.provider.providers([provider]).provider.model(previous)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
     monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(lambda cls: (local,)))
 
     builder.harness.default(OpenCodeHarnessFactory)
     assert builder.harness.name() == "opencode"
-    assert builder.harness.options() == {"permissions": "deny", "agent": "reviewer"}
+    assert builder.harness.options() == {"permissions": {"*": "allow", "question": "deny"}, "agent": "reviewer"}
     assert builder.provider.providers() == {}
     assert builder.provider.model() == local
     assert builder.env.env_vals() == {"RUNTIME_ONLY": "yes"}
@@ -37,9 +38,95 @@ def test_default_overwrites_previous_provider_and_model(monkeypatch, tmp_path):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("explicit", [False, True])
+def test_default_merges_global_jsonc_and_explicit_config(monkeypatch, tmp_path, explicit):
+    directory = tmp_path / "opencode"
+    directory.mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    (directory / "config.json").write_text(
+        json.dumps({"model": "vendor/local", "permission": "allow", "agent": "base"}), encoding="utf-8",
+    )
+    (directory / "opencode.json").write_text(
+        json.dumps({"permission": {"bash": "allow", "read": "allow", "edit": {"a": "allow", "b": "allow"}},
+                    "agent": "intermediate"}), encoding="utf-8",
+    )
+    (directory / "opencode.jsonc").write_text(r'''
+        { // Global overlay
+          "agent": "review \"quote\" \\ // /* literal */",
+          "permission": { "bash": "ask", "edit": { "a": "ask", "b": "deny", }, /* keep other rules */ },
+          "ignored": ["value", // trailing comma in array
+          ],
+        }
+        ''', encoding="utf-8")
+    if explicit:
+        override = tmp_path / "custom.jsonc"
+        override.write_text('{"agent": "explicit", "permission": "deny"}', encoding="utf-8")
+        monkeypatch.setenv("OPENCODE_CONFIG", str(override))
+    model = ModelSpec("vendor", ApiFormat.OPENAI, "local")
+    monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(lambda cls: (model,)))
+
+    builder = AgentConfigBuilder().harness.default("opencode")
+
+    assert builder.provider.model() == model
+    assert builder.harness.options() == {
+        "agent": "explicit" if explicit else 'review "quote" \\ // /* literal */',
+        "permissions": {
+            "*": "deny" if explicit else "allow", "bash": "allow", "read": "allow",
+            "edit": {"a": "allow", "b": "deny"}, "question": "deny",
+        },
+    }
+    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("default_agent", [None, "review"])
+def test_default_imports_only_selected_agent_permissions(monkeypatch, tmp_path, default_agent):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "opencode.json"
+    monkeypatch.setenv("OPENCODE_CONFIG", str(path))
+    selected = default_agent or "build"
+    document = {
+        "model": "vendor/local",
+        "permission": {"bash": "ask", "*": "ask"},
+        "agent": {selected: {"permission": {"bash": "deny", "question": "allow"}},
+                  "unused": {"permission": {"read": "deny", "bash": "allow"}}},
+    }
+    if default_agent:
+        document["default_agent"] = default_agent
+    path.write_text(json.dumps(document), encoding="utf-8")
+    model = ModelSpec("vendor", ApiFormat.OPENAI, "local")
+    monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(lambda cls: (model,)))
+
+    builder = AgentConfigBuilder().harness.default("opencode")
+    assert builder.harness.options().get("agent", "build") == selected
+    assert builder.harness.options()["permissions"] == {"*": "allow", "bash": "deny", "question": "deny"}
+    assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("content", ['{"permission": "allow",,}', '{"permission": "allow"} /*'])
+def test_default_does_not_apply_malformed_jsonc(monkeypatch, tmp_path, content):
+    directory = tmp_path / ".config" / "opencode"
+    directory.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
+    (directory / "opencode.jsonc").write_text(content, encoding="utf-8")
+    builder = AgentConfigBuilder()
+
+    with pytest.raises(ValueError):
+        builder.harness.default("opencode")
+
+    assert builder.harness.name() == "native"
+    assert builder.harness.options() == {}
+
+
+@pytest.mark.integration
 def test_sandbox_default_uses_host_environment_without_model_probe(monkeypatch, tmp_path):
     host = tmp_path / "host.json"
     host.write_text(json.dumps({"model": "host/model"}), encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("OPENCODE_CONFIG", str(host))
     path = tmp_path / "sandbox.json"
     path.write_text(json.dumps({"agent": "sandbox", "model": "vendor/model"}), encoding="utf-8")
@@ -60,6 +147,7 @@ def test_sandbox_default_uses_host_environment_without_model_probe(monkeypatch, 
 def test_sandbox_default_reads_host_config_but_runtime_lookup_remains_explicit(monkeypatch, tmp_path):
     host = tmp_path / "host.json"
     host.write_text(json.dumps({"model": "host/model"}), encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("OPENCODE_CONFIG", str(host))
     builder = AgentConfigBuilder().env.mode("sandbox")
     with pytest.warns(Warning):

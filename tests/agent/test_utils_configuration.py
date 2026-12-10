@@ -288,15 +288,39 @@ def test_factory_class_target_rejects_duplicate_name(monkeypatch):
 
 
 @pytest.mark.integration
-def test_default_global_document_and_provider_list(tmp_path, monkeypatch):
+def test_default_global_document_and_provider_list(factory, tmp_path, monkeypatch):
+    saved_provider = ProviderSpec.fromJson(provider_document()[0])
+    saved_model = model().selectEffort("high")
+    product_model = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "default")
+    product_provider = ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://local.test/v1", "local")
+
+    def configure(cls, builder):
+        builder.harness.name(cls.name).harness.options({"product": True, "policy": {"first": True, "second": True}})
+        builder.provider.providers([product_provider]).provider.model(product_model)
+
+    monkeypatch.setattr(factory, "default", classmethod(configure))
     home = tmp_path / ".agents" / "agentrig"
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
     home.mkdir(parents=True)
-    (home / "config.json").write_text(json.dumps({"provider_config": provider_document(), "default_harness": "opencode", "default_options": {"option": True}}))
+    path = home / "config.json"
+    document = {"provider_config": provider_document(), "default_harness": factory.name}
+    path.write_text(json.dumps(document))
     loaded = AgentConfigBuilder.default()
-    assert loaded.harness.name() == "opencode" and loaded.harness.options() == {"option": True}
+    assert loaded.harness.name() == factory.name
+    assert loaded.harness.options() == {"product": True, "policy": {"first": True, "second": True}}
+    assert loaded.provider.model() == product_model
+    assert loaded.provider.providers() == {"vendor": saved_provider}
+
+    document.update(default_options={"policy": {"first": False}}, default_model=saved_model.toJson())
+    path.write_text(json.dumps(document))
+    loaded = AgentConfigBuilder.default()
+    assert loaded.harness.options() == {"product": True, "policy": {"first": False}}
+    assert loaded.provider.model() == saved_model
+    assert loaded.provider.providers() == {"vendor": saved_provider}
+    loaded.harness.options({})
+    assert loaded.harness.options() == {}
     providers = AgentConfigBuilder.getProviderList()
     assert isinstance(providers, list) and providers == [loaded.provider.providers()["vendor"]]
     assert providers[0].name == "vendor" and providers[0].models == (model(),)

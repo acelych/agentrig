@@ -81,30 +81,47 @@ def test_default_reads_explicit_config_and_selects_model_variant(isolatedOpenCod
     OpenCodeHarnessFactory.default(builder)
 
     assert builder.harness.name() == "opencode"
-    assert builder.harness.options() == {"agent": "build", "permissions": "allow"}
+    assert builder.harness.options() == {"agent": "build", "permissions": {"*": "allow", "question": "deny"}}
     assert builder.provider.model() == model.selectEffort("high")
     assert calls == [True]
 
 
 @pytest.mark.integration
-def test_default_missing_config_warns_and_denies(isolatedOpenCodeDefaults):
+def test_default_missing_config_allows_commands_without_question(isolatedOpenCodeDefaults):
     builder = isolatedOpenCodeDefaults
-    with pytest.warns(Warning):
-        OpenCodeHarnessFactory.default(builder)
-    assert builder.harness.options()["permissions"] == "deny"
+    OpenCodeHarnessFactory.default(builder)
+    assert builder.harness.options()["permissions"] == {"*": "allow", "question": "deny"}
+    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert builder.provider.model() is None
 
 
 @pytest.mark.integration
-def test_default_ask_permission_warns_and_denies(isolatedOpenCodeDefaults, monkeypatch, tmp_path):
+@pytest.mark.parametrize("permission", ["ask", {"question": "allow", "q*": "allow", "bash": "ask"}])
+def test_default_ask_permissions_allow_commands_and_validate(isolatedOpenCodeDefaults, monkeypatch, tmp_path, permission):
+    builder = isolatedOpenCodeDefaults.env.mode("sandbox")
+    path = tmp_path / "opencode.json"
+    path.write_text(json.dumps({"permission": permission}), encoding="utf-8")
+    monkeypatch.setenv("OPENCODE_CONFIG", str(path))
+    OpenCodeHarnessFactory.default(builder)
+    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
+    assert list(builder.harness.options()["permissions"].items())[-1] == ("question", "deny")
+    OpenCodeHarnessFactory.validate(builder)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("permission", [
+    None, ["ask"], {"*": "ask", "bash": {"safe *": True}},
+    {"*": "ask", "bash": {"safe *": {"*": "ask"}}}, {"*": "ask", "question": {"*": "allow"}},
+])
+def test_default_invalid_permission_fails_closed(isolatedOpenCodeDefaults, monkeypatch, tmp_path, permission):
     builder = isolatedOpenCodeDefaults
     path = tmp_path / "opencode.json"
-    path.write_text(json.dumps({"permission": "ask"}), encoding="utf-8")
+    path.write_text(json.dumps({"permission": permission}), encoding="utf-8")
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
-    with pytest.warns(Warning) as recorded:
+    with pytest.warns(UserWarning):
         OpenCodeHarnessFactory.default(builder)
-    assert any("ask" in str(item.message).lower() for item in recorded)
-    assert builder.harness.options()["permissions"] == "deny"
+    assert builder.harness.options()["permissions"] == {"*": "deny", "question": "deny"}
+    assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
 
 
 @pytest.mark.integration
@@ -121,12 +138,13 @@ def test_default_uses_host_xdg_and_clears_previous_model(isolatedOpenCodeDefault
     xdg = tmp_path / "builder-config"
     path = xdg / "opencode" / "opencode.json"
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"agent": "review", "permission": "deny"}), encoding="utf-8")
+    path.write_text(json.dumps({"default_agent": "review", "agent": {"review": {"permission": "ask"}},
+                                "permission": "deny"}), encoding="utf-8")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     builder.provider.model(ModelSpec("old", ApiFormat.OPENAI, "old-model"))
     with pytest.warns(Warning):
         OpenCodeHarnessFactory.default(builder)
-    assert builder.harness.options() == {"agent": "review", "permissions": "deny"}
+    assert builder.harness.options() == {"agent": "review", "permissions": {"*": "allow", "question": "deny"}}
     assert builder.provider.model() is None
 
 
@@ -609,7 +627,7 @@ def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_ev
     assert provider["npm"] == "@ai-sdk/openai-compatible" and provider["options"]["apiKey"] == "secret"
     assert provider["models"]["model"]["variants"] == {"high": {"reasoningEffort": "high"}}
     assert provider["models"]["model"]["limit"] == {"context": 8192, "output": 512}
-    assert json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == "deny"
+    assert json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "deny", "question": "deny"}
     assert not list(tmp_path.glob("opencode-*-*"))
 
 
@@ -774,22 +792,53 @@ def test_symlink_cache_is_rejected_before_creating_run(tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("permissions,expected", [
-    (None, "deny"),
-    ({"bash": "allow"}, {"*": "deny", "bash": "allow"}),
+    (None, {"*": "deny"}),
+    ("allow", {"*": "allow"}),
+    ({"question": "allow", "*": "allow", "q*": "allow"}, {"*": "allow", "q*": "allow"}),
     ({"bash": {"safe *": "allow"}}, {"*": "deny", "bash": {"*": "deny", "safe *": "allow"}}),
 ])
-def test_permission_overlay_replaces_host_policy(tmp_path, permissions, expected):
-    options = {} if permissions is None else {"permissions": permissions}
-    host = {"permission": "ask", "agent": {"build": {"permission": "ask"}}}
+def test_permission_overlay_disables_question_for_selected_agent(tmp_path, permissions, expected):
+    options = {"agent": "review"}
+    if permissions is not None:
+        options["permissions"] = permissions
+    host = {"permission": {"question": "allow"}, "agent": {"review": {"permission": "ask"}}}
     config = agentConfig(tmp_path, options=options,
                          env_vals={"OPENCODE_CONFIG_CONTENT": json.dumps(host)})
     harness = OpenCodeHarnessFactory.createHarness(config)
     product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
     execution = ScriptedExecution()
     assert harness._run(execution, product, AgentResult()).status == Status.SUCCEEDED
-    overlay = json.loads(execution.calls[2][1]["env"]["OPENCODE_CONFIG_CONTENT"])
-    assert overlay["permission"] == expected
-    assert overlay["agent"]["build"]["permission"] == expected
+    argv, kwargs = execution.calls[2]
+    assert argv[argv.index("--agent") + 1] == "review"
+    overlay = json.loads(kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+    for policy in (overlay["permission"], overlay["agent"]["review"]["permission"]):
+        assert list(policy.items()) == [*expected.items(), ("question", "deny")]
+
+
+@pytest.mark.integration
+def test_session_permission_expands_cli_home_and_preserves_literal_command_keys(tmp_path):
+    class InspectImport(ScriptedExecution):
+        def execute(self, argv, **kwargs):
+            if argv[1] == "import":
+                home = kwargs["env"]["HOME"]
+                assert json.loads(Path(argv[2]).read_text())["info"]["permission"] == [
+                    {"permission": "bash", "pattern": "*", "action": "deny"},
+                    {"permission": "bash", "pattern": "question", "action": "allow"},
+                    {"permission": "bash", "pattern": "todowrite", "action": "allow"},
+                    {"permission": "read", "pattern": "*", "action": "deny"},
+                    {"permission": "read", "pattern": home + "/one", "action": "allow"},
+                    {"permission": "read", "pattern": home + "/two", "action": "allow"},
+                    {"permission": "question", "pattern": "*", "action": "deny"},
+                ]
+            return super().execute(argv, **kwargs)
+
+    config = agentConfig(tmp_path, mode="sandbox", options={"permissions": {
+        "*": "allow", "bash": {"question": "allow", "todowrite": "allow"},
+        "read": {"~/one": "allow", "$HOME/two": "allow"},
+    }})
+    harness = OpenCodeHarnessFactory.createHarness(config)
+    product = harness.serializer.serialize(AgentContext(turns=[Prompt("go")]), tmp_path)
+    assert harness._run(InspectImport(), product, AgentResult()).status is Status.SUCCEEDED
 
 
 @pytest.mark.unit

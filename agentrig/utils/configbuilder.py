@@ -489,16 +489,21 @@ class AgentConfigBuilder:
         if not isinstance(document["provider_config"], list):
             raise ValueError("provider_config must be an array")
         builder = cls()
-        builder.provider.providers([ProviderSpec.fromJson(item) for item in document["provider_config"]])
         if "default_harness" in document:
             value = document["default_harness"]
             builder.harness.name("native" if value is None else value)
+        builder.harness.default()
+        saved_options = document.get("default_options")
+        if saved_options is not None:
+            if not isinstance(saved_options, dict):
+                raise ValueError("Harness options must be a JSON object")
+            options = builder.harness.options()
+            options.update(saved_options)
+            builder.harness.options(options)
+        builder.provider.providers([ProviderSpec.fromJson(item) for item in document["provider_config"]])
         if "default_model" in document:
             value = document["default_model"]
             builder.provider.model(None if value is None else ModelSpec.fromJson(value))
-        if "default_options" in document:
-            value = document["default_options"]
-            builder.harness.options({} if value is None else value)
         return builder
 
     def writeHomeConfig(self):

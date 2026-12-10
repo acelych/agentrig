@@ -24,7 +24,7 @@ classDiagram
         +__del__()
         -_startStream(context, prompt, notify=None, requestCancel=None) Tuple
     }
-    namespace Utils {
+    namespace Misc {
         class Json {
             <<stateless mediator>>
             +loads(text, *, jsonc=False) JsonValue$
@@ -43,6 +43,8 @@ classDiagram
             PENDING = 6
             RUNNING = 7
         }
+    }
+    namespace Utils {
         class AgentResult {
             +status : Status
             +text : String

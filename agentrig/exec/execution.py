@@ -60,6 +60,8 @@ class Execution:
         self.cfg = cfg
         self._active_process = None
         self._cancel_requested = Event()
+        self._cancel_generation: int = 0
+        self._cancel_lock = Lock()
         self._process_lock = RLock()
         self._closed = False
 
@@ -83,7 +85,8 @@ class Execution:
         command.extend(["--proc", "/proc", "--dev", "/dev", "--chdir", str(workspace), "--"])
         return [*command, *argv]
 
-    def execute(self, argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None):
+    def execute(self, argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None, cleanup=False):
+        """Run a command; bounded cleanup is reserved for resource or record finalization."""
         if not isinstance(argv, (list, tuple)) or not argv:
             raise ValueError("argv must be a nonempty sequence")
         if any(not isinstance(arg, str) or "\0" in arg for arg in argv) or not argv[0]:
@@ -94,6 +97,8 @@ class Execution:
             stdin.encode("utf-8")
         except UnicodeEncodeError as error:
             raise ValueError("stdin must be UTF-8 encodable") from error
+        if cleanup and timeout is None:
+            raise ValueError("cleanup requires a finite, positive timeout")
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("timeout must be finite and positive")
         overrides = {} if env is None else env
@@ -109,12 +114,21 @@ class Execution:
                 raise ValueError("Environment values must be strings without NUL")
         if any(callback is not None and not callable(callback) for callback in (on_stdout, on_stderr)):
             raise TypeError("stream callbacks must be callable")
+
+        def cancelled(generation):
+            with self._cancel_lock:
+                if cleanup:
+                    return self._cancel_generation != generation
+                return self._cancel_requested.is_set()
+
         def run():
-            if self._closed:
-                raise RuntimeError("Execution is closed")
+            with self._cancel_lock:
+                if self._closed:
+                    raise RuntimeError("Execution is closed")
+                generation = self._cancel_generation
             if self._active_process is not None:
                 raise RuntimeError("Execution already has an active process")
-            if self._cancel_requested.is_set():
+            if cancelled(generation):
                 return ExecutionResult(Status.CANCELLED, None)
             workspace = self.cfg.env.workspace
             paths = self.cfg.env.paths
@@ -133,7 +147,7 @@ class Execution:
                 if self.cfg.env.mode == "sandbox":
                     status_read, status_write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
                     command[1:1] = ["--json-status-fd", str(status_write)]
-                if self._cancel_requested.is_set():
+                if cancelled(generation):
                     return ExecutionResult(Status.CANCELLED, None)
                 process = subprocess.Popen(command, cwd=workspace, env=values,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -144,14 +158,14 @@ class Execution:
                 raise
             else:
                 self._active_process = process
-                return collect(process, status_read, status_write)
+                return collect(process, status_read, status_write, generation)
             finally:
                 if process is None:
                     for fd in (status_write, status_read):
                         if fd is not None:
                             os.close(fd)
 
-        def collect(process, status_read, status_write):
+        def collect(process, status_read, status_write, generation):
             interruption = None
             error = None
             output = {"stdout": bytearray(), "stderr": bytearray()}
@@ -175,7 +189,7 @@ class Execution:
                     with status_lock:
                         if finished.is_set():
                             return
-                        if self._cancel_requested.is_set():
+                        if cancelled(generation):
                             reason = Status.CANCELLED
                         elif deadline is not None and monotonic() >= deadline:
                             reason = Status.TIMEOUT
@@ -338,10 +352,12 @@ class Execution:
         process.wait()
 
     def cancel(self):
-        if self._closed:
-            raise RuntimeError("Execution is closed")
-        process = self._active_process
-        self._cancel_requested.set()
+        with self._cancel_lock:
+            if self._closed:
+                raise RuntimeError("Execution is closed")
+            process = self._active_process
+            self._cancel_generation += 1
+            self._cancel_requested.set()
         if process is not None:
             process.wait()
             if self._active_process is process:
@@ -353,11 +369,12 @@ class Execution:
         if not self._process_lock.acquire(blocking=False):
             raise RuntimeError("Cannot reset cancellation while execution is active")
         try:
-            if self._closed:
-                raise RuntimeError("Execution is closed")
-            if self._active_process is not None:
-                raise RuntimeError("Cannot reset cancellation while a process is active")
-            self._cancel_requested.clear()
+            with self._cancel_lock:
+                if self._closed:
+                    raise RuntimeError("Execution is closed")
+                if self._active_process is not None:
+                    raise RuntimeError("Cannot reset cancellation while a process is active")
+                self._cancel_requested.clear()
         finally:
             self._process_lock.release()
 
@@ -374,12 +391,11 @@ class Execution:
         # Use the ownership check also used by threading.Condition.
         if self._process_lock._is_owned():
             raise RuntimeError("Cannot close execution from its owning thread")
-        self._closed = True
-        self._cancel_requested.set()
-        with self._process_lock:
-            # A concurrent reset may have cleared the request before releasing
-            # the lifecycle lock. No new execute can start after closing.
+        with self._cancel_lock:
+            self._closed = True
+            self._cancel_generation += 1
             self._cancel_requested.set()
+        with self._process_lock:
             process = self._active_process
             if process is not None:
                 self.terminate(process)

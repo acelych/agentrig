@@ -64,6 +64,71 @@ def test_cancel_overlap_reset_and_close(tmp_path, execution_for):
         execution.execute([sys.executable])
 
 
+def test_cleanup_preserves_cancellation_and_ordinary_commands_remain_blocked(tmp_path, execution_for):
+    execution = execution_for(tmp_path)
+    command = [sys.executable, "-c", "print('exported')"]
+    execution.cancel()
+    observed = []
+    try:
+        result = execution.execute(command, timeout=5, cleanup=True,
+                                   on_stdout=lambda _: observed.append(execution.cancellationRequested()))
+        assert result.status is Status.SUCCEEDED and result.stdout == "exported\n"
+        assert observed == [True]
+        assert execution.waitForCancellation(0)
+        blocked = execution.execute(command)
+        assert blocked.status is Status.CANCELLED and blocked.returncode is None
+        assert blocked.stdout == ""
+        execution.resetCancellation()
+        assert not execution.cancellationRequested()
+        assert execution.execute(command).status is Status.SUCCEEDED
+    finally:
+        execution.close()
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "close"])
+def test_cleanup_is_interrupted_by_a_new_request(tmp_path, execution_for, interrupt):
+    execution = execution_for(tmp_path)
+    execution.cancel()
+    ready = Event()
+    command = [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            running = workers.submit(execution.execute, command, timeout=8, cleanup=True,
+                                     on_stdout=lambda _: ready.set())
+            assert ready.wait(3)
+            assert execution.cancellationRequested()
+            workers.submit(getattr(execution, interrupt)).result(timeout=3)
+            result = running.result(timeout=3)
+            assert result.status is Status.CANCELLED and result.returncode == -signal.SIGTERM
+            assert execution.cancellationRequested()
+    finally:
+        execution.close()
+
+
+def test_cleanup_honors_timeout_after_cancellation(tmp_path, execution_for):
+    execution = execution_for(tmp_path)
+    try:
+        execution.cancel()
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        result = execution.execute(command, timeout=0.1, cleanup=True)
+        assert result.status is Status.TIMEOUT and result.returncode is not None
+        assert execution.cancellationRequested()
+    finally:
+        execution.close()
+
+
+@pytest.mark.parametrize("timeout", [None, 0, -1, True, float("inf"), float("nan"), "1"])
+def test_cleanup_requires_a_finite_positive_timeout(tmp_path, timeout, execution_for):
+    execution = execution_for(tmp_path)
+    try:
+        execution.cancel()
+        with pytest.raises(ValueError, match="timeout"):
+            execution.execute([sys.executable, "-c", "pass"], timeout=timeout, cleanup=True)
+        assert execution.cancellationRequested()
+    finally:
+        execution.close()
+
+
 @pytest.mark.parametrize("timeout", [0, -1, True, float("inf"), float("nan")])
 def test_invalid_timeout(tmp_path, timeout, execution_for):
     execution = execution_for(tmp_path)

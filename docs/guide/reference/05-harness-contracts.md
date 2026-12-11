@@ -219,16 +219,16 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 - **`_run(execution, context, result, on_turn=None)`** 按三步驱动外部 CLI：
   1. **准备隔离运行目录并导入会话**：在当前 Agent 的缓存目录内创建临时 `run-*` 子目录，生成配置 overlay（含供应商、模型与权限）和导出格式会话文件，通过 `execution.execute(["opencode", "import", ...])` 导入；
-  2. **流式执行**：执行 `opencode run --format json ...`，在 `on_stdout` 中逐行喂给 `OpenCodeContext.readEvent(line)`，并即时调用 `OpenCodeSerializer.deserialize(context)` 将完成的新轮次通过 `on_turn` 推送出去；
-  3. **导出核对与终态裁定**：运行结束后调用 `opencode export <session_id>`，经 `OpenCodeContext.readExport(doc)` 核对所有已流式消费的 part 未遗漏也未被篡改，再做最终增量反序列化；结合 `event_error`、进程退出状态与会话完成态裁定 `SUCCEEDED`、`FAILED` 或 `CANCELLED`，并在 `finally` 中清理临时 `run-*` 目录。
-- **为什么这样设计**：流式消费解决实时响应，结束时的 `export` 全量核对堵住了流式事件可能丢段或静默失败的缺口。
+  2. **执行与观测缓存**：执行 `opencode run --format json --auto ...`，通过 stdin 传入消息，在 `on_stdout` 中将事件交给 `readEvent(line)` 缓存；NDJSON 无法可靠区分回答、压缩摘要和内部用户消息，因此此时不交付 turn。
+  3. **导出核对与终态裁定**：运行结束或取消收尾时调用有界 `export`，核对导入消息和已观测 part，再分类交付普通输出与 `Compaction`。坏记录之前可验证的前缀保留；真实失败优先于不支持，取消后收尾不重启模型会话。临时目录在 `finally` 清理。
+- **交付时机**：本产品的 `stream/astream` 在权威 export 后交付，不能当作运行中的实时进度接口。摘要与内部续跑不进入最终答案。
 
 ### 13. `OpenCodeSerializer`
 
 **定义位置**：`agentrig/harness/entry/opencode/serializer.py`（继承 `HarnessSerializer`）
 
 - `serialize(context, workspace) -> OpenCodeContext`：把 `persist` 和历史 `turns` 编码为 OpenCode 可导入的会话文档；若包含 OpenCode 无法表达的字段（如非空 `BashToolCall.input` 或 `stderr`），抛出 `NotImplementedError`。
-- `deserialize(source: OpenCodeContext) -> list[TurnContext]`：仅消费尚未进入 `source.consumed` 且已完成的 part，映射为 `Reasoning`、`Answer`、8 种标准 `ToolCall` 或带 `harness_name="opencode"` 的 `CustomToolCall`。
+- `deserialize(source: OpenCodeContext) -> list[TurnContext]`：在权威 export 后消费已核验前缀，映射为 `Reasoning`、`Answer`、`Compaction`、标准或自定义工具记录。压缩标记与摘要配对，引用公共 turn 身份；无法表达的结构明确拒绝。
 - `standardToolState(turn, now) -> tuple[str, dict]`（类方法）：正向将 8 种标准工具调用投影为 OpenCode 原生 `(tool_name, state)`，同时供 `serialize()` 正向编码与 `standardToolCall()` 无损往返校验复用。
 - `standardToolCall(part, status, error) -> ToolCall | None`（类方法）：反向将 OpenCode 工具 part 还原为 8 种标准 `ToolCall` 之一（并回验 `standardToolState` 无损往返，无法无损表达时返回 `None` 交由 `deserialize()` 降级为 `CustomToolCall`）。
 - `tokenUsage(context: OpenCodeContext, unit: str) -> int | None`：当前返回 `None`。
@@ -237,7 +237,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 **定义位置**：`agentrig/harness/entry/opencode/serializer.py`（继承 `HarnessContext`）
 
-- **构造方法**：`OpenCodeContext(document, message, system, workspace)`。
+- **构造方法**：`OpenCodeContext(document, message, system, workspace, *, prompt_id=None, message_turn_ids=None)`。
 - **属性**
   - `document: dict`：当前会话文档（含 `info` 与 `messages`）；
   - `message: str`：本轮发给 `opencode run` 的用户消息；
@@ -247,9 +247,12 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `existing_ids: set[str]`：运行前已存在的历史消息 ID，避免重复反序列化；
   - `consumed: set[tuple[str, str]]`：已反序列化并提交的 `(message_id, part_id)` 集合；
   - `event_error: bool`：流式输出中是否收到 `"type": "error"` 事件。
+  - `prompt_id`：本轮调用方 Prompt 的身份，用于权威导出绑定。
+  - `message_turn_ids`：本轮原生消息到公共 turn 身份的映射，只存于产品上下文。
+  - `export_ready: bool`：是否已取得并核验权威导出。
 - **状态与辅助方法**
   - `readEvent(line: str) -> None`：校验并合并单行 NDJSON 事件（`text`、`reasoning`、`tool_use`、`step_start`、`step_finish`、`error`）；
-  - `readExport(document: dict) -> None`：校验并合并 `opencode export` 完整文档，确认已消费的 part 全部存在且内容未变化，否则抛出 `ValueError`；
+  - `readExport(document: dict) -> None`：接收权威导出并核对已导入历史；反序列化按导出顺序核对已观测 part，后段缺失或变化时先保留已核验前缀再报错；
   - `mergePart(message: dict, part: dict) -> None`：将单个 OpenCode `part` 合并进会话消息，已消费的 part 必须与原值深相等；
   - `jsonEqual(left, right) -> bool`（类方法）：严格 JSON 结构深相等比较（区分 `bool` 与 `int`）。
 - **为什么这样设计**：与无状态的 `NativeContext` 相对，`OpenCodeContext` 是一个带去重与一致性检查的长生命周期容器。两套截然不同的实现共用同一个 `HarnessSerializer.deserialize(source) -> list[TurnContext]` 签名而无需妥协，验证了扩展契约本身的适用性。

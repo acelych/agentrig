@@ -227,7 +227,7 @@ AgentConfig 聚合三块运行态子配置——`harness : HarnessConfig(name, o
 
 | 使用场景 | 使用入口与公共名称 | 对外含义 |
 | --- | --- | --- |
-| 普通／流式／异步任务调用 | `Agent`、`AgentConfigBuilder`、`Prompt`、`AgentResult`、`Status` | 组合 Builder 后构造 `with Agent(builder) as agent:`，调用 `run`/`stream`/`arun`/`astream(context, prompt)`（接受 `Prompt`、`str`、`(str, files)` 或 `(str, files, skills)`），读取结果或实时接收 `TurnContext` |
+| 普通／流式／异步任务调用 | `Agent`、`AgentConfigBuilder`、`Prompt`、`AgentResult`、`Status` | 组合 Builder 后构造 `with Agent(builder) as agent:`，调用 `run`/`stream`/`arun`/`astream(context, prompt)`（接受 `Prompt`、`str`、`(str, files)` 或 `(str, files, skills)`），读取结果或按产品交付时机接收 `TurnContext` |
 | 声明指导与材料 | `AgentContext` | 直接 `AgentContext()` 创建并编辑 `persist.system`／`project` 和 `turns` 有序列表；产品 Serializer 负责投影 |
 | 保存或延续对话 | `AgentContext.defaultDirectory`／`save`／`load`／`listContexts` | `AgentContext()` 新建调用方持有的实例；省略目录时使用 `EnvConfigBuilder.HOME_CONTEXTS`，也可显式传任意 contexts 目录，无需先构造 `Agent` |
 | 设置执行约束与常驻环境 | `EnvConfig`、`Agent.cfg.env`、`Agent.exe` | 调用方在 Builder 设置工作区、额外可见路径、初始环境变量与模式；运行期动态环境变量通过 `agent.cfg.env.setEnv/updateEnv/unsetEnv` 维护；Agent 构造时创建常驻 `agent.exe`，`close()` 时关闭 |
@@ -261,6 +261,26 @@ with Agent(AgentConfigBuilder.default()) as agent:
 Builder build 时解析唯一 Factory 并调用 `validate(builder)`。加载产品本机默认配置使用 `builder.harness.default(target)`。未配置全局默认时独立 Builder 默认 `host` 和 `native`。sandbox 下产品使用显式 `env_vals` 和 `HOME_CACHE` 声明运行依赖；OpenCode 的临时材料位于每个 Agent 独占的 `cfg.env.home_cache / "opencode" / "agent-*"` 精确授权中，非交互权限须明确为允许或拒绝，`"ask"` 在校验时报错。
 
 ### 2.5 Agent 对象与输入契约
+
+#### 会话压缩记录
+
+`Compaction` 是根入口导出的 `TurnContext` 子类，构造为 `Compaction(content, replaces_through, continuation=None, *, id=None)`。`content` 是非空的会话摘要，`replaces_through` 是被替代历史前缀最后一个 turn 的 ID；`continuation` 是产品压缩后已写入有效会话、用于后续模型输入的非空续跑提示，未生成时为 `None`，不声称模型已读取或执行它。它不是用户答案，也不是 `ReasoningState.SUMMARY` 所描述的推理摘要。记录没有执行句柄、原生会话 ID 或独立生命周期。
+
+`AgentContext.turns` 保留全部历史并追加压缩事实，不删除旧记录。压缩记录只允许引用本列表中位于自身之前的唯一 turn；缺失、重复身份或向后引用由 `AgentContext.validate()` 拒绝。有效投影以摘要替代截至 `replaces_through` 的前缀，保留该边界之后、压缩记录之前的尾部，再接续压缩后的交互；续跑提示位于该尾部之后。多次压缩需按相同规则得到可验证的有效序列，不把已被替代的历史重新送给模型。调用方编辑历史时负责同时维护引用；保存、加载和 fork 保留记录和引用身份。JSON 使用 `type: "compaction"`、`id`、`content`、`replaces_through`、`continuation`。
+
+投影必须先确定有效历史，再解析文件、技能和工具回放结构；已经被摘要替代的旧材料不再成为下一轮运行依赖。公共 Agent 在交付新 turn 时同样检查身份唯一性和压缩引用，不能交付悬空记录。OpenCode 首版只接受新压缩前缀覆盖旧压缩记录的连续形态；尾部重新包含旧摘要对或无法保留原生消息分组时返回 `UNSUPPORTED`，不擅自调整边界。
+
+OpenCode 根据权威 export 中已完成且无错误的摘要 assistant 与其父 compaction 标记配对，依据原生消息到公共 turn 的映射确定前缀边界。支持单一非空文本摘要、可映射的尾部、可识别的自动续跑提示与可验证的重复压缩。摘要不计入 `AgentResult.text`，内部续跑不额外变成 `Prompt` 或 `Answer`。同产品再次投影时重建已完成的摘要消息对、尾部引用及续跑提示，不重新调用模型生成摘要。原生消息在轮内含多个 parts 时，边界必须落在可映射的公共 turn 边缘；不能从文本猜测身份。
+
+OpenCode CLI 的 NDJSON 不提供足以区分普通回答、摘要和内部用户消息的权威元数据，因此先缓存事件，在最终 export 验证后按权威顺序交付 turn。`stream`／`astream` 仍返回同一组有序记录，但本产品在 export 前不交付未经分类的内容。坏 export 或断链、未完成摘要属于协议失败；良构但无法表达的溢出重投（`overflow`）、模型可见未知内部消息、非单文本摘要或不可定位边界属于不支持的产品结构，不得静默降为普通文本。无法恢复的部分不得作为成功记录交付。Native 对含 Compaction 的输入返回 `UNSUPPORTED`。
+
+OpenCodeContext 的 `observed_parts` 持有本轮 NDJSON part 观测证据（按消息／part 身份索引），`document` 在 export 后持有权威文档，二者分别表示观测与核验来源；`consumed` 只标识已交付记录。`readExport()` 不将证据转交给 Harness，`deserialize(source)` 始终从产品上下文取得证据，保持公共 Serializer 签名。通用调用表中的流式交付指按产品提供可信记录的时机产出，不保证所有产品实时交付；OpenCode 明确延迟至 export。
+
+export 已核验的有效前缀仍应交付；遇到未完成或非法 part 时在该处停止，不跳过后继续交付。实际运行失败或协议错误优先于能力不支持。取消后可在同一执行边界内尝试有界 export 收尾，记录已完成且能核验的前缀，最终状态仍为取消；收尾不能使会话重新继续执行。无法取得 export 时不从 NDJSON 猜测答案。
+
+有界取消收尾使用 `Execution.execute(..., timeout=..., cleanup=True)`，仅对明确的资源回收／记录导出命令使用，要求正的有限 timeout。它不清除公开取消标记；普通 execute 仍拒绝在已取消状态启动。Execution 用构造期声明的 `_cancel_generation` 记录每次取消请求，以独立短锁 `_cancel_lock` 原子维护代数、标记与收尾基线；不得在该锁内启动、等待或终止进程。收尾启动时取本地基线，启动后的新取消请求仍会中断该命令。先前已收到的请求允许合并为“会话已取消、正在收尾”，不能因收尾使 `cancellationRequested()` 变为假。该选项不用于模型会话，也不改变下一轮开始时的正常复位。
+
+OpenCode 命令环境设置 `OPENCODE_DISABLE_PRUNE=1`，避免工具结果被另行替换为占位符而失去公共记录语义；这不禁用自动 compaction。导入或导出出现已有工具 prune 标记时明确拒绝，不忽略标记重放原输出。导入消息时间必须早于本轮新消息，保持历史顺序。
 
 #### 2.5.0 API 设计哲学
 
@@ -406,7 +426,7 @@ Harness 将运行正文、错误、产物和会话结论写入本次 `AgentResul
 | `run`／`stream`／`arun`／`astream` | `context`、`prompt` | 装载候选上下文并先完成结构校验与 `Serializer.serialize` 前置投影；首个有效输出 turn 到达时，调用方线程先追加 `Prompt`，再按实际执行顺序追加 `Reasoning`、`Answer` 与 `ToolCall`。前置失败／`UNSUPPORTED` 及零输出 turn 的调用不污染 `context.turns`；`run`/`arun` 返回权威 `AgentResult`；`stream`/`astream` 以 Turn 完成级实时产出新增 `TurnContext`，末尾产出同一权威 `AgentResult` |
 | 单次调用输入与结果边界 | `context`、`prompt`（`Prompt`／`str`／`(str, files)`／`(str, files, skills)`） | `AgentContext` 不保存环境、取消、执行能力或产品会话字段。任何终态均保留已追加的轮次；零输出时不记录本次 Prompt。`AgentResult` 以 `Status` 表达状态，以 `context_id` 和 `added_turn_ids` 定位新增轮次；流式观测直接复用 `TurnContext`。 |
 
-消息与文件通过 PersistContext、Prompt 或其他 TurnContext 子类进入上下文。AgentContext.validate 只检查公共类型、稳定 id 及每个 ToolCall 内部的 call-response 完整性，不读取文件，也不限制用户对 turns 的语义排序；路径存在性和目标产品能否表达当前列表由 Serializer 检查。
+消息与文件通过 PersistContext、Prompt 或其他 TurnContext 子类进入上下文。AgentContext.validate 检查公共类型、唯一稳定 id、每个 ToolCall 的 call-response 完整性，以及 Compaction 对更早 turn 的引用，不读取文件；除这些引用约束外不限制调用方编辑历史。有效材料的路径存在性和目标产品能否表达当前列表由 Serializer 检查。
 
 调用方按自己的目标解释执行结果，并显式声明其额外路径；产品自身的解释器、可执行文件和包资源由 Factory 声明，不由 exec 按源码位置推断。
 
@@ -441,7 +461,7 @@ Builder 拥有无参数全局默认读取（`default`/`getProviderList`）、独
 
 `Status` 与 `JsonValue` 定义于 `agentrig.utils.misc`，属于 Utils 的通用类型。应用通过根入口导入 `Status`，类型注解可从 `agentrig.utils` 导入 `JsonValue`。构造与组合规则见第 2.6 节。调用方自行判断成果是否满足目标。
 
-这些入口是 Python 包内的本地调用。取消是 Agent 常驻 `exe` 上的本地进程控制，不写入 context；实时执行观察通过 `stream`/`astream` 直接接收新增 `TurnContext` 与末尾 `AgentResult`，不设第二套平行事件类。远程执行需要另行设计序列化、取消与服务生命周期，不在当前范围。
+这些入口是 Python 包内的本地调用。取消是 Agent 常驻 `exe` 上的本地进程控制，不写入 context；执行观察通过 `stream`/`astream` 按产品交付时机直接接收新增 `TurnContext` 与末尾 `AgentResult`，不设第二套平行事件类。OpenCode 在 export 后交付，不保证运行期间实时可见。远程执行需要另行设计序列化、取消与服务生命周期，不在当前范围。
 
 ### 3.1A 统一执行状态
 
@@ -646,18 +666,18 @@ sequenceDiagram
                 O-->>X: flush 一行 JSON
                 X-->>R: on_stdout(line)
                 R->>P: 按 messageID 归入 OpenCodeContext.document
-                R->>S: deserialize(OpenCodeContext) [按 part.id 游标增量翻译]
-                S-->>R: 新增 list[TurnContext]
-                R-->>A: on_turn(turn) 经队列交调用方线程
-                A->>A: 首个有效输出前先追加 Prompt，再追加 turn
-                A-->>D: yield turn
             end
             O-->>X: 退出状态
             X-->>R: ExecutionResult
-            opt 兜底核对（opencode export 按 part.id 幂等合并）
+            opt 权威导出（取消后也尝试有界收尾）
                 R->>X: execute(opencode export, bounded timeout, env=overlay)
                 X-->>R: ExecutionResult
                 R->>P: 合并校验完整会话与 finish 终态
+                R->>S: deserialize(OpenCodeContext) 分类回答与压缩记录
+                S-->>R: 已核验的有效前缀 list[TurnContext]
+                R-->>A: on_turn(turn) 经队列交调用方线程
+                A->>A: 首个有效输出前先追加 Prompt，再追加 turn
+                A-->>D: yield turn
             end
         else NativeHarness
             loop 按模型响应继续，直到结束、取消或失败
@@ -779,11 +799,11 @@ provider 条目提供 api_format、gateway、api_key 与自述 ModelSpec；OpenC
 
 ModelSpec 不保存任意原生 variant 正文。显式 provider overlay 只把 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 重建为 `{"reasoningEffort": effort}`，其他 effort 失败关闭；未配置 provider 时，Factory 自 OpenCode 原生 catalog 取得的 effort 由 `--variant` 交给产品按原生配置解析。
 
-OpenCodeSerializer 以 `cfg.env.workspace` 投影上下文。sandbox 下 Factory 为每个 Agent 冻结唯一的绝对 owned `cfg.env.home_cache / "opencode" / "agent-*"` 精确授权，OpenCodeHarness 直接从 `cfg.env.owned_paths` 取得该目录；若外部清理删除它则在运行前按同一路径重建，若存在上次未清理材料则失败关闭，绝不从调用方 grants 反向猜测。Harness 在其中创建本次 `run-*` 临时目录；guidance、import 文件以及命令级 HOME／XDG／TMP 全部无条件指向该运行目录，import/run/export 共用，并在 finally 尽力删除而不让 warning 策略覆盖会话终态。host 保留宿主 HOME／XDG 产品语义，仅将 AgentRig 自身临时材料移到 home_cache。两种模式均不在用户 workspace 创建 `opencode-guidance-*` 或 `opencode-context-*`。其余 NDJSON 增量译出、权威 export 深相等和会话终态规则保持不变。
+OpenCodeSerializer 以 `cfg.env.workspace` 投影有效上下文。sandbox 下 Factory 为每个 Agent 冻结唯一的绝对 owned `cfg.env.home_cache / "opencode" / "agent-*"` 精确授权，OpenCodeHarness 直接从 `cfg.env.owned_paths` 取得该目录；若外部清理删除它则在运行前按同一路径重建，若存在上次未清理材料则失败关闭，绝不从调用方 grants 反向猜测。Harness 在其中创建本次 `run-*` 临时目录；guidance、import 文件以及命令级 HOME／XDG／TMP 全部无条件指向该运行目录，import/run/export 共用，并在 finally 尽力删除而不让 warning 策略覆盖会话终态。host 保留宿主 HOME／XDG 产品语义，仅将 AgentRig 自身临时材料移到 home_cache。两种模式均不在用户 workspace 创建 `opencode-guidance-*` 或 `opencode-context-*`。NDJSON 作为观测证据缓存，权威 export 核验后分类译出，时机及压缩规则见第 2.5 节。
 
 比较采用 JSON 结构相等：数值按 JSON number 类别比较，布尔值与数字区分。后续 part 或 message 非法时，先增量译出有效前缀到 context 和 `AgentResult.text`，再报告失败。标准 ToolCall 按可表达的语义请求与结果归一，不要求重建 OpenCode 展示型 title 或已知 UI metadata；例如 1.19.4 的 `write.metadata.exists` 映射到 `WriteToolCall.existed`，webfetch 的 content type 从 `"<url> (<content-type>)"` title 取得，task 的 `metadata.sessionId` 映射到 `SubagentToolCall.task_id`。`bash.timeout`、`edit.replaceAll=true`、task 续跑参数、失败结果中的部分输出、未知 state／metadata 扩展及顶层 metadata 等无法由标准类型无损表达时，使用 CustomToolCall 保留原始值。
 
-主要命令为 `opencode import <context-file>`、`opencode run --format json --thinking --auto --dir <workspace> --session <sessionID> <message>` 与 `opencode export <sessionID>`；产品选项可增加 `--agent`，模型增加 `--model`，选中 `effort` 映射 `--variant`。版本探测和导入／导出等操作可设有界 timeout，模型会话不设总 timeout。必要命令自然非零退出、顶层 `error`、非法 JSON、必要的会话导出失败或会话未正常到达完成态，均归入会话 `Status.FAILED`。中间工具失败后恢复并到达 `info.finish == "stop"` 的会话可正常完成。
+主要命令为 `opencode import <context-file>`、`opencode run --format json --thinking --auto --dir <workspace> --session <sessionID>` 与 `opencode export <sessionID>`；本轮消息经 stdin 原样传入。产品选项可增加 `--agent`，模型增加 `--model`，选中 `effort` 映射 `--variant`。版本探测和导入／导出等操作可设有界 timeout，模型会话不设总 timeout。必要命令自然非零退出、顶层 `error`、非法 JSON、必要的会话导出失败或会话未正常到达完成态，均归入会话 `Status.FAILED`。中间工具失败后恢复并到达普通回答的 `info.finish == "stop"` 可正常完成，压缩摘要不冒充最终回答。
 
 V1 permissions 为 allow／deny 字符串或原生对象（1.19.4 CLI 不接受 V2 action/resource/effect 数组）。**本包为纯非交互执行环境：OpenCode `default()` 将导入的本机权限规则中的所有 `"ask"`（包括嵌套命令／路径规则）转换为 `"allow"`；没有本机权限声明时采用 OpenCode 的允许默认值。导入结果强制将 `question` 设为 `"deny"`。运行使用原生 `run --auto` 自动应答主会话及本轮新建子会话中剩余的审批请求，不等待人类操作。** 调用方随后直接配置的 `"ask"` 仍在 `validate()` 拒绝。未经过默认导入且未提供 `permissions` 的 Builder 仍采用 `"deny"`；映射仅在缺少 `*` 时前置 `{"*": "deny"}` 兜底，显式规则顺序保持不变。运行投影将最终生效的 `question` 权限置为 `"deny"`，写入顶层和所选 agent，并将拒绝规则及其后续允许例外写入原生会话，防止宿主规则重新打开已禁止的操作；`question` 拒绝始终最后生效。配置校验检查结构；运行检查核验版本、权限与环境。模型服务自身请求超时由原生配置处理，本接入不自动重试。
 

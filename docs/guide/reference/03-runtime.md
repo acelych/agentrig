@@ -183,13 +183,14 @@ match result.status:
 - **核心方法**
   - `buildCommand(argv, workspace, paths) -> list[str]`  
     在 `"host"` 模式原样返回 `argv`；在 `"sandbox"` 模式拼装 `bwrap` 原路径白名单隔离命令（按路径深度排序挂载 `workspace` 与 `paths`，拒绝挂载 `/`、`/proc`、`/dev` 及其子路径）。
-  - `execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None) -> ExecutionResult`  
+  - `execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None, cleanup=False) -> ExecutionResult`
     在当前 `Execution` 上串行启动单个新会话组进程（`start_new_session=True`）：
     - `argv`：非空字符串序列，首项非空，任何参数不含 `\0`，不经 shell 解释；
     - `stdin`：UTF-8 字符串，非阻塞写入后关闭管道；
     - `timeout`：可选有限正数（秒），仅用于版本探测、单次 HTTP、导入导出等有界操作；若期限触发中止且无更优先故障，回收后返回 `Status.TIMEOUT`；
     - `env`：可选单次命令覆盖变量，叠加在 `getEnv()` 副本之上，不回写 `EnvConfig`；
     - `on_stdout` / `on_stderr`：可选实时文本回调；
+    - `cleanup`：仅用于取消后的记录导出或资源收尾，启用时必须提供有限正数 `timeout`。启动前已有取消不会阻止收尾，公开取消标记保持置位；启动后的新取消或关闭仍会中断命令。不能用于继续模型会话；
     - **沙箱模式**：找不到 `bwrap` 时返回 `ExecutionResult(Status.FAILED, None, error=...)`，绝不退回 `host`。启用 `--die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --cap-drop ALL`，按路径深度挂载 `workspace` 和 `paths`；明确的预启动策略拒绝返回 `Status.REJECTED`。
 - **取消、终止与关闭**
   - `terminate(process) -> None`（静态方法）：向指定进程组先发 `SIGTERM` 等待 1 秒，未退出则发 `SIGKILL` 并回收。

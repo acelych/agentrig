@@ -8,6 +8,22 @@
 
 ---
 
+## 压缩历史与继续工作
+
+OpenCode 自动压缩后，`ctx.turns` 会追加 `Compaction`，旧历史仍保留。它的 `content` 是会话摘要，`replaces_through` 引用被替代前缀的最后一条 turn，`continuation` 保存产品生成的续跑提示（如有）。摘要不会混进 `result.text`，也不是推理摘要 `Reasoning(SUMMARY)`。
+
+```python
+from agentrig import Compaction
+
+for turn in ctx.turns:
+    if isinstance(turn, Compaction):
+        print(turn.content)
+```
+
+继续工作仍使用 `agent.run(ctx, prompt)`，或保存后通过 `AgentContext.load(ctx.id)` 恢复。适配器先计算有效历史，再准备材料，因此被摘要替代的旧附件不必继续存在。编辑历史时要保留压缩边界引用；修改已概括的内容不会自动重算摘要。
+
+OpenCode 当前支持可准确映射边界的文本摘要、保留尾部与连续压缩；无法重建的原生结构会明确拒绝。Native 暂不支持带压缩记录的上下文，返回 `UNSUPPORTED`。为正确区分回答、摘要和内部续跑，OpenCode 的 `stream/astream` 在权威 export 后交付记录，不能作为运行期间的实时进度接口。
+
 ## 上下文的四个输入层次
 
 写提示词时最容易犹豫的是：一条规范、一份架构文档、一个临时日志文件，分别应该放在哪里？AgentRig 按生效周期把输入分成四层：

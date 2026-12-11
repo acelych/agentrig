@@ -204,6 +204,14 @@ classDiagram
         class Answer {
             +content : String
         }
+        class Compaction {
+            +Compaction(content, replaces_through, continuation=None, *, id=None)
+            +content : String
+            +replaces_through : String
+            +continuation : Optional~String~
+            +validate()
+            +toJson() Mapping
+        }
         class ToolCall {
             <<abstract>>
             +call_id : String
@@ -393,6 +401,10 @@ classDiagram
             +existing_ids : Set~String~
             +consumed : Set~Tuple~
             +event_error : bool
+            +prompt_id : Optional~String~
+            +message_turn_ids : Mapping~String,List~
+            +export_ready : bool
+            +observed_parts : Mapping~Tuple,Mapping~
             +readExport(document)
             +readEvent(line)
             +mergePart(message, part)
@@ -423,11 +435,13 @@ classDiagram
             +cfg : AgentConfig
             -_active_process : Optional~Popen~
             -_cancel_requested : Event
+            -_cancel_generation : int
+            -_cancel_lock : Lock
             -_process_lock : RLock
             -_closed : bool
             +Execution(cfg)
             +buildCommand(argv, workspace, paths) List~String~
-            +execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None) ExecutionResult
+            +execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None, cleanup=False) ExecutionResult
             +cancel()
             +resetCancellation()
             +cancellationRequested() bool
@@ -480,7 +494,7 @@ classDiagram
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> AgentContext : 运行期借用与实时追加
     Agent ..> AgentResult : «create»
-    Agent ..> TurnContext : stream／astream 实时产出
+    Agent ..> TurnContext : stream／astream 按产品交付时机产出
     Agent ..> AgentConfigBuilder : 构造参数
     AgentResult --> Status : status
     AgentResult o-- "0..*" CliToolResult : cli_tools
@@ -523,6 +537,7 @@ classDiagram
     Prompt --|> TurnContext
     Reasoning --|> TurnContext
     Answer --|> TurnContext
+    Compaction --|> TurnContext
     ToolCall --|> TurnContext
     Reasoning --> ReasoningState : state
     ToolCall --> Status : status

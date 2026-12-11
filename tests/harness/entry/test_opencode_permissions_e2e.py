@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from contextlib import contextmanager
 import shutil
 import subprocess
 from threading import Thread
@@ -11,15 +12,15 @@ import pytest
 
 from agentrig import Json
 from agentrig import (
-    Agent, AgentConfigBuilder, AgentContext, ApiFormat, EnvConfigBuilder, ModelSpec, ProviderSpec, Status,
+    Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, Compaction, CustomToolCall, EnvConfigBuilder, ModelSpec, Prompt, ProviderSpec, Status,
 )
 
 
 pytestmark = [pytest.mark.e2e, pytest.mark.fake_model]
 
 
-@pytest.mark.parametrize("policy", ["auto", "selected-agent-deny", "global-trailing-deny", "nested-trailing-deny"])
-def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy):
+@pytest.fixture
+def localOpenCode(tmp_path, monkeypatch):
     if shutil.which("opencode") is None:
         pytest.skip("OpenCode 1.19.4 is required")
     for key in tuple(os.environ):
@@ -39,10 +40,52 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy):
     monkeypatch.setattr(EnvConfigBuilder, "HOME", rig_home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", rig_home / "cache")
-
-    allowed, blocked = "printf allowed > allowed.txt", "printf blocked > blocked.txt"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    return workspace
+
+
+class LocalModelHandler(BaseHTTPRequestHandler):
+    def readRequest(self):
+        return Json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+
+    def reply(self, delta, finish="stop", prompt_tokens=100):
+        chunks = [{"role": "assistant", **delta}, {}, {}]
+        body = "".join("data: " + json.dumps({
+            "id": "response", "object": "chat.completion.chunk", "created": 1, "model": "local-model",
+            "choices": [{"index": 0, "delta": item, "finish_reason": end}] if i < 2 else [],
+            **({"usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 10,
+                          "total_tokens": prompt_tokens + 10}} if i == 2 else {}),
+        }) + "\n\n" for i, (item, end) in enumerate(zip(chunks, (None, finish, None)))) + "data: [DONE]\n\n"
+        content = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def localModel(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE,
+                               f"http://127.0.0.1:{server.server_port}/v1", "test-key")
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("policy", ["auto", "selected-agent-deny", "global-trailing-deny", "nested-trailing-deny"])
+def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, localOpenCode):
+
+    allowed, blocked = "printf allowed > allowed.txt", "printf blocked > blocked.txt"
+    workspace = localOpenCode
     sample = workspace / "sample.txt"
     sample.write_text("workspace read succeeded", encoding="utf-8")
     config = tmp_path / "opencode.json"
@@ -71,9 +114,9 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy):
     requests = []
     child_prompt = "Read the workspace sample for the child probe."
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(LocalModelHandler):
         def do_POST(self):
-            request = Json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            request = self.readRequest()
             child = any(child_prompt in json.dumps(message["content"]) for message in request["messages"]
                         if message["role"] == "user")
             requests.append((child, request))
@@ -94,44 +137,23 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy):
                         "name": name, "arguments": json.dumps(arguments),
                     }} for index, (call_id, name, arguments) in enumerate(calls)
                 ]}, "tool_calls"
-            chunks = [{"role": "assistant", **delta}, {}]
-            body = "".join("data: " + json.dumps({
-                "id": "response", "object": "chat.completion.chunk", "created": 1, "model": "local-model",
-                "choices": [{"index": 0, "delta": item, "finish_reason": end}],
-            }) + "\n\n" for item, end in zip(chunks, (None, finish))) + "data: [DONE]\n\n"
-            content = body.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
+            self.reply(delta, finish)
 
-        def log_message(self, *args):
-            pass
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            api_format = ApiFormat.OPENAI_COMPATIBLE
-            spec = ProviderSpec("local", api_format, f"http://127.0.0.1:{server.server_port}/v1", "test-key")
-            saved = AgentConfigBuilder().harness.name("opencode").provider.providers([spec])
-            saved.provider.model(ModelSpec("local", api_format, "local-model")).writeHomeConfig()
-            builder = AgentConfigBuilder.default().env.workspace(workspace)
-            if policy == "auto":
-                builder.env.env_vals({"OPENCODE_CONFIG": str(runtime_config)})
-            if policy == "global-trailing-deny":
-                builder.harness.options({"agent": "review", "permissions": {"read": "allow", "*": "deny"}})
-            elif policy == "nested-trailing-deny":
-                builder.harness.options({"agent": "review", "permissions": {
-                    "*": "allow", "bash": {allowed: "allow", "*": "deny"},
-                }})
-            context = AgentContext()
-            with Agent(builder) as agent:
-                result = agent.run(context, "Run the main and child permission probes.")
-        finally:
-            server.shutdown()
-            thread.join()
+    with localModel(Handler) as spec:
+        saved = AgentConfigBuilder().harness.name("opencode").provider.providers([spec])
+        saved.provider.model(ModelSpec("local", spec.api_format, "local-model")).writeHomeConfig()
+        builder = AgentConfigBuilder.default().env.workspace(workspace)
+        if policy == "auto":
+            builder.env.env_vals({"OPENCODE_CONFIG": str(runtime_config)})
+        if policy == "global-trailing-deny":
+            builder.harness.options({"agent": "review", "permissions": {"read": "allow", "*": "deny"}})
+        elif policy == "nested-trailing-deny":
+            builder.harness.options({"agent": "review", "permissions": {
+                "*": "allow", "bash": {allowed: "allow", "*": "deny"},
+            }})
+        context = AgentContext()
+        with Agent(builder) as agent:
+            result = agent.run(context, "Run the main and child permission probes.")
 
     assert result.status is Status.SUCCEEDED, result.error
     if policy != "auto":
@@ -155,3 +177,95 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy):
     assert feedback.keys() == {"allowed", "blocked", "read", "child-task", "child-read"}
     assert all("workspace read succeeded" in feedback[key] for key in ("read", "child-read"))
     assert "Child finished" in feedback["child-task"]
+
+
+def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
+    old_file = localOpenCode / "old.txt"
+    old_file.write_text("Old attachment contents", encoding="utf-8")
+    old_prompt, old_answer = Prompt("Old prefix prompt", [old_file]), Answer("Old prefix answer")
+    first_prompt = 'Retain this "quoted" prompt.\nAnd keep this line.'
+    second_prompt = "This is the next explicit user request."
+    third_prompt = "This is the third explicit user request."
+    summary_text = "Summary of the removed prefix."
+    first_answer, second_answer = "Actual answer after compacting.", "Actual answer on replay."
+    second_summary, third_answer = "Second compacted summary.", "Actual answer on third run."
+    requests = []
+
+    class Handler(LocalModelHandler):
+        def do_POST(self):
+            request = self.readRequest()
+            messages = [message for message in request["messages"] if message["role"] != "system"]
+            requests.append(messages)
+            if len(requests) in (1, 4):
+                self.reply({"tool_calls": [{"index": 0, "id": f"read-tail-{len(requests)}", "type": "function",
+                            "function": {"name": "read", "arguments": json.dumps({"filePath": str(sample)})}}]},
+                           "tool_calls", prompt_tokens=7900)
+            else:
+                self.reply({"content": {2: summary_text, 3: first_answer, 5: second_summary,
+                                         6: second_answer}.get(len(requests), third_answer)})
+
+    sample = localOpenCode / "tail.txt"
+    sample.write_text("Retained tool output", encoding="utf-8")
+    context = AgentContext(turns=[old_prompt, old_answer])
+    with localModel(Handler) as spec:
+        builder = AgentConfigBuilder().harness.name("opencode").harness.options({"permissions": {"read": "allow"}})
+        builder.env.workspace(localOpenCode).env.env_vals({"OPENCODE_CONFIG_CONTENT": json.dumps({
+            "compaction": {"auto": True, "tail_turns": 1},
+        })})
+        builder.provider.providers([spec]).provider.model(ModelSpec(
+            "local", spec.api_format, "local-model", context_window=8192, max_tokens=512,
+        ))
+        with Agent(builder) as agent:
+            first = agent.run(context, first_prompt)
+            assert first.status is Status.SUCCEEDED, (first.error, requests)
+            assert first.text == first_answer, requests
+            compaction, = [turn for turn in context.turns if isinstance(turn, Compaction)]
+            assert compaction.content == summary_text
+            assert compaction.replaces_through == old_answer.id and compaction.continuation
+            old_file.unlink()
+            old_tool = CustomToolCall("old-tool", Status.SUCCEEDED, "native", "old", {}, {}, None)
+            context.turns.insert(1, old_tool)
+            first_history = [turn.toJson() for turn in context.turns]
+            second = agent.run(context, second_prompt)
+            assert second.status is Status.SUCCEEDED, second.error
+            assert second.text == second_answer
+            compacted = [turn for turn in context.turns if isinstance(turn, Compaction)]
+            assert len(compacted) == 2 and compacted[1].content == second_summary
+            assert compacted[1].replaces_through == first_history[-1]["id"]
+            saved_turns = [turn.toJson() for turn in context.turns]
+            storage = localOpenCode.parent / "saved-contexts"
+            context.save(storage)
+            context = AgentContext.load(context.id, storage)
+            assert [turn.toJson() for turn in context.turns] == saved_turns
+            third = agent.run(context, third_prompt)
+            assert third.status is Status.SUCCEEDED, third.error
+            assert third.text == third_answer
+
+    assert [turn.toJson() for turn in context.turns[:3]] == [turn.toJson() for turn in (old_prompt, old_tool, old_answer)]
+    assert [turn.toJson() for turn in context.turns[:len(first_history)]] == first_history
+    assert [turn.content for turn in context.turns if isinstance(turn, Prompt)] == [
+        old_prompt.content, first_prompt, second_prompt, third_prompt,
+    ]
+    initial, summarizing, continued, replay, summarizing_again, continued_again, final_replay = requests
+    initial_user = [message["content"] for message in initial if message["role"] == "user"]
+    assert old_prompt.content in initial_user[0] and "Old attachment contents" in initial_user[0]
+    assert initial_user[1:] == [first_prompt]
+    assert old_answer.content in summarizing[-1]["content"]
+    assert continued == replay[:-2]
+    assert [(message["role"], message["content"]) for message in replay[-2:]] == [
+        ("assistant", first_answer), ("user", second_prompt),
+    ]
+    assert [(message["role"], message["content"]) for message in continued
+            if message["role"] in ("user", "assistant") and message.get("content")][-4:] == [
+        ("user", "What did we do so far?"), ("assistant", summary_text),
+        ("user", first_prompt), ("user", compaction.continuation),
+    ]
+    assert any(message["role"] == "tool" and "Retained tool output" in message["content"] for message in replay)
+    assert "Old attachment contents" not in json.dumps(requests[2:])
+    assert summary_text in summarizing_again[-1]["content"]
+    assert continued_again == final_replay[:-2]
+    assert [(message["role"], message["content"]) for message in final_replay[-2:]] == [
+        ("assistant", second_answer), ("user", third_prompt),
+    ]
+    assert summary_text not in json.dumps(final_replay) and first_prompt not in json.dumps(final_replay)
+    assert second_summary in json.dumps(final_replay)

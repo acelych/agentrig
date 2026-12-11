@@ -6,7 +6,10 @@ from threading import Event, Thread, get_ident
 
 import pytest
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt, EnvConfigBuilder, Status
+from agentrig import (
+    Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, Compaction, EnvConfigBuilder,
+    ModelSpec, Prompt, ProviderSpec, Status,
+)
 import agentrig.agent as agent_module
 from agentrig.harness import Harness, HarnessFactory, HarnessContext, HarnessSerializer
 import agentrig.harness as products
@@ -158,6 +161,29 @@ def test_context_persistence_is_independent_of_agent_lifecycle(tmp_path, agent):
     agent.close()
     assert (ctx_dir / (context.id + ".json")).read_bytes() == saved
     assert AgentContext.load(context.id, ctx_dir).toJson() == context.toJson()
+
+
+@pytest.mark.integration
+def test_native_run_rejects_compaction_without_replaying_history(tmp_path, monkeypatch):
+    api_format = ApiFormat.OPENAI_COMPATIBLE
+    model = ModelSpec("test", api_format, "mock-model")
+    provider = ProviderSpec("test", api_format, "https://example.test/v1", "test-key")
+    builder = AgentConfigBuilder().harness.name("native").env.workspace(tmp_path)
+    builder.provider.providers([provider]).provider.model(model)
+    prompt = Prompt("start", ["no-longer-present.txt"])
+    context = AgentContext(turns=[prompt, Compaction("summary", prompt.id)])
+    before = context.toJson()
+
+    def unexpected_execution(*args, **kwargs):
+        pytest.fail("unsupported history reached execution")
+
+    with Agent(builder) as native:
+        monkeypatch.setattr(native.exe, "execute", unexpected_execution)
+        result = native.run(context, "continue")
+
+    assert result.status is Status.UNSUPPORTED
+    assert result.added_turn_ids == ()
+    assert context.toJson() == before
 
 
 @pytest.mark.integration
@@ -462,6 +488,45 @@ def test_duplicate_emission_fails_without_corrupting_context(agent, monkeypatch)
     result = agent.run(context, "prompt")
     assert result.status is Status.FAILED and result.error
     assert [turn.content for turn in context.turns] == ["prompt", "once"]
+    assert result.added_turn_ids == tuple(turn.id for turn in context.turns)
+
+
+@pytest.mark.integration
+def test_compaction_emission_with_missing_reference_fails_without_delivery(agent, monkeypatch):
+    earlier = Prompt("earlier")
+    context = AgentContext(turns=[earlier])
+
+    def run(self, execution, product, result, on_turn=None):
+        on_turn(Compaction("summary", "missing"))
+        result.markSucceeded()
+
+    monkeypatch.setattr(Product, "_run", run)
+    result, = agent.stream(context, "prompt")
+    assert result.status is Status.FAILED
+    assert result.added_turn_ids == ()
+    assert context.turns == [earlier]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("include_answer", [False, True], ids=["current-prompt", "earlier-answer"])
+def test_compaction_emission_can_reference_a_turn_from_the_current_run(agent, monkeypatch, include_answer):
+    context = AgentContext()
+    prompt = Prompt("prompt")
+    earlier = [Answer("answer")] if include_answer else []
+    target = earlier[0] if earlier else prompt
+    summary = Compaction("summary", target.id)
+
+    def run(self, execution, product, result, on_turn=None):
+        for turn in [*earlier, summary]:
+            on_turn(turn)
+        result.markSucceeded()
+
+    monkeypatch.setattr(Product, "_run", run)
+    *delivered, result = agent.stream(context, prompt)
+    assert delivered == [*earlier, summary]
+    assert context.turns == [prompt, *delivered]
+    context.validate()
+    assert result.status is Status.SUCCEEDED
     assert result.added_turn_ids == tuple(turn.id for turn in context.turns)
 
 

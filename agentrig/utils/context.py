@@ -142,7 +142,7 @@ class TurnContext(ABC):
             raise ValueError("turn document requires type")
         if not isinstance(value.get("id"), str) or not value["id"]:
             raise ValueError("turn document requires id")
-        types = {"prompt": Prompt, "reasoning": Reasoning, "answer": Answer,
+        types = {"prompt": Prompt, "reasoning": Reasoning, "answer": Answer, "compaction": Compaction,
                  "read": ReadToolCall, "write": WriteToolCall, "edit": EditToolCall, "grep": GrepToolCall,
                  "glob": GlobToolCall, "bash": BashToolCall, "webfetch": WebFetchToolCall,
                  "subagent": SubagentToolCall, "custom": CustomToolCall}
@@ -239,6 +239,28 @@ class Answer(TurnContext):
     def toJson(self):
         self.validate()
         return {"type": "answer", "id": self.id, "content": self.content}
+
+class Compaction(TurnContext):
+    def __init__(self, content, replaces_through, continuation=None, *, id=None):
+        super().__init__(id)
+        self.content = content
+        self.replaces_through = replaces_through
+        self.continuation = continuation
+        self.validate()
+
+    def validate(self):
+        super().validate()
+        if not isinstance(self.content, str) or not self.content:
+            raise ValueError("compaction content must be a nonempty string")
+        if not isinstance(self.replaces_through, str) or not self.replaces_through:
+            raise ValueError("replaces_through must be a nonempty turn id")
+        if self.continuation is not None and (not isinstance(self.continuation, str) or not self.continuation):
+            raise ValueError("continuation must be a nonempty string or None")
+
+    def toJson(self):
+        self.validate()
+        return {"type": "compaction", "id": self.id, "content": self.content,
+                "replaces_through": self.replaces_through, "continuation": self.continuation}
 
 class ToolCall(TurnContext, ABC):
     def __init__(self, call_id, status, error, *, id=None):
@@ -483,6 +505,8 @@ class AgentContext:
             turn.validate()
             if turn.id in seen:
                 raise ValueError("duplicate turn id")
+            if isinstance(turn, Compaction) and turn.replaces_through not in seen:
+                raise ValueError("compaction must reference an earlier turn")
             seen.add(turn.id)
 
     def toJson(self):

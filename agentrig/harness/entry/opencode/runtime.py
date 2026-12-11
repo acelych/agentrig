@@ -28,10 +28,7 @@ class OpenCodeHarness(Harness):
 
     def _run(self, execution, context, result, on_turn=None):
         def emit():
-            while True:
-                turns = self.serializer.deserialize(context)
-                if not turns:
-                    break
+            while turns := self.serializer.deserialize(context):
                 for turn in turns:
                     if isinstance(turn, Answer):
                         result.appendText(turn.content)
@@ -50,11 +47,12 @@ class OpenCodeHarness(Harness):
         program = str(executable)
         for message in context.document["messages"]:
             info = message["info"]
-            info["agent"] = agent
+            if not info.get("summary"):
+                info["agent"] = agent
             if info["role"] == "user":
                 info["model"] = {"providerID": provider_id, "modelID": model_id}
             else:
-                info.update({"mode": agent, "providerID": provider_id, "modelID": model_id})
+                info.update({"mode": info["agent"], "providerID": provider_id, "modelID": model_id})
         try:
             overlay = Json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
             if not isinstance(overlay, dict):
@@ -124,7 +122,7 @@ class OpenCodeHarness(Harness):
             if private_cache and any(cache.iterdir()):
                 return result.markFailed("OpenCode private cache contains stale run data")
             run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=cache))
-            env = {}
+            env = {"OPENCODE_DISABLE_PRUNE": "1"}
             if private_cache:
                 for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                                   ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
@@ -198,44 +196,50 @@ class OpenCodeHarness(Harness):
                 command.extend(["--model", f"{model.provider}/{model.name}"])
                 if model.effort:
                     command.extend(["--variant", model.effort])
-            command.append(context.message)
-
             def receive(line):
                 if not line.strip():
                     return
                 try:
                     context.readEvent(line)
-                    emit()
-                except (ValueError, TypeError, NotImplementedError):
+                except (ValueError, TypeError):
                     context.event_error = True
 
-            run = execution.execute(command, env=env, on_stdout=receive)
-            if run.status is Status.CANCELLED and not context.event_error:
+            run = execution.execute(command, stdin=context.message or "", env=env, on_stdout=receive)
+            cancelled = run.status is Status.CANCELLED or execution.cancellationRequested()
+            failed = context.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
+            cleanup = {"cleanup": True} if run.status is Status.CANCELLED else {}
+            exported = execution.execute([program, "export", context.session_id], timeout=30, env=env, **cleanup)
+            cancelled = cancelled or exported.status is Status.CANCELLED or execution.cancellationRequested()
+            if exported.status is not Status.SUCCEEDED:
+                if cancelled and not failed:
+                    return result.markCancelled()
+                return result.markFailed("OpenCode session export failed")
+            try:
+                context.readExport(Json.loads(exported.stdout))
+                messages = [info for item in context.document["messages"] if isinstance(item, dict)
+                            and isinstance(info := item.get("info"), dict)
+                            and info.get("role") == "assistant" and isinstance(info.get("id"), str)
+                            and info["id"] not in context.existing_ids]
+                for info in messages:
+                    error = info.get("error")
+                    if error is not None and not (cancelled and isinstance(error, dict)
+                                                   and error.get("name") == "MessageAbortedError"):
+                        failed = True
+                emit()
+            except (NotImplementedError, EOFError, ValueError, TypeError) as error:
+                if failed:
+                    return result.markFailed(str(error))
+                if cancelled and isinstance(error, (EOFError, NotImplementedError)):
+                    return result.markCancelled()
+                if isinstance(error, NotImplementedError):
+                    return result.markUnsupported(str(error))
+                return result.markFailed(str(error))
+            if failed:
+                return result.markFailed("OpenCode run or session did not finish successfully")
+            if cancelled or execution.cancellationRequested():
                 return result.markCancelled()
-            exported = execution.execute([program, "export", context.session_id], timeout=30, env=env)
-            if (exported.status is Status.CANCELLED and run.status is Status.SUCCEEDED
-                    and not context.event_error):
-                return result.markCancelled()
-            export_error = exported.status is not Status.SUCCEEDED
-            if not export_error:
-                try:
-                    context.readExport(Json.loads(exported.stdout))
-                except (ValueError, TypeError, NotImplementedError):
-                    export_error = True
-                try:
-                    emit()
-                except (ValueError, TypeError, NotImplementedError):
-                    export_error = True
-            messages = [item for item in context.document["messages"]
-                        if item["info"].get("role") == "assistant"
-                        and item["info"]["id"] not in context.existing_ids]
-            finish = messages[-1]["info"].get("finish") if messages else None
-            unfinished_tools = any(
-                part.get("type") == "tool" and part["state"].get("status") in ("pending", "running")
-                for item in messages for part in item["parts"]
-            ) if not export_error and not context.event_error else False
-            if (run.status is not Status.SUCCEEDED or context.event_error
-                    or export_error or finish != "stop" or unfinished_tools):
+            final = messages[-1] if messages else {}
+            if final.get("summary") or final.get("finish") != "stop":
                 return result.markFailed("OpenCode run or session did not finish successfully")
             return result.markSucceeded()
         finally:
@@ -247,19 +251,6 @@ class OpenCodeHarness(Harness):
                         warnings.warn(f"Failed to remove OpenCode run directory: {error}", ResourceWarning)
                     except Warning:
                         pass
-            try:
-                emit()
-            except (ValueError, TypeError, NotImplementedError) as error:
-                if result.status is not Status.FAILED:
-                    result.markFailed(str(error) or type(error).__name__)
-            except KeyboardInterrupt:
-                if result.status is not Status.FAILED:
-                    result.markCancelled()
-            except BaseException as error:
-                if result.status is not Status.FAILED:
-                    result.markFailed(f"{type(error).__name__}: {error}")
-                if not isinstance(error, Exception):
-                    raise
 
 class OpenCodeHarnessFactory(HarnessFactory):
     """Create the OpenCode product family."""

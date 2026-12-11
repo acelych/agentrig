@@ -4,7 +4,7 @@ import stat
 
 import pytest
 
-from agentrig import AgentContext, EnvConfigBuilder, Json, Prompt
+from agentrig import AgentContext, Answer, Compaction, EnvConfigBuilder, Json, Prompt
 
 pytestmark = pytest.mark.integration
 
@@ -87,3 +87,30 @@ def test_failed_context_write_does_not_advance_revision(tmp_path, monkeypatch):
     assert [turn.content for turn in AgentContext.load(context.id, tmp_path).turns] == ["saved"]
     context.save(tmp_path)
     assert context.revision == 2
+
+
+def test_compaction_history_survives_save_load_and_fork(tmp_path):
+    target = Prompt("start")
+    tail = Answer("keep this reply")
+    first = Compaction("first summary", target.id, "continue")
+    second = Compaction("next summary", first.id)
+    context = AgentContext(turns=[target, tail, first, second])
+    context.save(tmp_path)
+
+    loaded = AgentContext.load(context.id, tmp_path)
+    assert loaded.toJson() == context.toJson()
+    forked = loaded.fork()
+    assert forked.id != loaded.id
+    assert [turn.id for turn in forked.turns] == [target.id, tail.id, first.id, second.id]
+    forked_first, forked_second = forked.turns[2:]
+    assert isinstance(forked_first, Compaction) and isinstance(forked_second, Compaction)
+    assert (forked_first.replaces_through, forked_first.continuation) == (target.id, "continue")
+    assert forked_second.replaces_through == first.id
+
+    forked_first.content = "branch summary"
+    forked.save(tmp_path)
+    assert AgentContext.load(forked.id, tmp_path).turns[2].content == "branch summary"
+    loaded.turns.remove(loaded.turns[0])
+    with pytest.raises(ValueError):
+        loaded.save(tmp_path)
+    assert AgentContext.load(context.id, tmp_path).toJson() == context.toJson()

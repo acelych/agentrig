@@ -100,13 +100,23 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
 
     # OpenCode bash output replays cleanly in Native (with input=None).
     exported = opencode.serialize(AgentContext(turns=[Prompt("list")]), tmp_path)
-    exported.readExport({"info": {"id": exported.session_id}, "messages": [{
-        "info": {"id": "reply", "role": "assistant"}, "parts": [{
-            "id": "part", "type": "tool", "tool": "bash", "callID": "c2",
-            "state": {"status": "completed", "input": {"command": "ls -la"},
-                      "output": "files\n", "metadata": {"output": "files\n", "exit": 0, "truncated": False}},
-        }],
-    }]})
+    session = exported.session_id
+    exported.readExport({"info": {"id": session}, "messages": [
+        {
+            "info": {"id": "prompt", "sessionID": session, "role": "user"},
+            "parts": [{"id": "prompt-text", "sessionID": session, "messageID": "prompt",
+                       "type": "text", "text": "list"}],
+        },
+        {
+            "info": {"id": "reply", "sessionID": session, "role": "assistant", "parentID": "prompt"},
+            "parts": [{
+                "id": "part", "sessionID": session, "messageID": "reply",
+                "type": "tool", "tool": "bash", "callID": "c2",
+                "state": {"status": "completed", "input": {"command": "ls -la"},
+                          "output": "files\n", "metadata": {"output": "files\n", "exit": 0, "truncated": False}},
+            }],
+        },
+    ]})
     oc_tool, = opencode.deserialize(exported)
     assert isinstance(oc_tool, BashToolCall)
     replayed_native = native.serialize(AgentContext(turns=[Prompt("list"), oc_tool, Prompt("next")]), tmp_path)

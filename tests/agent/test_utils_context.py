@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from agentrig import Json
+from agentrig import Compaction, Json
 from agentrig.utils.context import (
     AgentContext, Answer, BashToolCall, CustomToolCall, EditToolCall,
     GrepToolCall, PersistContext, ProjectContext, Prompt, ReadToolCall,
@@ -77,6 +77,55 @@ def test_strict_documents_and_mutable_list_validation():
     document["skills"] = None
     with pytest.raises(ValueError):
         TurnContext.fromJson(document)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("content", ""), ("content", 1),
+    ("replaces_through", ""), ("replaces_through", None),
+    ("continuation", ""), ("continuation", 1),
+])
+def test_compaction_validates_fields_at_construction_and_after_edit(field, value):
+    valid = {"content": "summary", "replaces_through": "earlier"}
+    with pytest.raises(ValueError):
+        Compaction(**(valid | {field: value}))
+    compaction = Compaction(**valid)
+    setattr(compaction, field, value)
+    with pytest.raises(ValueError):
+        compaction.toJson()
+
+
+def test_compaction_without_continuation_uses_explicit_json_null():
+    document = Compaction("summary", "earlier", id="compacted").toJson()
+    assert document == {"type": "compaction", "id": "compacted", "content": "summary",
+                        "replaces_through": "earlier", "continuation": None}
+    assert isinstance(TurnContext.fromJson(document), Compaction)
+    del document["continuation"]
+    with pytest.raises(ValueError):
+        TurnContext.fromJson(document)
+
+
+@pytest.mark.parametrize("order", [
+    ("compaction",),
+    ("compaction", "target"),
+    ("target", "compaction", "duplicate"),
+])
+def test_context_rejects_invalid_compaction_references_after_edit(order):
+    target = Prompt("earlier", id="target")
+    compaction = Compaction("summary", target.id)
+    context = AgentContext(turns=[target, compaction])
+    turns = {"target": target, "compaction": compaction, "duplicate": Answer("later", id=target.id)}
+    context.turns[:] = [turns[key] for key in order]
+    with pytest.raises(ValueError):
+        context.validate()
+    with pytest.raises(ValueError):
+        context.fork()
+
+
+def test_context_rejects_compaction_that_references_itself():
+    context = AgentContext()
+    context.turns.append(Compaction("summary", "self", id="self"))
+    with pytest.raises(ValueError):
+        context.validate()
 
 
 def test_tool_validation_and_json_values():

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..serializer import HarnessContext, HarnessSerializer
 from ...utils.context import (
-    Answer, BashToolCall, CustomToolCall, Prompt, Reasoning, ReasoningState,
+    Answer, BashToolCall, Compaction, CustomToolCall, Prompt, Reasoning, ReasoningState,
 )
 from ...utils.misc import Json, Status
 
@@ -144,6 +144,8 @@ class NativeSerializer(HarnessSerializer):
         context.validate()
         if not isinstance(workspace, (str, Path)):
             raise TypeError("workspace must be str or Path")
+        if any(isinstance(turn, Compaction) for turn in context.turns):
+            raise NotImplementedError("Native cannot represent Compaction")
         workspace = Path(workspace)
         system = context.persist.system
         project = context.persist.project

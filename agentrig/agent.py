@@ -16,7 +16,7 @@ import warnings
 
 from .clits import CliTool
 from .utils.configbuilder import AgentConfigBuilder
-from .utils.context import AgentContext, PersistContext, Prompt, TurnContext
+from .utils.context import AgentContext, Compaction, PersistContext, Prompt, TurnContext
 from .utils.result import AgentResult
 from .utils.misc import Status
 from .exec.execution import Execution
@@ -257,6 +257,10 @@ class Agent:
                     item.validate()
                 except Exception:
                     valid = False
+            if valid and isinstance(item, Compaction):
+                target = item.replaces_through
+                valid = ((not promptAppended and target == prompt.id)
+                         or any(turn.id == target for turn in context.turns))
             if (not valid or item.id == prompt.id
                     or any(turn.id == item.id for turn in context.turns)):
                 failure = "Harness emitted an invalid or duplicate turn"

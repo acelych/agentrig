@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ...serializer import HarnessContext, HarnessSerializer
 from ....utils.context import (
-    Answer, BashToolCall, CustomToolCall, EditToolCall, GrepToolCall, GlobToolCall, Prompt,
+    Answer, BashToolCall, Compaction, CustomToolCall, EditToolCall, GrepToolCall, GlobToolCall, Prompt,
     ReadToolCall, Reasoning, ReasoningState, SubagentToolCall, ToolCall,
     WebFetchToolCall, WriteToolCall,
 )
@@ -21,7 +21,7 @@ from ....utils.misc import Json, Status
 class OpenCodeContext(HarnessContext):
     """Private import document and the turns obtained from this run's export."""
 
-    def __init__(self, document, message, system, workspace):
+    def __init__(self, document, message, system, workspace, *, prompt_id=None, message_turn_ids=None):
         self.document = document
         self.message = message
         self.system = system
@@ -30,47 +30,39 @@ class OpenCodeContext(HarnessContext):
         self.existing_ids = {item["info"]["id"] for item in document["messages"]}
         self.consumed = set()
         self.event_error = False
+        self.prompt_id = prompt_id
+        self.message_turn_ids = {} if message_turn_ids is None else message_turn_ids
+        self.export_ready = False
+        self.observed_parts = {}
 
     def readExport(self, document):
         if not isinstance(document, dict) or not isinstance(document.get("info"), dict) or document["info"].get("id") != self.session_id or not isinstance(document.get("messages"), list):
             raise ValueError("Invalid OpenCode export session")
-        seen = set()
-        exported_parts = set()
-        for message in document["messages"]:
-            if not isinstance(message, dict) or not isinstance(message.get("info"), dict) or not isinstance(message.get("parts"), list):
-                raise ValueError("Invalid OpenCode export message")
-            info = message["info"]
-            identifier, role = info.get("id"), info.get("role")
-            if not isinstance(identifier, str) or identifier in seen or role not in ("user", "assistant"):
-                raise ValueError("Invalid OpenCode export message identity")
-            seen.add(identifier)
-            existing = next((item for item in self.document["messages"] if item["info"]["id"] == identifier), None)
-            if existing is None:
-                existing = {"info": deepcopy(info), "parts": []}
-                self.document["messages"].append(existing)
-            for part in message["parts"]:
-                if not isinstance(part, dict) or not isinstance(part.get("id"), str) or not part["id"]:
-                    raise ValueError("Invalid OpenCode part identity")
-                exported_parts.add((identifier, part["id"]))
-                if identifier not in self.existing_ids:
-                    self.mergePart(existing, part)
-            if identifier not in self.existing_ids:
-                existing["info"].update(deepcopy(info))
-        if not self.consumed.issubset(exported_parts):
-            raise ValueError("OpenCode export omitted a consumed part")
+        imported = [item for item in self.document["messages"] if item["info"]["id"] in self.existing_ids]
+        messages = document["messages"]
+        if len(messages) < len(imported):
+            raise ValueError("OpenCode export omitted imported messages")
+        for old, actual in zip(imported, messages):
+            if not isinstance(actual, dict) or not isinstance(actual.get("info"), dict):
+                raise ValueError("Invalid OpenCode imported message")
+            fields = ("id", "sessionID", "role", "parentID", "summary", "finish", "error",
+                      "model", "modelID", "providerID", "variant", "system", "tools", "format")
+            if any(not self.jsonEqual(old["info"].get(key), actual["info"].get(key)) for key in fields):
+                raise ValueError("OpenCode export changed imported message semantics")
+            if not self.jsonEqual(old["parts"], actual.get("parts")):
+                raise ValueError("OpenCode export changed imported parts")
+        self.document = deepcopy(document)
+        self.export_ready = True
 
     def mergePart(self, message, part):
         if not isinstance(part, dict) or not isinstance(part.get("id"), str) or not part["id"]:
             raise ValueError("Invalid OpenCode part identity")
-        for index, old in enumerate(message["parts"]):
-            if old.get("id") == part["id"]:
-                if (message["info"]["id"], part["id"]) in self.consumed:
-                    if not self.jsonEqual(old, part):
-                        raise ValueError("OpenCode consumed part differs from its previous value")
-                    return
-                message["parts"][index] = deepcopy(part)
-                return
-        message["parts"].append(deepcopy(part))
+        key = (message, part["id"])
+        if key in self.observed_parts:
+            if not self.jsonEqual(self.observed_parts[key], part):
+                raise ValueError("OpenCode observed conflicting values for one part")
+            return
+        self.observed_parts[key] = deepcopy(part)
 
     @classmethod
     def jsonEqual(cls, left, right):
@@ -97,11 +89,11 @@ class OpenCodeContext(HarnessContext):
                 or part.get("sessionID") != self.session_id
                 or not isinstance(part.get("messageID"), str) or not part["messageID"]):
             raise ValueError("Invalid OpenCode event part")
-        message = next((item for item in self.document["messages"] if item["info"]["id"] == part["messageID"]), None)
-        if message is None:
-            message = {"info": {"id": part["messageID"], "role": "assistant"}, "parts": []}
-            self.document["messages"].append(message)
-        self.mergePart(message, part)
+        if part["type"] in ("text", "reasoning") and not isinstance(part.get("text"), str):
+            raise ValueError("Invalid OpenCode event text")
+        if self.export_ready or part["messageID"] in self.existing_ids:
+            raise ValueError("OpenCode event is not for a new message")
+        self.mergePart(part["messageID"], part)
 
 
 class OpenCodeSerializer(HarnessSerializer):
@@ -475,6 +467,18 @@ class OpenCodeSerializer(HarnessSerializer):
         workspace = Path(workspace)
         system = context.persist.system
         project = context.persist.project
+        current = context.turns[-1] if context.turns and isinstance(context.turns[-1], Prompt) else None
+        history = context.turns[:-1] if current is not None else context.turns
+        positions = {turn.id: index for index, turn in enumerate(history)}
+        prior_compaction = -1
+        boundary = -1
+        for index, turn in enumerate(history):
+            if isinstance(turn, Compaction):
+                boundary = positions[turn.replaces_through]
+                if boundary < prior_compaction:
+                    raise NotImplementedError("OpenCode cannot replay a tail containing a superseded summary")
+                prior_compaction = index
+        history = history[boundary + 1:]
 
         def prompt(turn):
             files = [
@@ -492,20 +496,59 @@ class OpenCodeSerializer(HarnessSerializer):
         session = "ses_" + uuid4().hex
         now = int(time.time() * 1000)
         document = {"info": {"id": session, "slug": uuid4().hex, "title": "Imported context", "version": "1.19.4", "time": {"created": now, "updated": now}}, "messages": []}
-        current = context.turns[-1] if context.turns and isinstance(context.turns[-1], Prompt) else None
-        history = context.turns[:-1] if current is not None else context.turns
         previous_user = "msg_" + uuid4().hex
-        for index, turn in enumerate(history):
+        unanchored_parent = previous_user
+        message_turn_ids = {}
+
+        def newMessage():
+            index = len(document["messages"])
+            created = now - 3 * len(history) + index
             message_id = f"msg_{now:013x}{index:08x}{uuid4().hex}"
             part_id = f"prt_{now:013x}{index:08x}{uuid4().hex}"
             part = {"id": part_id, "sessionID": session, "messageID": message_id}
-            info = {"id": message_id, "sessionID": session, "time": {"created": now + index}}
-            if isinstance(turn, Prompt):
-                previous_user = message_id
-                info.update({"role": "user", "agent": "build", "model": {"providerID": "", "modelID": ""}})
+            info = {"id": message_id, "sessionID": session, "time": {"created": created}}
+            document["messages"].append({"info": info, "parts": [part]})
+            return info, part
+
+        def user(info):
+            info.update({"role": "user", "agent": "build", "model": {"providerID": "", "modelID": ""}})
+            return info["id"]
+
+        def assistant(info, parent):
+            info.update({"role": "assistant", "parentID": parent, "modelID": "", "providerID": "", "mode": "build", "agent": "build", "path": {"cwd": str(workspace), "root": str(workspace)}, "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}})
+
+        for turn in history:
+            start = len(document["messages"])
+            info, part = newMessage()
+            if isinstance(turn, Compaction):
+                marker = user(info)
+                part.update({"type": "compaction", "auto": turn.continuation is not None})
+                if start:
+                    part["tail_start_id"] = document["messages"][0]["info"]["id"]
+                    # A retained assistant may outlive its original user message.
+                    # Anchor it to the imported pair; historical parent IDs are not model input.
+                    for item in document["messages"][:start]:
+                        if item["info"].get("parentID") == unanchored_parent:
+                            item["info"]["parentID"] = marker
+                summary, text = newMessage()
+                assistant(summary, marker)
+                created = summary["time"]["created"]
+                summary["time"]["completed"] = created
+                summary.update({"summary": True, "mode": "compaction", "agent": "compaction", "finish": "stop"})
+                text.update({"type": "text", "text": turn.content, "time": {"start": created, "end": created}})
+                previous_user = marker
+                if turn.continuation is not None:
+                    continuation, text = newMessage()
+                    previous_user = user(continuation)
+                    created = continuation["time"]["created"]
+                    text.update({"type": "text", "text": turn.continuation, "synthetic": True,
+                                 "metadata": {"compaction_continue": True},
+                                 "time": {"start": created, "end": created}})
+            elif isinstance(turn, Prompt):
+                previous_user = user(info)
                 part.update({"type": "text", "text": prompt(turn)})
             else:
-                info.update({"role": "assistant", "parentID": previous_user, "modelID": "", "providerID": "", "mode": "build", "agent": "build", "path": {"cwd": str(workspace), "root": str(workspace)}, "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}})
+                assistant(info, previous_user)
                 if isinstance(turn, Answer):
                     part.update({"type": "text", "text": turn.content})
                 elif isinstance(turn, Reasoning):
@@ -548,22 +591,67 @@ class OpenCodeSerializer(HarnessSerializer):
                     raise NotImplementedError("OpenCode cannot replay this tool call losslessly")
                 else:
                     raise NotImplementedError("Unsupported OpenCode turn")
-            document["messages"].append({"info": info, "parts": [part]})
+                if part["type"] == "tool":
+                    timing = part["state"].get("time", {})
+                    if not isinstance(timing, dict):
+                        raise NotImplementedError("OpenCode cannot replay this tool time")
+                    if "compacted" in timing:
+                        raise NotImplementedError("OpenCode pruned tool results cannot be replayed")
+            for item in document["messages"][start:]:
+                message_turn_ids[item["info"]["id"]] = [turn.id]
         message = None if current is None else prompt(current)
-        return OpenCodeContext(document, message, guidance, workspace)
+        return OpenCodeContext(document, message, guidance, workspace,
+                               prompt_id=None if current is None else current.id,
+                               message_turn_ids=message_turn_ids)
 
     def deserialize(self, source):
         if not isinstance(source, OpenCodeContext):
             raise TypeError("Expected OpenCodeContext")
+        if not source.export_ready:
+            return []
 
-        turns = []
-        for message in source.document["messages"]:
-            if message["info"].get("role") != "assistant" or message["info"]["id"] in source.existing_ids:
-                continue
+        def messageId(message):
+            info = message.get("info") if isinstance(message, dict) else None
+            identifier = info.get("id") if isinstance(info, dict) else None
+            return identifier if isinstance(identifier, str) and identifier else None
+
+        def checked(index):
+            checkBoundary((index, 0))
+            message = messages[index]
+            identifier = messageId(message)
+            if (identifier is None or positions[identifier] != index
+                    or not isinstance(message.get("parts"), list)
+                    or message["info"].get("role") not in ("user", "assistant")
+                    or message["info"].get("sessionID", source.session_id) != source.session_id):
+                raise ValueError("Invalid OpenCode export message")
+            return message
+
+        def checkPart(message, part):
+            identifier = message["info"]["id"]
+            offset = positions[identifier]
+            position = (offset, part_offsets.get(offset, 0))
+            checkBoundary(position)
+            part_offsets[offset] = position[1] + 1
+            if (not isinstance(part, dict) or not isinstance(part.get("id"), str) or not part["id"]
+                    or part["id"] in part_ids or part.get("messageID", identifier) != identifier
+                    or part.get("sessionID", source.session_id) != source.session_id):
+                raise ValueError("Invalid OpenCode export part linkage")
+            part_ids.add(part["id"])
+            if part["id"] in observed_part_ids and not source.jsonEqual(
+                source.observed_parts.get((identifier, part["id"])), part,
+            ):
+                raise ValueError("OpenCode export disagrees with an observed part")
+            if part.get("type") == "tool":
+                state = part.get("state")
+                if not isinstance(state, dict) or not isinstance(state.get("time", {}), dict):
+                    raise ValueError("Invalid OpenCode export tool state")
+                if "compacted" in state.get("time", {}):
+                    raise NotImplementedError("OpenCode pruned tool results cannot be replayed")
+
+        def ordinary(message):
             for part in message["parts"]:
                 try:
-                    if not isinstance(part, dict) or not isinstance(part.get("id"), str) or not part["id"]:
-                        raise ValueError("Invalid OpenCode part identity")
+                    checkPart(message, part)
                     key = (message["info"]["id"], part["id"])
                     if key in source.consumed:
                         continue
@@ -572,14 +660,18 @@ class OpenCodeSerializer(HarnessSerializer):
                         timing = part.get("time", {})
                         if not isinstance(timing, dict):
                             raise ValueError("Invalid OpenCode part time")
+                        if not isinstance(part.get("text"), str):
+                            raise ValueError("Invalid OpenCode text part")
                         if "end" not in timing:
-                            continue
+                            raise EOFError("OpenCode text part is unfinished")
+                        if type(timing["end"]) is not int:
+                            raise ValueError("Invalid OpenCode part end time")
                     if kind == "tool":
                         state = part.get("state")
                         if not isinstance(state, dict):
                             raise ValueError("Invalid OpenCode tool state")
                         if state.get("status") in ("pending", "running"):
-                            continue
+                            raise EOFError("OpenCode tool part is unfinished")
                     if not isinstance(kind, str):
                         raise ValueError("Invalid OpenCode part")
                     if kind in ("text", "reasoning"):
@@ -615,12 +707,193 @@ class OpenCodeSerializer(HarnessSerializer):
                     else:
                         raise NotImplementedError("Unsupported OpenCode part")
                 except (ValueError, TypeError, NotImplementedError):
-                    if turns:
-                        return turns
                     raise
-                source.consumed.add(key)
-                if turn is not None:
+                yield key, turn
+
+        def continuation(message):
+            if message["info"]["role"] != "user":
+                return None
+            parts = message["parts"]
+            marked = [part for part in parts if isinstance(part, dict) and isinstance(part.get("metadata"), dict)
+                      and part["metadata"].get("compaction_continue") is True]
+            if not marked:
+                return None
+            if len(parts) != 1 or marked[0].get("type") != "text" or marked[0].get("synthetic") is not True or marked[0].get("ignored"):
+                raise NotImplementedError("Unsupported OpenCode compaction continuation parts")
+            text = marked[0].get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError("Invalid OpenCode compaction continuation text")
+            return text
+
+        messages = source.document["messages"]
+        positions = {}
+        for offset, item in enumerate(messages):
+            identifier = messageId(item)
+            if identifier is not None:
+                positions.setdefault(identifier, offset)
+        imported_count = len(source.existing_ids)
+        observed_part_ids = {part_id for _, part_id in source.observed_parts}
+        part_offsets = {}
+        exported_positions = {}
+        for offset, item in enumerate(messages[imported_count:], imported_count):
+            if isinstance(item, dict) and isinstance(item.get("parts"), list):
+                for part_index, part in enumerate(item["parts"]):
+                    if isinstance(part, dict) and isinstance(part.get("id"), str):
+                        exported_positions.setdefault((messageId(item), part["id"]), part_index)
+        missing_boundary = (len(messages) + 1, 0)
+        # Without an export coordinate, stop after the last corroborated observation.
+        after_message = imported_count
+        part_cursors = {}
+        for owner, part_id in source.observed_parts:
+            offset = positions.get(owner)
+            part_cursor = part_cursors.get(owner, 0)
+            found = exported_positions.get((owner, part_id))
+            if found is None:
+                boundary = (after_message, 0) if offset is None else (offset, part_cursor)
+                missing_boundary = min(missing_boundary, boundary)
+            else:
+                part_cursors[owner] = max(part_cursor, found + 1)
+                after_message = offset + 1
+
+        def checkBoundary(position):
+            if position >= missing_boundary:
+                raise ValueError("OpenCode export omitted an observed part")
+        mapped = dict(source.message_turn_ids)
+        consumed = set(source.consumed)
+        turns = []
+        index = len(source.existing_ids)
+        part_ids = {part["id"] for message in messages[:index] for part in message["parts"]}
+        previous_compaction_end = 0
+        for offset, message in enumerate(messages[:index]):
+            if (message["info"].get("summary") is True or continuation(message) is not None):
+                previous_compaction_end = offset + 1
+        expected_parent = None
+        if source.prompt_id is not None:
+            if index == len(messages):
+                raise EOFError("OpenCode export omitted the current prompt")
+            prompt = checked(index)
+            for part in prompt["parts"]:
+                checkPart(prompt, part)
+            checkBoundary((index, len(prompt["parts"])))
+            if (prompt["info"]["role"] != "user" or len(prompt["parts"]) != 1
+                    or prompt["parts"][0].get("type") != "text"
+                    or prompt["parts"][0].get("synthetic") or prompt["parts"][0].get("ignored")
+                    or continuation(prompt) is not None or prompt["parts"][0].get("text") != source.message):
+                raise ValueError("First new OpenCode message does not match the current prompt")
+            mapped[prompt["info"]["id"]] = [source.prompt_id]
+            expected_parent = prompt["info"]["id"]
+            index += 1
+
+        def parse(index, expected_parent, previous_compaction_end):
+            message = checked(index)
+            info, parts = message["info"], message["parts"]
+            identifier = info["id"]
+            if info["role"] == "user":
+                for part in parts:
+                    checkPart(message, part)
+                checkBoundary((index, len(parts)))
+                if not any(part.get("type") == "compaction" for part in parts):
+                    if continuation(message) is not None:
+                        raise ValueError("OpenCode continuation has no adjacent summary")
+                    raise NotImplementedError("Unsupported additional OpenCode user message")
+                if len(parts) != 1:
+                    raise NotImplementedError("Unsupported OpenCode compaction marker parts")
+                marker = parts[0]
+                if index + 1 == len(messages):
+                    raise ValueError("OpenCode compaction marker has no summary")
+                summary = checked(index + 1)
+                summary_info = summary["info"]
+                if (summary_info["role"] != "assistant" or summary_info.get("summary") is not True
+                        or summary_info.get("parentID") != identifier or summary_info.get("finish") != "stop"
+                        or summary_info.get("error") is not None):
+                    raise ValueError("OpenCode compaction summary is incomplete or mislinked")
+                completed = summary_info.get("time")
+                if not isinstance(completed, dict) or type(completed.get("completed")) is not int:
+                    raise ValueError("OpenCode compaction summary has not completed")
+                for part in summary["parts"]:
+                    checkPart(summary, part)
+                checkBoundary((index + 1, len(summary["parts"])))
+                visible = [part for part in summary["parts"]
+                           if part.get("type") not in ("step-start", "step-finish", "snapshot", "patch")]
+                if (len(visible) != 1 or visible[0].get("type") != "text"
+                        or visible[0].get("metadata") or visible[0].get("synthetic") or visible[0].get("ignored")):
+                    raise NotImplementedError("OpenCode compaction summary must be a single text part")
+                text = visible[0].get("text")
+                timing = visible[0].get("time")
+                if (not isinstance(text, str) or not text.strip() or not isinstance(timing, dict)
+                        or type(timing.get("end")) is not int):
+                    raise ValueError("Invalid OpenCode compaction summary text")
+                tail = index
+                if "tail_start_id" in marker:
+                    tail_id = marker["tail_start_id"]
+                    if not isinstance(tail_id, str) or tail_id not in positions or positions[tail_id] >= index:
+                        raise ValueError("Invalid OpenCode compaction tail reference")
+                    tail = positions[tail_id]
+                if marker.get("overflow") is True:
+                    raise NotImplementedError("OpenCode overflow compaction replay is unsupported")
+                if "tail_start_id" in marker:
+                    if tail < previous_compaction_end or not mapped.get(tail_id):
+                        raise NotImplementedError("OpenCode compaction tail cannot be replayed losslessly")
+                for retained in messages[tail:index]:
+                    retained_info = retained["info"]
+                    if retained_info["role"] != "assistant":
+                        continue
+                    retained_parts = [part for part in retained["parts"]
+                                      if part.get("type") in ("text", "reasoning", "tool")]
+                    if (retained_info.get("error") is not None or len(retained_parts) > 1
+                            or any(part.get("metadata") for part in retained_parts
+                                   if part["type"] in ("text", "reasoning"))
+                            or len(retained_parts) != len(mapped.get(retained_info["id"], ()))):
+                        raise NotImplementedError("OpenCode retained assistant message cannot be replayed losslessly")
+                boundary = next((ids[-1] for item in reversed(messages[:tail])
+                                 if (ids := mapped.get(item["info"]["id"]))), None)
+                if boundary is None:
+                    raise NotImplementedError("OpenCode compaction has no mappable prefix boundary")
+                end = index + 2
+                followup = None
+                if (end < len(messages) and messageId(messages[end]) is not None
+                        and messages[end]["info"].get("role") == "user"
+                        and isinstance(messages[end].get("parts"), list)):
+                    followup = continuation(messages[end])
+                if followup is not None:
+                    if marker.get("auto") is not True:
+                        raise ValueError("OpenCode manual compaction has an automatic continuation")
+                    following = checked(end)
+                    for part in following["parts"]:
+                        checkPart(following, part)
+                    checkBoundary((end, len(following["parts"])))
+                    expected_parent = following["info"]["id"]
+                    end += 1
+                key = (identifier, marker["id"])
+                if key not in consumed:
+                    turn = Compaction(text, boundary, followup)
                     turns.append(turn)
+                    for item in messages[index:end]:
+                        mapped[item["info"]["id"]] = [turn.id]
+                    consumed.add(key)
+                return end, expected_parent, end
+            if info.get("summary") is True:
+                raise ValueError("OpenCode summary has no adjacent compaction marker")
+            if source.prompt_id is not None:
+                if info.get("parentID") != expected_parent:
+                    raise ValueError("OpenCode assistant has an invalid user parent")
+            for key, turn in ordinary(message):
+                consumed.add(key)
+                if turn is not None:
+                    mapped[identifier] = [*mapped.get(identifier, ()), turn.id]
+                    turns.append(turn)
+            checkBoundary((index, len(parts)))
+            return index + 1, expected_parent, previous_compaction_end
+
+        try:
+            while index < len(messages):
+                index, expected_parent, previous_compaction_end = parse(index, expected_parent, previous_compaction_end)
+            checkBoundary((index, 0))
+        except (ValueError, TypeError, NotImplementedError, EOFError):
+            if not turns:
+                raise
+        source.message_turn_ids = mapped
+        source.consumed = consumed
         return turns
 
     def tokenUsage(self, context, unit):

@@ -13,7 +13,7 @@ AgentRig 没有全局插件注册表，也不扫描第三方入口点。如果�
 | 角色 | 基类 | 职责 |
 | --- | --- | --- |
 | 工厂 | `HarnessFactory` | 全类方法，无实例状态。负责校验配置、导入本机默认、声明沙箱路径、创建 `Harness` |
-| 原生上下文 | `HarnessContext` | 单次运行的产品内部数据。可以是纯消息投影，也可以附带增量消费游标 |
+| 原生上下文 | `HarnessContext` | 产品完整内容或由 Harness 选取的增量片段 |
 | 序列化器 | `HarnessSerializer` | 无状态。负责把 `AgentContext` 转成产品原生格式，以及把产品输出还原为标准 `TurnContext` |
 | 执行器 | `Harness` | 随 `Agent` 存活。只需覆写 `_run`，借传入的 `Execution` 执行命令并更新 `AgentResult` |
 
@@ -29,7 +29,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
-from agentrig import Status
+from agentrig import AgentContext, Status
 from agentrig.harness import (
     Harness,
     HarnessContext,
@@ -53,10 +53,12 @@ class AcmeSerializer(HarnessSerializer):
             ...
         return AcmeContext(messages)
 
-    def deserialize(self, source: AcmeContext):
-        if not isinstance(source, AcmeContext):
+    def deserialize(self, actx, hctx: AcmeContext):
+        if not isinstance(hctx, AcmeContext):
             raise TypeError("source must be AcmeContext")
-        return [Answer(m["content"]) for m in source.messages if m.get("role") == "assistant"]
+        turns = [Answer(m["content"]) for m in hctx.messages]
+        actx.turns.extend(turns)
+        return None, turns or None
 
     def tokenUsage(self, context: AcmeContext, unit: str) -> int | None:
         # 拿不到准确计数时返回 None，不要用字符数估算
@@ -66,21 +68,21 @@ class AcmeSerializer(HarnessSerializer):
 class AcmeHarness(Harness):
     def _run(self, execution, context: AcmeContext, result, on_turn=None):
         probe = execution.execute(["acme", "run"], timeout=None)
-        if probe.status is Status.CANCELLED:
-            return result.markCancelled()
         if probe.status is not Status.SUCCEEDED:
-            return result.markFailed(f"Acme command: {probe.status.value}, exit={probe.returncode}")
+            result.status = probe.status
+            return result
         # 示例协议：最后一行必须是独立的完成标记。
         content, _, finish = probe.stdout.rstrip("\n").rpartition("\n")
         if finish != "ACME_DONE" or not content.strip():
-            return result.markFailed("Missing Acme completion marker or answer")
+            result.status = Status.FAILED
+            return result
         reply = AcmeContext([{"role": "assistant", "content": content}])
-        for turn in self.serializer.deserialize(reply):
-            if isinstance(turn, Answer):
-                result.appendText(turn.content)
+        _, turns = self.serializer.deserialize(AgentContext(), reply)
+        for turn in turns or ():
             if on_turn is not None:
                 on_turn(turn)
-        return result.markSucceeded()
+        result.status = Status.SUCCEEDED
+        return result
 
 
 class AcmeHarnessFactory(HarnessFactory):
@@ -132,7 +134,7 @@ class AcmeHarnessFactory(HarnessFactory):
 1. **只覆写 `_run`，不要覆写公开的 `Harness.run`**。并发锁、状态机切换、`context.validate()`、调用 `serialize()` 以及把 `NotImplementedError` 转为 `UNSUPPORTED` 都由基类统一处理。
 2. **选定一种反序列化节奏并保持一致**。
    - 如果产品自己掌控每一轮响应（类似 Native），让 `HarnessContext` 保持纯数据投影，每完成一步就译出新轮次并回调 `on_turn`。
-   - 如果产品围绕长生命周期的会话文档和事件流工作（类似 OpenCode），把已消费集合记在 `HarnessContext` 上，在流式回调和 `_run` 的 `finally` 里幂等拉取增量。
+   - 对长会话，Harness 核验导出并选取增量，Serializer 不记录消费进度。同一片段只合入目标一次。示例使用独立译出目标，经回调交给调用方上下文。
 3. **私有临时目录只声明，不自建也不自删**。`getRequiredPaths` 只需返回带 `owned=True` 的 `RequiredPath`，不要在里面偷偷 `mkdir`，也不要在 `Harness.close()` 里自己 `rmtree`。创建、失败回滚与退出清理全部交给 `AgentConfigBuilder.build()` 和 `AgentConfig.close()` 统一负责。
 4. **不要在 `sandbox` 配置期偷跑外部进程**。沙箱模式下，`validate()` 和 `default()` 不应直接启动目标 CLI（`default()` 仍可直接读取宿主机 `os.environ` 中的本机产品配置文件，不消费 `builder.env.env_vals()`）；版本探测等外部命令应放到 `_run` 里经由 `execution.execute(...)` 在隔离边界内执行。
 5. **诚实报错，不做静默降级**。非交互模式下拒绝 `"ask"` 权限；无法把 `model.effort` 真实传给上游时在 `validate()` 拒绝；若产品支持运行期命令工具并希望配合 `CliTool` 使用，需同时覆写 `canExecuteCommands(cls, builder)` 诚实报告当前选项是否已授予命令执行权限；不要把进程退出码 `0` 当作会话成功；算不准的 `tokenUsage` 直接返回 `None`。

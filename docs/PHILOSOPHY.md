@@ -78,7 +78,7 @@
 #### 3. 语义显式建模，而非容器编程
 前期调研 OpenCode、Claude Code、pi、Hermes 表明，不同产品在常驻指导、技能发现、推理暴露与工具协议上差异巨大。既不能把单一产品的内部协议硬当成通用标准，也不能为了追求“通用”造出过度间接的万能容器（如旧版 `AgentContext` 的 `BodyManager` + `Entry(section, role)` + `TurnView` + 跨产品 `Serialized`——人难用，落盘序列化又压扁丢失了推理与工具结构）。
 
-正确做法是**让类型直接说出领域语义**：`PersistContext(SystemContext, ProjectContext)` 表达常驻区，普通 `list[TurnContext]` 表达有序对话流，子类精确对应 `Prompt`（含 `files` 与 `skills`）、`Reasoning`、`Answer` 与完整成对的 `ToolCall`（8 个高频标准子类 `Read` / `Write` / `Edit` / `Grep` / `Glob` / `Bash` / `WebFetch` / `Subagent` + 按 `harness_name` 兜底的 `CustomToolCall`）；产品差异完整留给各自的 `HarnessSerializer` 双向无损投影。
+**让类型直接说出领域语义**：`PersistContext` 表达基础指导、追加材料、工具声明与技能来源。声明不授权，引用不证明加载。`list[TurnContext]` 表达 `Prompt`、`Reasoning`、`Answer`、`Compaction` 与完整 `ToolCall`。父代理只记录委派和回执；子会话独立存在，由结果索引。产品特有声明和交互分别由 `CustomToolDesc` 和 `CustomToolCall` 保留。
 
 落在 Python 编码上，对象必须同时拥有状态和行为：拒绝无归属的模块级函数，拒绝 god module，拒绝用裸 `dataclass` 当数据袋子逃避领域建模。
 
@@ -127,15 +127,15 @@
 - **守卫的边界**：范畴 ③（`Harness`）调度范畴 ⑤（`HarnessSerializer`）完成范畴 ④（`AgentContext`）与产品私有上下文的双向投影及响应译出。
 - **解决的张力**：OpenCode（`import` → `run --format json` → `export` CLI）与 Native（`python -I transport.py` + `run_command` 循环）执行机制迥异，但外部同步、流式与异步运行契约必须一致。
 - **结构落点**：
-  - `Harness.run(execution, context, result, on_turn=None)` 作为模板方法，固定串联状态校验 → `serializer.serialize(context, cfg.env.workspace)` → 子类唯一的受保护钩子 `#_run(execution, productContext, result, on_turn=None)` → 终态收口。具体 Harness 在实际原生输出边界调用 `serializer.deserialize(source)`，不由基类假设所有产品 Context 都持有消费游标。
-  - `HarnessSerializer` 是无状态双向适配器，`deserialize(source) -> list[TurnContext]` 直接译出 turn：OpenCodeContext 以已消费 part 标识支持增量调用，NativeContext 则是只含 OpenAI-compatible messages 的单次请求或响应投影。该合同统一同步 `run` 与流式 `stream`/`astream`（零平行事件类），也被 `Agent.tokenUsage()` 直接复用，确保“发送给模型的上下文”与“统计的 token 口径”严格一致。
+  - `Harness.run` 负责校验、输入投影、委托 `_run` 和终态检查。具体 Harness 装配产品默认内容，在真实输出边界选取片段。`Agent.tokenUsage()` 复用投影；缺少实际输入证据时返回 `None`。
+  - `deserialize(actx, hctx)` 将给定片段合入目标，返回本次写入的常驻内容和新增记录引用。消费进度属于读者，Serializer 不记游标。
 
 ---
 
 ### 2.4 收集参数（Collecting Parameter）：共享单轮记录
 
 - **守卫的边界**：范畴 ④（单次运行记录 `AgentResult`）贯通范畴 ③（`Agent` → `Harness` → `#_run`），防止运行结果退化成范畴 ③ 的平行状态。
-- **结构落点**：Agent 与 Harness 就地更新一次会话的 `AgentResult`；Agent 合并收尾、关联新增 turn 和本轮 CLI 工具记录后交付。`CliToolResult` 按轮新建，服务线程直接更新计数、答案和诊断，起停与清理直接写状态，不增加逐项包装方法或清理凭据。`stop()` 幂等，清理重试成功可更新同一记录并清除已解决的清理错误；提交拒收等历史事实保留。默认停止等待在途处理；`stop(cancel=True)` 只发信号立即返回，允许在正常停止等待期间调用。取消跳过未进入的回调，已进入的回调完成后退出；不把请求取消和资源已经回收混为一谈。
+- **结构落点**：`arun` 立即交付正在增长的 `AgentResult`，`run` 等收尾完成再交付。列表读者各自记位置，`events` 只追加通知；停止观察不等于取消。`CliTool.start` 创建并返回本轮结果，服务线程直接累积答案，幂等的 `stop` 返回同一对象。`stop(cancel=True)` 只发信号，跳过未进入的回调，在途回调完成后退出。清理重试可消除已解决的清理错误，保留提交拒收等历史事实。
 
 ---
 
@@ -150,7 +150,7 @@
 
 ### 2.6 规范化入口与一类两用值对象
 
-- **`Prompt.fromInput(value)`**：`Agent.run` / `stream` / `arun` / `astream` 统一接收 `Prompt` 概念，同时兼容 `"message..."`、`("message...", [files])` 与 `("message...", [files], [skills])` 三种对人友好的简易构造，兼顾调用轻盈与结构严谨。
+- **`Prompt.fromInput(value)`**：`Agent.run` 和 `arun` 统一接收 `Prompt`、字符串、`(content, files)` 或 `(content, files, skills)`。
 - **`ModelSpec` 一类两用**：同一个 7 字段不可变值对象，发现阶段以 `effort=None` 描述模型能力，调用 `selectEffort(effort)` 后成为选定配置，并自带 `format()` / `toJson()` / `fromJson()`，彻底替代分散的 `ModelEntry`、selector 字符串与 `Harness.formatModel`。
 
 ---

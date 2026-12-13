@@ -14,15 +14,13 @@ classDiagram
         +__enter__() Agent
         +__exit__(exc_type, exc_val, exc_tb) bool
         +run(context, prompt) AgentResult
-        +stream(context, prompt) Iterator~TurnContext | AgentResult~
-        +arun(context, prompt) Awaitable~AgentResult~
-        +astream(context, prompt) AsyncIterator~TurnContext | AgentResult~
+        +arun(context, prompt) AgentResult
+        -_start(context, prompt, background) AgentResult
         +copyWorkspace(destination) Optional~Path~
         +tokenUsage(context, unit) Optional~int~
         +cancel()
         +close()
         +__del__()
-        -_startStream(context, prompt, notify=None, requestCancel=None) Tuple
     }
     namespace Misc {
         class Json {
@@ -35,37 +33,31 @@ classDiagram
         class Status {
             <<enumeration>>
             SUCCEEDED = 0
-            FAILED = 1
-            CANCELLED = 2
-            TIMEOUT = 3
-            REJECTED = 4
-            UNSUPPORTED = 5
             PENDING = 6
             RUNNING = 7
+            UPDATED = 8
+            FAILED = 100
+            CANCELLED = 200
+            TIMEOUT = 300
+            UNSUPPORTED = 400
+            REJECTED = 500
+            +base() Status
         }
     }
     namespace Utils {
         class AgentResult {
             +status : Status
-            +text : String
-            +error : Optional~String~
-            +artifacts : Mapping
-            +cli_tools : Mapping~String,CliToolResult~
-            +complete : bool
-            +context_id : String
-            +added_turn_ids : Tuple~String~
-            +turns : int
-            +started : bool
-            +markRunning() AgentResult
-            +appendText(text) AgentResult
-            +addArtifact(name, path) AgentResult
-            +setCliTools(results) AgentResult
-            +markSucceeded() AgentResult
-            +markFailed(error) AgentResult
-            +markCancelled() AgentResult
-            +markRejected(error) AgentResult
-            +markUnsupported(error) AgentResult
-            +setContextTurns(context_id, turn_ids) AgentResult
+            +turns : List~TurnContext~
+            +subagent_ctxs : Dict~String,AgentContext~
+            +clits : Dict~String,CliToolResult~
+            +events : List&lt;Tuple&lt;Status, Optional&lt;String&gt;&gt;&gt;
+            -_condition : Condition
+            -_finished : bool
+            -_clits_names : Set~String~
+            -_publish(status, session_id=None)
+            +getTurnsIter(session_id=None) Iterator~TurnContext~
+            +getClitsIter(clits_name : String) Iterator~JsonValue~
+            +getEventIter() Iterator&lt;Tuple&lt;Status, Optional&lt;String&gt;&gt;&gt;
         }
         class AgentConfig {
             +AgentConfig(*, harness, provider, env, builder)
@@ -154,29 +146,33 @@ classDiagram
             +fromJson(value) AgentContext$
         }
         class PersistContext {
-            +system : SystemContext
-            +project : ProjectContext
-            +validate()
-            +toJson() Mapping
-            +fromJson(value) PersistContext$
-        }
-        class SystemContext {
-            +meta : String
-            +tools : String
-            +skills : Mapping&lt;String, Tuple&lt;String, Path&gt;&gt;
+            +system : Optional~String~
+            +instructions : List~String | Path~
+            +tools : List~ToolDesc~
+            +skills : Mapping&lt;String, Tuple&lt;String, String | Path&gt;&gt;
             +path(value) Path$
             +validateKeys(value, keys)$
             +validate()
             +toJson() Mapping
-            +fromJson(value) SystemContext$
+            +fromJson(value) PersistContext$
+            +merge(source)
         }
-        class ProjectContext {
-            +texts : List~String~
-            +files : List~Path~
-            +ProjectContext(texts=None, files=None)
+        class ToolDesc {
+            +name : Optional~String~
+            +description : Optional~String~
+            +parameters : Optional&lt;Mapping&lt;String, JsonValue&gt;&gt;
+            +strict : Optional~bool~
+            +defer_loading : Optional~bool~
             +validate()
             +toJson() Mapping
-            +fromJson(value) ProjectContext$
+            +fromJson(value) ToolDesc$
+        }
+        class CustomToolDesc {
+            +harness : String
+            +custom : Dict~String,JsonValue~
+            +validate()
+            +toJson() Mapping
+            +fromJson(value) CustomToolDesc$
         }
         class TurnContext {
             <<abstract>>
@@ -271,7 +267,12 @@ classDiagram
             +description : String
             +prompt : String
             +output : String
-            +task_id : Optional~String~
+            +session_id : Optional~String~
+        }
+        class SkillToolCall {
+            +name : String
+            +output : String
+            +directory : Optional~Path~
         }
         class CustomToolCall {
             +harness_name : String
@@ -365,7 +366,7 @@ classDiagram
         class HarnessSerializer {
             <<abstract product>>
             +serialize(context : AgentContext, workspace : Path) HarnessContext*
-            +deserialize(source : HarnessContext) List~TurnContext~*
+            +deserialize(actx : AgentContext, hctx : HarnessContext) Tuple&lt;Optional&lt;PersistContext&gt;, Optional&lt;List&lt;TurnContext&gt;&gt;&gt;*
             +tokenUsage(context : HarnessContext, unit) Optional~int~*
             #_readFile(path : Path, workspace : Path) String$
             #_resolveSkills(skills, workspace : Path, names=None) List~Mapping~$
@@ -399,7 +400,6 @@ classDiagram
             +workspace : Path
             +session_id : String
             +existing_ids : Set~String~
-            +consumed : Set~Tuple~
             +event_error : bool
             +prompt_id : Optional~String~
             +message_turn_ids : Mapping~String,List~
@@ -467,6 +467,7 @@ classDiagram
             +status : Status
             +calls : int
             +answers : List~JsonValue~
+            -_condition : Condition
             +errors : List~String~
         }
         class CliTool {
@@ -483,7 +484,7 @@ classDiagram
             +hookQuery() Object
             +hookReply(data) Object
             +fetch(result : AgentResult) CliToolResult$
-            +start(socket_path : Path)
+            +start(socket_path : Path) CliToolResult
             +stop(cancel=False) CliToolResult
         }
     }
@@ -492,12 +493,13 @@ classDiagram
     Agent *-- Execution : exe
     Agent o-- "0..*" CliTool : cli_tools
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
-    Agent ..> AgentContext : 运行期借用与实时追加
+    Agent ..> AgentContext : 运行期借用
     Agent ..> AgentResult : «create»
-    Agent ..> TurnContext : stream／astream 按产品交付时机产出
     Agent ..> AgentConfigBuilder : 构造参数
-    AgentResult --> Status : status
-    AgentResult o-- "0..*" CliToolResult : cli_tools
+    AgentResult --> Status : status／events
+    AgentResult o-- "0..*" TurnContext : turns
+    AgentResult o-- "0..*" AgentContext : subagent_ctxs
+    AgentResult o-- "0..*" CliToolResult : clits
     CliTool ..> AgentResult : fetch(result)
     CliTool ..> Json : 严格解析 IPC 帧与提交内容
     CliTool o-- "0..1" CliToolResult : 当前轮记录
@@ -532,9 +534,10 @@ classDiagram
     AgentContext *-- PersistContext : persist
     AgentContext o-- "0..*" TurnContext : turns／可编辑有序列表
     AgentContext ..> EnvConfigBuilder : 默认 contexts 目录
-    PersistContext *-- SystemContext : system
-    PersistContext *-- ProjectContext : project
+    PersistContext --> "0..*" ToolDesc : tools／有序列表
+    CustomToolDesc --|> ToolDesc
     Prompt --|> TurnContext
+    Prompt ..> PersistContext : skills 按名称引用
     Reasoning --|> TurnContext
     Answer --|> TurnContext
     Compaction --|> TurnContext
@@ -549,6 +552,7 @@ classDiagram
     BashToolCall --|> ToolCall
     WebFetchToolCall --|> ToolCall
     SubagentToolCall --|> ToolCall
+    SkillToolCall --|> ToolCall
     CustomToolCall --|> ToolCall
     Harness ..> AgentContext : run参数
     Harness ..> AgentResult : 更新并返回
@@ -561,8 +565,9 @@ classDiagram
     Harness --> HarnessState : state
     HarnessFactory ..> Harness : creates
     HarnessFactory ..> HarnessSerializer : creates
-    HarnessSerializer ..> AgentContext : serialize
-    HarnessSerializer ..> TurnContext : deserialize 译出
+    HarnessSerializer ..> AgentContext : serialize 投影／deserialize 合入
+    HarnessSerializer ..> PersistContext : deserialize 可选返回本次常驻内容
+    HarnessSerializer ..> TurnContext : deserialize 可选返回本次新增列表
     HarnessSerializer ..> HarnessContext : creates／consumes
     OpenCodeHarnessFactory --|> HarnessFactory
     OpenCodeHarnessFactory ..> Json : 默认导入显式启用 JSONC

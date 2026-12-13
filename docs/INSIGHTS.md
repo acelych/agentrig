@@ -1,6 +1,6 @@
 # 设计思考：直接交付记录与子代理上下文
 
-本文记录围绕 `AgentResult`、`SubagentToolCall` 和子代理上下文的讨论。这里的方案尚未替代 `AGENT.md` 与类模型，也不表示实现已经具备相关能力。
+> **历史讨论稿**。以下提案已由[正式契约](AGENT.md)取代。最终采用 `AgentResult.subagent_ctxs` 扁平索引独立子会话；父 `SubagentToolCall` 仅保留委派请求、响应及可选 `session_id`。下文的递归引用和代码示例不是现行接口。
 
 ## 目标：减少调用方需要理解的概念
 

@@ -2,7 +2,7 @@
 
 如果你已经跑通了[使用教程](../README.md)里的示例，接下来想精确核对某个类的构造参数、默认值、异常边界，或者打算扩展新的 Harness，可以从这里直接查阅。
 
-本手册按依赖分层与对象职责，将 `agentrig` 的 51 个建模类型分成五个部分。各类型按以下内容介绍：
+本手册按依赖分层与对象职责，将 `agentrig` 的建模类型分成五个部分。各类型按以下内容介绍：
 
 1. **契约**：导入入口、构造方法、字段、属性、方法、默认值和校验规则。
 2. **为什么这样设计**：它解决了什么具体的工程问题，如果不拆出这个边界会踩什么坑。
@@ -20,7 +20,7 @@
 | 一、配置构建器 | [01-builders.md](./01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder` | 4 |
 | 二、配置值与模型规格 | [02-config-values.md](./02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` | 7 |
 | 三、运行时、执行设施与 CLI 工具 | [03-runtime.md](./03-runtime.md) | `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` | 7 |
-| 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`SystemContext`、`ProjectContext`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`CustomToolCall` | 19 |
+| 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall` | 21 |
 | 五、Harness 扩展契约与内置产品 | [05-harness-contracts.md](./05-harness-contracts.md) | `RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`、`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`、`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext` | 14 |
 
 索引对应[类模型](../../mmds/agent-class-model.mmd)，类型及成员由 `tests/test_class_model_parity.py` 双向核对。
@@ -39,5 +39,5 @@
 
 - **类名**：`PascalCase`，例如 `AgentConfigBuilder`、`BashToolCall`。
 - **字段名**：`snake_case`，例如 `owns_workspace`、`added_turn_ids`、`api_format`。
-- **方法名**：`lowerCamelCase`，例如 `getEnv()`、`selectEffort()`、`markRunning()`、`getProvidedModelList()`。
+- **方法名**：`lowerCamelCase`，例如 `getEnv()`、`selectEffort()`、`getTurnsIter()`、`getProvidedModelList()`。
 - **唯一例外**：构建器上与静态字段同名的读写方法沿用字段名，如 `env.env_vals()`。

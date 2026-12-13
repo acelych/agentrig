@@ -5,11 +5,13 @@ AgentRig 是纯标准库实现的 Python Agent 执行底座包（Python ≥ 3.11
 ## 快速开始
 
 ```python
-from agentrig import Agent, AgentConfigBuilder, AgentContext
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
 
 with Agent(AgentConfigBuilder.default()) as agent:
     result = agent.run(AgentContext(), "总结当前工作区的核心模块")
-    print(result.text)
+    for turn in result.turns:
+        if isinstance(turn, Answer):
+            print(turn.content)
 ```
 
 `EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 定义进程级目录基线（均以 `Path` 存储，初值分别为 `~/.agents/agentrig` 及其 `contexts`、`cache` 子目录），可通过类方法 `EnvConfigBuilder.home(path)` 一键切换并自动联动更新三个常量。`HOME/config.json` 存放全局 provider 与可选默认项，供无参数 `AgentConfigBuilder.default()` / `getProviderList()` 读取；上下文持久化省略目录时使用 `HOME_CONTEXTS`。Builder 蓝图通过 `save(path)` / `load(path)` 存取，但不序列化这三个类常量。
@@ -18,10 +20,10 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 > 进程、会话、工具调用与 CLI 服务使用统一的 [`Status`](docs/AGENT.md#31a-统一执行状态)，分别按自己的完成条件裁定结果。`CliTool` 按轮创建可变记录，支持幂等停止、非阻塞取消和清理重试。
 
-- **`agentrig`**（公共调用入口）：`Agent`、`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`AgentConfig`、`CliTool`、`CliToolResult`、`AgentContext`（含 `PersistContext`、8 类标准 `ToolCall` 与 `CustomToolCall`）以及 `AgentResult`、`Status`。支持 `with`、同步／流式／异步执行与运行期 CLI 工具挂载。
+- **`agentrig`**（公共调用入口）：`Agent.run` 阻塞到收尾，`Agent.arun` 直接返回后台更新的 `AgentResult`，无需 `await`。通过 `getTurnsIter()`、`getClitsIter(name)` 和 `getEventIter()` 分别观察记录、工具提交和事件。事件迭代由调用方显式退出。[执行示例](docs/guide/02-execution.md)
 - **`agentrig.harness`**（扩展契约与内置产品族）：定义 `HarnessFactory` / `Harness` / `HarnessSerializer` / `HarnessContext`，通过 `__all__` 显式导出具体工厂。当前内置两个产品：
   - `native`：基于独立 `python -I` 子进程的最小 OpenAI-compatible 模型循环与显式授权的 `run_command` 工具。
-  - `opencode`：对接本机外部 `opencode` CLI，支持其原生工具集与逐行 NDJSON 增量输出。
+  - `opencode`：逐行接收原生 CLI 事件，取得权威 export 后交付可核验的记录。
 - **`agentrig.exec`**（常驻执行与隔离）：`Execution` 与 `ExecutionResult`，负责子进程调度、流式管道、取消回收以及基于 Linux `bwrap` 的原路径白名单沙箱（不做虚拟路径映射）。
 
 依赖方向严格单向：`agentrig -> harness -> exec`。运行 `opencode` 需要本机已安装 `opencode` 可执行文件；启用 `sandbox` 模式需要 Linux 与 `bwrap`。
@@ -78,7 +80,7 @@ python -m pytest -q
 ## 文档
 
 - [使用指南](docs/guide/README.md)：按真实工程目标组织的实务教程（配置、执行与流式观测、沙箱隔离、上下文复用、扩展 Harness 与自定义 CLI 工具）。
-- [类型与结构参考手册](docs/guide/reference/README.md)：五大板块覆盖全部 52 个建模类的完整契约、设计亮点与边界红线。
+- [类型与结构参考手册](docs/guide/reference/README.md)：配置、执行、上下文与产品扩展契约。
 - [设计契约](docs/AGENT.md)：参与者、依赖规则、配置管理、上下文与两套产品的完整规格。
 - [设计哲学与模式](docs/PHILOSOPHY.md)：软件本体论、五种对象范畴、模式取舍与反模式红线。
 - [类模型](docs/mmds/agent-class-model.mmd)：Mermaid UML 结构基线。

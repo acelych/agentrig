@@ -107,7 +107,7 @@ builder = (
 with Agent(builder, cli_tools=FindingTool(repo)) as agent:
     result = agent.run(AgentContext(), "审查当前仓库并逐条提交发现的问题")
     print("会话状态:", result.status.value)
-    if FindingTool.name in result.cli_tools:
+    if FindingTool.name in result.clits:
         report = FindingTool.fetch(result)
         print("服务状态:", report.status.value)
         print("提交次数:", report.calls)
@@ -116,7 +116,8 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 ```
 
 - **必须显式放开命令执行权限**：`Native` 需要在 `options` 中打开 `allowedTools: ["run_command"]`，`OpenCode` 需要通过 `permissions` 放行 `bash`（如 `{"permissions": {"bash": "allow"}}`）。未放开命令执行时，`Agent(builder, cli_tools=...)` 会直接报错拒绝构造。
-- **以 Skill 形式自动注入，不污染你的 `AgentContext`**：每轮运行时，`Agent` 会自动往候选上下文副本的 `SystemContext.skills` 注入 `agentrig-cli-tools` 目录型 Skill（对应 `agentrig/clits/agentrig-cli-tools/SKILL.md`），其 `cue` 直接列出已挂载工具名、`desc` 与快捷用法；调用方自己持有的 `context.persist` 原封不动。
+- **运行期技能**：`Agent` 在候选输入的 `persist.skills` 注入 `agentrig-cli-tools`，包含工具提示和目录，不将临时能力写回调用方。
+- **追踪提交**：`start(socket_path)` 创建并返回本轮记录。`result.getClitsIter(FindingTool.name)` 可在后台任务运行时逐项读取已接受的 JSON；每个迭代器独立计数。`stop()` 返回同一记录。
 - **取出本轮原记录**：`FindingTool.fetch(result)` 返回该轮的 `CliToolResult`。工具未成功启动时不在本轮结果中。业务上是否已提交有效答案应看 `answers`，服务可以在零提交时正常收尾。
 
 ---

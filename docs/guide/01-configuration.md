@@ -75,7 +75,7 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext
 
 with Agent(AgentConfigBuilder.default()) as agent:
     result = agent.run(AgentContext(), "梳理当前工作区的入口模块")
-    print(result.text)
+    print(result.status.name, len(result.turns))
 ```
 
 `default()` 先根据全局文件的 `default_harness` 确定产品，自动调用 `harness.default()`；接着按顶层键应用 `default_options`，设置供应商列表 `provider_config`，最后处理 `default_model`。省略 `default_harness` 或写为 `null` 时选择 `native`。`default_options` 省略、为 `{}` 或 `null` 时保留产品选项；非空时只覆盖同名顶层键，例如保存的 `permissions` 会整体替换导入的 `permissions`。直接调用 `builder.harness.options({})` 则会清空当前选项。省略 `default_model` 会保留导入的模型，显式 `null` 会清空选中模型。

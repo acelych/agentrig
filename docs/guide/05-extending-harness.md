@@ -26,10 +26,11 @@ AgentRig 没有全局插件注册表，也不扫描第三方入口点。如果�
 ```python
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
-from agentrig import AgentContext, Status
+from agentrig import AgentContext, Answer, Prompt, Status
 from agentrig.harness import (
     Harness,
     HarnessContext,
@@ -37,7 +38,6 @@ from agentrig.harness import (
     HarnessSerializer,
     RequiredPath,
 )
-from agentrig.utils.context import Answer
 
 
 class AcmeContext(HarnessContext):
@@ -47,10 +47,21 @@ class AcmeContext(HarnessContext):
 
 class AcmeSerializer(HarnessSerializer):
     def serialize(self, context, workspace: Path) -> AcmeContext:
-        # 相对路径按 workspace 解析；缺失显式文件抛 ValueError，无法表达的历史抛 NotImplementedError
+        # 示例产品只支持系统文本、纯文本请求和回答。
+        persist = context.persist
+        if persist.instructions or persist.tools or persist.skills:
+            raise NotImplementedError("Acme cannot represent these declarations")
         messages = []
+        if persist.system is not None:
+            messages.append({"role": "system", "content": persist.system})
         for turn in context.turns:
-            ...
+            if isinstance(turn, Prompt) and not turn.files and not turn.skills:
+                role = "user"
+            elif isinstance(turn, Answer):
+                role = "assistant"
+            else:
+                raise NotImplementedError("Acme supports text conversations only")
+            messages.append({"role": role, "content": turn.content})
         return AcmeContext(messages)
 
     def deserialize(self, actx, hctx: AcmeContext):
@@ -66,8 +77,9 @@ class AcmeSerializer(HarnessSerializer):
 
 
 class AcmeHarness(Harness):
-    def _run(self, execution, context: AcmeContext, result, on_turn=None):
-        probe = execution.execute(["acme", "run"], timeout=None)
+    def _run(self, execution, actx: AgentContext, hctx: AcmeContext, result, on_turn=None):
+        # 示例协议：通过 stdin 发送已投影的消息列表。
+        probe = execution.execute(["acme", "run"], stdin=json.dumps(hctx.messages))
         if probe.status is not Status.SUCCEEDED:
             return probe.status
         # 示例协议：最后一行必须是独立的完成标记。
@@ -75,7 +87,7 @@ class AcmeHarness(Harness):
         if finish != "ACME_DONE" or not content.strip():
             return Status.FAILED
         reply = AcmeContext([{"role": "assistant", "content": content}])
-        _, turns = self.serializer.deserialize(AgentContext(), reply)
+        _, turns = self.serializer.deserialize(actx, reply)
         for turn in turns or ():
             if on_turn is not None:
                 on_turn(turn)
@@ -130,8 +142,8 @@ class AcmeHarnessFactory(HarnessFactory):
 
 1. **只覆写 `_run`，不要覆写公开的 `Harness.run`**。并发锁、状态机切换、`context.validate()`、调用 `serialize()` 以及把 `NotImplementedError` 转为 `UNSUPPORTED` 都由基类统一处理。
 2. **选定一种反序列化节奏并保持一致**。
-   - 如果产品自己掌控每一轮响应（类似 Native），让 `HarnessContext` 保持纯数据投影，每完成一步就译出新轮次并回调 `on_turn`。
-   - 对长会话，Harness 核验导出并选取增量，Serializer 不记录消费进度。同一片段只合入目标一次。示例使用独立译出目标，经回调交给调用方上下文。
+   - `actx` 是调用方传入的会话，已经包含本轮 Prompt。`hctx` 是发给产品的投影。逐步取得响应时，每一步只把新片段交给 `deserialize(actx, fragment)`。
+   - 对完整导出，Harness 先核验并选取增量，排除导入的历史和已记录的输入。Serializer 不记录消费进度。回调 `on_turn` 只交付已写入的对象引用，不能再向 `actx.turns` 追加。若后段损坏，仍要通知已写入的可信前缀。
 3. **私有临时目录只声明，不自建也不自删**。`getRequiredPaths` 只需返回带 `owned=True` 的 `RequiredPath`，不要在里面偷偷 `mkdir`，也不要在 `Harness.close()` 里自己 `rmtree`。创建、失败回滚与退出清理全部交给 `AgentConfigBuilder.build()` 和 `AgentConfig.close()` 统一负责。
 4. **不要在 `sandbox` 配置期偷跑外部进程**。沙箱模式下，`validate()` 和 `default()` 不应直接启动目标 CLI（`default()` 仍可直接读取宿主机 `os.environ` 中的本机产品配置文件，不消费 `builder.env.env_vals()`）；版本探测等外部命令应放到 `_run` 里经由 `execution.execute(...)` 在隔离边界内执行。
 5. **诚实报错，不做静默降级**。非交互模式下拒绝 `"ask"` 权限；无法把 `model.effort` 真实传给上游时在 `validate()` 拒绝；若产品支持运行期命令工具并希望配合 `CliTool` 使用，需同时覆写 `canExecuteCommands(cls, builder)` 诚实报告当前选项是否已授予命令执行权限；不要把进程退出码 `0` 当作会话成功；算不准的 `tokenUsage` 直接返回 `None`。

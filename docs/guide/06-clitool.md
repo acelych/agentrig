@@ -116,7 +116,7 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 ```
 
 - **必须显式放开命令执行权限**：`Native` 需要在 `options` 中打开 `allowedTools: ["run_command"]`，`OpenCode` 需要通过 `permissions` 放行 `bash`（如 `{"permissions": {"bash": "allow"}}`）。未放开命令执行时，`Agent(builder, cli_tools=...)` 会直接报错拒绝构造。
-- **运行期技能**：`Agent` 在候选输入的 `persist.skills` 注入 `agentrig-cli-tools`，包含工具提示和目录，不将临时能力写回调用方。
+- **运行期技能**：执行和计量时，`Agent` 在独占上下文期间临时登记 `agentrig-cli-tools`，释放占用前移除。请勿用同名技能，冲突时会在受理前报错。
 - **追踪提交**：`start(socket_path)` 创建并返回本轮记录。`result.getClitsIter(FindingTool.name)` 可在后台任务运行时逐项读取已接受的 JSON；每个迭代器独立计数。`stop()` 返回同一记录。
 - **取出本轮原记录**：`FindingTool.fetch(result)` 返回该轮的 `CliToolResult`。工具未成功启动时不在本轮结果中。业务上是否已提交有效答案应看 `answers`，服务可以在零提交时正常收尾。
 
@@ -125,8 +125,9 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 ## 第三步：运行期与沙箱下发生了什么
 
 1. **包内固定目录，零代码生成**：`agentrig/clits/` 下固定分发 `clits.py`、`client.py`、`AGENTRIG_TOOL` 薄可执行入口与 `agentrig-cli-tools/SKILL.md`。运行时 `agentrig/clits/` 会被加到 `PATH` 头部，模型在 bash 中直接执行 `AGENTRIG_TOOL <name>`（触发 `hookQuery()`）或 `AGENTRIG_TOOL <name> '<json>'`（或 `--file <path>` / `stdin` 管道，严格拒绝重复键与 `NaN`/`Infinity`，触发 `hookReply(data)`）；在 Native `run_command` 中也可直接以 `argv: ["AGENTRIG_TOOL", "<name>", "<json>"]` 调用。
-2. **每轮服务与记录**：同一工具实例不并发服务多个 Agent。服务线程直接累积本轮记录；默认 `stop()` 等待在途处理与清理，成功后重复调用返回同一对象。`stop(cancel=True)` 只发布取消请求并立即返回，可在默认停止等待期间调用；已进入的回调仍运行到返回，需要等待退出时调用默认 `stop()`。清理失败为 `FAILED`，重试成功移除已解决的清理错误并恢复相应终态，业务拒收记录保留。下一轮 `start()` 创建新记录，不清空调用方持有的旧结果。
-3. **`sandbox` 自动透传**：Agent 将客户端、入口、Skill、Python 运行依赖和 socket 目录合并进生效白名单，`agent.cfg.builder` 仍是调用方原始蓝图。隔离覆盖客户端子进程；`validator` 和钩子在宿主以应用权限运行，调用方负责限定它们的实际访问。
+2. **每个 Agent 独占连接**：两个 Agent 都要提交发现时，各自传入 `FindingTool(repo)`。即使两轮之间空闲，同一实例也要等原 Agent 成功关闭后才能重新挂载。两个工具的回调可以由应用接到同一队列。各自的 `AGENTRIG_TOOL_SOCKET_DIR` 指向 `HOME_CACHE/clits/` 下不同的短目录，客户端按 `<工具名>.sock` 连接。
+3. **每轮服务与记录**：服务线程直接累积本轮记录；默认 `stop()` 等待在途处理与清理，成功后重复调用返回同一对象。`stop(cancel=True)` 只发布取消请求并立即返回，可在默认停止等待期间调用；已进入的回调仍运行到返回，需要等待退出时调用默认 `stop()`。清理失败为 `FAILED`，重试成功移除已解决的清理错误并恢复相应终态，业务拒收记录保留。下一轮 `start()` 创建新记录，不清空调用方持有的旧结果。
+4. **`sandbox` 自动透传**：Agent 将客户端、入口、Skill、Python 运行依赖和本实例的 Socket 子目录合并进生效白名单，`agent.cfg.builder` 仍是调用方原始蓝图。隔离覆盖客户端子进程；`validator` 和钩子在宿主以应用权限运行，调用方负责限定它们的实际访问。
 
 ---
 

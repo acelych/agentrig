@@ -1,8 +1,10 @@
-# 迭代交接：上下文双向转换与运行结果观测
+# 迭代交接：`PersistContext` 与 `AgentResult` 重构
 
-## 2026-12-14 暂停点
+## 2026-12-14 设计修订
 
-**当前是开发快照，尚未通过结构门禁。** 从 `9985390` 的文档基线继续施工，接口见 [设计契约](AGENT.md) 与[类图](mmds/agent-class-model.mmd)。下次先处理 CLI 工具的跨轮回收，再做联调验收。下方历史讨论中的递归上下文提案已经放弃。
+`9985390` 确立设计基线，`dd16bba` 是尚未通过结构检查的开发快照。本轮要让调用方能直接编辑常驻上下文，并从同一轮结果观察执行过程。**子会话扁平化是明确的设计选择**：父会话只保存自己实际收到的交互，调用方从 `result.subagent_ctxs` 查看各层子会话。保存和重放父会话无需取得子历史。
+
+**设计已写入文档，代码仍在 `dd16bba`。** 本轮修订见[类图](mmds/agent-class-model.mmd)、[契约](AGENT.md)与[设计哲学](PHILOSOPHY.md)。三个未经确认的私有成员已从目标模型移除。下文先列出快照已有能力，再说明实现要如何迁移。
 
 ### 已完成的改动
 
@@ -12,12 +14,42 @@
 - 委派记录改用 `session_id`，父会话只保存启动请求和实际回执。OpenCode 从能核验父子关系的导出中提取各层独立子会话。看不到子历史不能推断子代理没有工作，也不能保证实时进度。
 - 迁移测试和乘法示例。Guide 恢复原教程案例、参考手册逐类说明和使用边界，按新接口重写执行观测、取消及并发示例。
 
-### 尚未完成，按优先级接手
+## 设计取舍与待迁移行为
 
-1. **修复 CLI 跨 Agent 回收。** 静态审查发现：A 用完工具后，B 可以借用同一实例启动下一轮。此时 `agentrig/agent.py` 的 `Agent.close()` 仍遍历挂载工具调用 `stop()`，可能误停 B。先写交错使用的回归，再让 A 只重试自己尚未完成清理的轮次，覆盖启动回滚和清理重试。修复任务已取消，尚未落地。
-2. **恢复结构门禁。** 类图为上述责任预留了 `Agent._pending_cleanup`，实现尚缺。最后实测 `python -m pytest -q tests/test_class_model_parity.py::test_class_fields_and_methods_match_class_models` 失败，唯一报告项为 `Agent: nonpub_fields_missing_in_code=['_pending_cleanup']`。不要仅补空字段或豁免检查，须验证实际清理行为。
-3. **核对跨产品计量。** `agentrig/harness/base.py` 的 `tokenUsage()` 可能直接传播产品投影的 `NotImplementedError`。用含 `Compaction` 的历史交给 Native 检验；不能准确计量应返回 `None`，与非法输入区分。此项来自静态审查，未修复。
-4. **补齐联调证据。** 确认默认装配与显式工具声明在真实请求中的区别，尤其是指导文本与正式工具定义；核对旧持久化格式及下游扩展迁移。检查临时译出目标到正式历史的引用交付，避免重复追加。共享记录不是不可变审计快照，文件路径也不保存当时正文；有复现需求时需另行归档材料。
+### 上下文所见即所得，备份由调用方决定
+
+无论使用哪个 Harness，调用方传入的 `AgentContext` 就是本次读写的会话。Harness 应遵守读写契约，框架无需为防范错误实现而默认复制整段历史或在失败时暗中恢复旧副本。需要保留原会话的下游，可以在启动前显式选择工作分支：
+
+```python
+working = ctx.fork()
+result = agent.run(working, prompt)
+```
+
+此时原 `ctx` 保持原样，`working` 拥有独立身份和历史。需要持久化备份时可先 `ctx.save()`。没有备份需求就直接 `agent.run(ctx, prompt)`。运行中的观察入口仍是 `AgentResult`；共享引用不意味着允许并发编辑同一上下文。文件路径也不会自动保存文件当时的内容。
+
+快照中的 `Agent._candidate(context, turns)` 构造了第二份 `AgentContext`，手动复用原身份。挂载 CLI 工具后，还要让 `persist` 经历一次 JSON 往返，并深拷贝历史。迁移时删除这层复制。`_run(execution, actx, hctx, result, on_turn=None)` 显式接收原会话和产品投影，让产品把增量直接合入 `actx`。`on_turn` 只通知已写入的记录，结果引用同一批对象。内置产品与下游扩展都要更新签名和回调职责。
+
+快照等首个有效输出才写入 Prompt。新契约把边界提前到受理：此前拒绝不写历史，此后失败或取消也保留输入与可信输出。执行与计量都在独占原会话时临时登记 CLI 技能，拒绝同名冲突，释放占用前只移除本次登记项。
+
+### CLI 连接按 Agent 隔离，业务通信留给下游
+
+快照允许跨 Agent 借用同一工具实例。A 完成一轮、B 随后使用该实例时，A 的 `close()` 仍会遍历挂载工具调用 `stop()`，可能误停 B。`Agent._pending_cleanup` 原本想通过保存未清理的轮次来区分责任，未进入实现。
+
+新契约取消跨 Agent 共享连接。每个 Agent 使用自己的工具实例和服务端点，挂载持续到成功关闭，期间可跨轮使用，其他 Agent 重复挂载须被拒绝。两个 Agent 可以各自挂载同名工具，子类回调也可以自行共享队列或数据库。保留启动回滚和清理失败重试能力，无须补 `_pending_cleanup`。
+
+快照已按 Agent 设置 `AGENTRIG_TOOL_SOCKET_DIR`，但目录仍由 `agentrig/agent.py` 在 `/tmp` 下创建。迁移到 `HOME_CACHE/clits/<实例目录>/<工具名>.sock` 后，跟随自定义 HOME，沙箱仅授权本实例目录。环境变量决定客户端连接哪个 Socket；Python 端仍需确保一个 Agent 无法停止另一个 Agent 的服务。还需验证 Unix Socket 路径长度限制和目录回收。
+
+### 通用 JSON 操作归 `Json`
+
+`ToolDesc._copyJson(value)` 用于隔离嵌套输入与导出值，并把 `Mapping` 转为普通字典。它调用 `ToolCall.validateJsonValue()`，导致工具声明依赖调用记录；CLI 也借用同一校验方法。通用 JSON 规则应由 `Json` 统一提供，工具对象只决定自身字段的含义和何时需要独立副本。
+
+目标接口为 `Json.validate(value)` 和 `Json.copy(value)`。前者只检查，后者在构造和导出声明时隔离嵌套容器，将 `Mapping` 规范化为普通字典。迁移 `ToolDesc._copyJson` 和 `ToolCall.validateJsonValue` 的调用者，保留领域对象自己的字段约束。读取本轮结果不复制记录。
+
+## 尚未完成的验收
+
+1. **按确认后的设计恢复结构检查。** 快照最后一次运行 `python -m pytest -q tests/test_class_model_parity.py::test_class_fields_and_methods_match_class_models` 仅报告 `Agent: nonpub_fields_missing_in_code=['_pending_cleanup']`。这是设计与实现的差异记录，不是补字段的任务。验证同名独立工具交错运行、关闭、取消及清理重试。
+2. **核对上下文写回与跨产品计量。** 验证主历史只写一次、结果共享引用、后续轮次不扩展旧结果。静态检查还发现 `Harness.tokenUsage()` 可能传播投影的 `NotImplementedError`。用含 `Compaction` 的合法历史交给 Native 检验：无法准确计量应返回 `None`，与非法输入区分。
+3. **补齐联调证据。** 检查真实请求中的默认装配和显式声明，区分指导文本与正式工具定义；核对旧持久化格式、下游 Harness 迁移和指南示例。
 
 ### 已有验证及其边界
 
@@ -31,13 +63,13 @@ OpenCode 1.19.5 CLI 配合本地假模型验证了第一层子会话、权限和
 
 > **历史讨论稿**。以下提案已由[正式契约](AGENT.md)取代。最终采用 `AgentResult.subagent_ctxs` 扁平索引独立子会话；父 `SubagentToolCall` 仅保留委派请求、响应及可选 `session_id`。下文的递归引用和代码示例不是现行接口。
 
-## 目标：减少调用方需要理解的概念
+### 目标：减少调用方需要理解的概念
 
 让用户更轻松上手，让项目更容易维护，是这次调整的首要目标。优先删除重复状态、回查步骤和不必要的关联机制，而不是为理论上的完整性增加对象、字段和管理层。
 
 调用方应当可以从一次执行结果直接查看本次记录，并从一条子代理调用直接查看它的内部会话。
 
-## AgentResult 直接引用本次 turn
+### AgentResult 直接引用本次 turn
 
 当前结果倾向于通过 `added_turn_ids` 提供回查线索，并用 `turns` 表示数量。调用方已经持有上下文，却仍要自行按 ID 找出本次记录。
 
@@ -51,7 +83,7 @@ OpenCode 1.19.5 CLI 配合本地假模型验证了第一层子会话、权限和
 
 固定记录范围也不等于冻结记录内容：若调用方修改某个 turn，共享引用会观察到同一对象的变化。这种引用语义应明确说明，而不伪装成不可变快照。
 
-## 从 SubagentToolCall 直接进入子会话
+### 从 SubagentToolCall 直接进入子会话
 
 子代理调用包含两层事实：父会话中的一次委派，以及子代理内部的完整交互。`SubagentToolCall` 仍负责委派参数、执行状态和返回结果；子代理内部的推理、工具操作、回答及压缩记录则属于子 `AgentContext`。
 
@@ -70,7 +102,7 @@ for turn in result.turns:
 
 这是拟议接口示例，不是当前版本的用法说明。
 
-## 记录关联与模型输入的边界
+### 记录关联与模型输入的边界
 
 子上下文独立于运行中的子 Agent，可以在执行结束后继续存在。接入这些记录不意味着通用执行库需要创建、调度或长期持有子 Agent。
 
@@ -78,7 +110,7 @@ for turn in result.turns:
 
 产品侧 `task_id` 只是定位子会话的线索，不能直接当成公共 `AgentContext.id`。子会话的获取与翻译属于产品适配层，普通调用方不应自行操作原生导出协议。
 
-## 持久化与续调：先核实事实，再增加机制
+### 持久化与续调：先核实事实，再增加机制
 
 持久化优先沿对象关系处理：保存父上下文时能够保存其中的子上下文，避免要求用户另行维护一个上下文仓库。但具体文件表示、恢复能力和引用处理尚未确定。
 

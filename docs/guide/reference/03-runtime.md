@@ -16,7 +16,9 @@
 
 - **构造方法**
   - `Agent(builder: AgentConfigBuilder, cli_tools: CliTool | Sequence[CliTool] | None = None)`
-    只接受 `AgentConfigBuilder`，拒绝直接传入 `AgentConfig`。若传入 `cli_tools`（单个或无重名序列），先通过 `Factory.canExecuteCommands(builder)` 核验命令执行权限（未放开直接抛出 `ValueError`），在 `/tmp` 下创建 `0700` 短路径独占 socket 目录，并在内部克隆蓝图将 `agentrig/clits/` 加入 `PATH` 头部、配置 `AGENTRIG_TOOL` 与内部通信环境变量，以及在 `sandbox` 下合并 `agentrig/clits/`（只读）、`/bin/sh`、Python 只读依赖与可写 socket 目录后再构建 `cfg`（`cfg.builder` 仍保持调用方原始纯净蓝图），随后创建 `Harness` 和 `Execution(cfg)`。任意一步失败时，按逆序关闭已创建对象并将自身标记为已关闭。
+    只接受 `AgentConfigBuilder`，拒绝直接传入 `AgentConfig`。若传入 `cli_tools`（单个或无重名序列），通过 `Factory.canExecuteCommands(builder)` 核验命令权限，未授权抛 `ValueError`。构造时独占挂载各实例，已挂载的实例不能再次挂载。失败只回滚本次已取得的资源。
+
+    `host` 和 `sandbox` 都在 `HOME_CACHE/clits/` 下创建 `0700` 独占短目录，设置本实例的 `AGENTRIG_TOOL_SOCKET_DIR`。完整 Socket 路径超出平台限制时明确报错。运行环境将 `agentrig/clits/` 加入 `PATH` 头部并配置 `AGENTRIG_TOOL`；沙箱额外开放只读客户端、`/bin/sh` 和 Python 依赖，只有本实例的 Socket 子目录获写权限。`cfg.builder` 保留调用方原始蓝图。
 - **公开字段**
   - `cfg: AgentConfig`：当前实例独占的运行配置。
   - `exe: Execution`：当前实例独占的进程执行环境。
@@ -26,15 +28,15 @@
 - **执行入口**（`prompt` 均接受 `Prompt`、字符串或 `(content, files[, skills])` 元组）
   - `run(context: AgentContext, prompt) -> AgentResult`：同步阻塞执行，返回最终结果。
   - `arun(context: AgentContext, prompt) -> AgentResult`：启动后台工作，立即返回同一轮结果。它是普通方法，不需要 `await`。
-  - **执行前不变量**：以非阻塞方式独占 Agent 和 `context.lock`，重叠执行抛出 `RuntimeError`。先校验上下文和 `prompt.id`，等首个有效输出到达才依次追加输入与输出。若启动后仍无有效输出，取消或失败不会留下孤立的输入。发布主终态前释放占用。
+  - **受理边界**：非阻塞独占 Agent 和 `context.lock`，重叠执行抛出 `RuntimeError`。校验上下文、Prompt 和 ID，受理前拒绝不写历史。受理时记录输入，随后才启动工具和投影。失败或取消保留已写入的输入和输出。发布主终态前释放占用。
 - **工作区导出与用量**
   - `copyWorkspace(destination: str | Path) -> Path | None`
     仅当自动创建了临时工作区（`cfg.env.owns_workspace is True` 且 `cfg.env.workspace` 存在）时，将临时工作区复制到 `destination`（保留符号链接）并返回目标 `Path`。运行中或已关闭时调用抛出 `RuntimeError`；目标路径与源工作区重合或互相包含时抛出 `ValueError`；对用户显式提供的工作区发出告警并返回 `None`。
   - `tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`
-    委托当前 `Harness` 计算实际投影用量；无法准确统计时返回 `None`。运行中或已关闭时调用抛出 `RuntimeError`。
+    独占上下文，按执行时的技能和投影规则计量，不追加记录。合法历史无法投影或无法准确统计时返回 `None`；非法输入仍报错。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
   - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
-  - `close() -> None`：运行中调用抛出 `RuntimeError`。依次关闭 Harness、Execution、删除独占 socket 目录、关闭 AgentConfig。工具线程应在本轮 `stop()` 中完成回收。关闭失败保留未释放责任，重试 `close()`；全部释放后幂等。
+  - `close() -> None`：运行中调用抛出 `RuntimeError`。先完成工具服务回收，再关闭 Harness、Execution，删除独占 Socket 目录并关闭 AgentConfig。关闭失败保留挂载并允许重试；成功后解除挂载，重复关闭无副作用。
 
 ### 为什么这样设计
 
@@ -74,7 +76,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 - **构造方法**：`AgentResult()`，初始状态为 `Status.PENDING`。
 - **实例属性**
   - `status: Status`：合法子集与转换见[统一执行状态](../../AGENT.md#31a-统一执行状态)。
-  - `turns: list[TurnContext]`：本轮追加的主会话记录，含实际写入的 `Prompt`。元素与调用方历史里的对象相同。
+  - `turns: list[TurnContext]`：本轮追加的主会话记录，以已受理的 `Prompt` 开头。元素与调用方历史里的对象相同。
   - `subagent_ctxs: dict[str, AgentContext]`：按产品会话 ID 直接查找各层已取得的子上下文，包含尚未形成完整委派回执时已核验的记录。
   - `clits: dict[str, CliToolResult]`：工具启动后即可按名称取得本轮记录。构造参数仍叫 `cli_tools`。
   - `events: list[tuple[Status, str | None]]`：按发生顺序追加的通知。主会话对应 `None`，子会话对应 `subagent_ctxs` 中的键。
@@ -269,7 +271,7 @@ if res.status is Status.SUCCEEDED:
 - **类方法**
   - `fetch(cls, result: AgentResult) -> CliToolResult`：按 `cls.name` 从 `result.clits` 取出本轮记录，支持 `MyTool.fetch(result)` 与 `tool.fetch(result)`。
 - **按轮 IPC 生命周期方法**（由 `Agent` 在每次 `run` / `arun` 期间自动调用）
-  - `start(socket_path: Path) -> CliToolResult`：创建本轮记录、启动服务并立即返回记录。启动失败回收已建资源并抛异常，未停止前再次启动抛 `RuntimeError`。同一实例不支持跨 Agent 并发共享。
+  - `start(socket_path: Path) -> CliToolResult`：创建本轮记录、启动服务并立即返回记录。启动失败回收已建资源并抛异常，未停止前再次启动抛 `RuntimeError`。挂载期间由该 Agent 管理起停，单轮 `stop()` 不解除挂载。
   - `stop(cancel=False) -> CliToolResult`：幂等，默认停止受理并等待在途处理、回调及资源回收，返回本轮同一记录；成功后再次调用直接返回。清理失败为 `FAILED`；重试成功清除已解决的清理错误，可改为 `SUCCEEDED`，若本轮被取消则为 `CANCELLED`。提交拒收记录保留。
   - `stop(cancel=True)`：设置内部取消事件并立即返回当前记录，不等待线程或回调；允许在正常 `stop()` 等待期间调用。服务仍在退出时记录保持 `RUNNING`，退出及清理完成后裁定终态；需要等待完成时再调用默认 `stop()`。取消不强杀已进入的回调。下一次 `start()` 必须等上轮真正退出且资源释放完成，并创建全新记录。
 
@@ -340,7 +342,7 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 
 - 工具实例通过 `Agent(builder, cli_tools=...)` 在运行期挂载；Builder 文件保存静态配置。
 - 调用方显式授予命令执行权限；`Factory.canExecuteCommands(builder)` 为 `False` 时构造报错。
-- `agentrig-cli-tools` Skill 注入本轮候选上下文，调用方上下文保持原值；同名 Skill 冲突时报错。
+- 执行与计量共用临时技能 `agentrig-cli-tools`。同名冲突时拒绝覆盖；本次登记的技能在释放上下文前移除，失败和取消也遵守此约定。
 
 ---
 

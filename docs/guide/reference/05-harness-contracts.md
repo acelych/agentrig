@@ -87,11 +87,11 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
   - 字段：`cfg: AgentConfig`、`state: HarnessState`、`serializer: HarnessSerializer`。
   - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> Status`**
-    拒绝重入，检查参数、状态和上下文。投影不支持时返回 `UNSUPPORTED`。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
-  - **抽象保护方法 `_run(execution: Execution, context: HarnessContext, result: AgentResult, on_turn=None) -> Status`**
-    第二个参数是投影后的 `HarnessContext`。产品完成协议交互，通过 `on_turn` 交付记录并返回产品状态。即使模型已答完，CLI 服务也可能还有一笔提交在校验。等服务收尾、运行锁释放后，Agent 才向调用方发布主终态。
+    拒绝重入，检查参数、状态和原上下文。由 Agent 调用时，`context` 已含本轮 Prompt。投影不支持时返回 `UNSUPPORTED`，保留输入。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
+  - **抽象保护方法 `_run(execution: Execution, actx: AgentContext, hctx: HarnessContext, result: AgentResult, on_turn=None) -> Status`**
+    `actx` 是传给 `run` 的原会话，`hctx` 是投影。产品核验响应并选择增量，用 `deserialize(actx, fragment)` 写回。按顺序对已写入的记录调用 `on_turn`，包括失败前的可信前缀。回调只将引用交给本轮结果。没有回调时仍须写回。产品返回状态，Agent 在服务收尾、运行锁释放后发布主终态。
   - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
-    在持锁且 `READY` 状态下校验上下文，先调 `self.serializer.serialize(context, self.cfg.env.workspace)`，再把得到的 `HarnessContext` 传给 `self.serializer.tokenUsage(product, unit)`。
+    在持锁且 `READY` 状态下校验上下文，复用执行时的输入投影，再调用 `self.serializer.tokenUsage(product, unit)`。合法会话不支持投影（`NotImplementedError`）或无法准确统计时返回 `None`；类型、内容等输入错误仍报错。
   - **`close() -> None`**  
     运行中调用抛出 `RuntimeError`；空闲时幂等将状态切至 `CLOSED`。
 
@@ -126,7 +126,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 #### 返回约定
 
-`deserialize()` 返回 `(本次常驻内容或 None, 新增 turn 引用列表或 None)`，不向同一目标二次追加。
+`deserialize()` 返回 `(本次常驻内容或 None, 新增 turn 引用列表或 None)`。单独导入完整会话时传入空目标；运行时只合入相对于 `actx` 的新片段。调用者不再把返回列表追加到 `actx.turns`。
 
 ---
 
@@ -161,10 +161,10 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `KNOWN_TOOLS = (RUN_COMMAND,)`
   - `DEFINITIONS`：`run_command` 的 function schema 定义。
   - `definitions(allowed) -> list[dict]`（类方法）：按白名单返回暴露给模型的工具 schema 列表。
-- **`_run(execution, context, result, on_turn=None)`**
+- **`_run(execution, actx, hctx, result, on_turn=None)`**
   1. 通过独立子进程 `agentrig/harness/native/transport.py` 经 `execution.execute(...)` 发起单次 HTTP 请求，既受 `requestTimeout` 控制，也能随时响应 `Execution.cancel()`；
   2. 用 `NativeSerializer.parseCompletion()` 校验响应终态（拒绝 `"length"`、`"content_filter"` 与空答复）；
-  3. 若模型请求工具调用：未知工具或非法参数记为 `REJECTED`/`FAILED` 并回传；合法 `run_command` 交由 `execution.execute(argv, stdin=input)` 在当前 `host`/`sandbox` 环境中执行，生成 `BashToolCall` 经 `on_turn` 推送并继续下一轮；
+  3. 若模型请求工具调用：未知工具或非法参数记为 `REJECTED`/`FAILED` 并回传；合法 `run_command` 交由 `execution.execute(argv, stdin=input)` 在当前 `host`/`sandbox` 环境中执行，将完整的 `BashToolCall` 合入 `actx` 后经 `on_turn` 通知并继续下一轮；
   4. 收到终态文本后提交 `Reasoning`（如有）和 `Answer`，标记 `SUCCEEDED`。
 - **为什么这样设计**：只保留无 shell 的 `run_command(argv, input)` 一个工具，既保留了 POSIX 命令行的表达力，又让命令执行隔离边界集中在 `Execution` 一处。
 
@@ -217,11 +217,11 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 **定义位置**：`agentrig/harness/entry/opencode/runtime.py`（继承 `Harness`）
 
-- **`_run(execution, context, result, on_turn=None)`** 按三步驱动外部 CLI：
+- **`_run(execution, actx, hctx, result, on_turn=None)`** 按三步驱动外部 CLI：
   1. **准备隔离运行目录并导入会话**：在当前 Agent 的缓存目录内创建临时 `run-*` 子目录，生成配置 overlay（含供应商、模型与权限）和导出格式会话文件，通过 `execution.execute(["opencode", "import", ...])` 导入；
   2. **执行与观测缓存**：执行 `opencode run --format json --auto ...`，通过 stdin 传入消息，在 `on_stdout` 中将事件交给 `readEvent(line)` 缓存；NDJSON 无法可靠区分回答、压缩摘要和内部用户消息，因此此时不交付 turn。
   3. **导出核对与终态裁定**：运行结束或取消收尾时调用有界 `export`，核对导入消息和已观测 part，再分类交付普通输出与 `Compaction`。坏记录之前可验证的前缀保留；真实失败优先于不支持，取消后收尾不重启模型会话。临时目录在 `finally` 清理。
-- **交付时机**：权威 export 后交付，不能当作运行中的实时进度接口。摘要与内部续跑不进入最终答案。
+- **交付时机**：Agent 在受理时记录输入 Prompt。OpenCode 在权威 export 核验后才交付产品输出，不能据此观察运行中的实时进度。摘要与内部续跑不进入最终答案。
 
 ### 13. `OpenCodeSerializer`
 

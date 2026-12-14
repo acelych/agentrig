@@ -40,7 +40,7 @@
 | --- | --- | --- | --- |
 | **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；实例输入使用同名 callable + 私有存储，目录基线使用公开类常量；单向经 `build()` 跨越到运行实存 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（聚合 `EnvConfig` / `HarnessConfig` / `ProviderConfig`，并携带蓝图快照 `builder`） | 唯一运行配置管理者；`EnvConfig` 只存生效运行态，`ProviderConfig` 只存生效单 `spec` 与 `model`，静态蓝图与多 provider 候选池统一保留在 `cfg.builder` 快照中；不受后续静态文件变更追改 |
-| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）；可选借用 `CliTool` | Agent、Harness、Execution 生命周期同构。调用方可跨 Agent 复用 `CliTool`；每轮独占其 IPC 服务，工具自己的回调与句柄不进入静态蓝图。 |
+| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）；可选挂载 `CliTool` | Agent、Harness、Execution 生命周期同构。每个 `CliTool` 实例在挂载期间由一个 Agent 独占，IPC 服务按轮起停。回调与句柄不进入静态蓝图。 |
 | **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
 
@@ -49,6 +49,8 @@
 1. **同构生命周期，且“实现策略 ≠ 产品体验”**（范畴 ③ 内部）：
    `Agent`、`AgentConfig`、`Harness` 与 `Execution`（`agent.exe`）共同构成一个存活的工作主体，在 `Agent(builder)` 时一同拉起，在 `Agent.close()`（或 `with` 退出）时一同回收。
    以执行环境为例：Linux 下 `bwrap` 每次执行命令都会起一个短命子进程，跑完即销毁，但这只是**操作系统层面的实现策略**；对使用者而言，一个存活的 `Agent` 必须拥有连贯的、可跨 `run` 维护动态环境变量的执行环境（由 `agent.cfg.env` 统一维护），以及随主体常驻的无配置进程门面 `agent.exe`（负责流式管道、取消与回收），这是**产品体验层面的本体连续性**。不能因为 `bwrap` 不常驻，就把 `Execution` 削成按单次 `run` 反复新建销毁的临时对象，也不能让 `Execution` 私藏一份平行于 `EnvConfig` 的环境变量副本。
+
+   `CliTool` 的挂载期比单轮服务长。两轮之间服务已经停止，原 Agent 仍负责下一轮启动和最终回收。如果此时把同一个实例交给另一 Agent，旧 Agent 的关闭就可能停掉新服务。因此挂载关系持续到成功关闭；不同 Agent 用独立实例与独立 Socket 目录。下游可让回调共用队列或数据库，业务协作不要求共享连接。
 
 2. **跨范畴对象坚决不硬绑组合关系**：
    - `AgentContext` 属于范畴 ④（归调用方通过 `AgentContext()` 直接创建并所有），与 `Agent` 只是依赖与运行期临时借用关系，`Agent.close()` 绝不删除或作废上下文及其磁盘文件；目录存取直接归 `AgentContext` 自身提供。省略目录时直接读取 `EnvConfigBuilder.HOME_CONTEXTS`，不实例化 Builder、不保存目录状态；显式目录仍可覆盖。
@@ -64,8 +66,10 @@
 #### 1. 唯一真相，零平行状态（拒绝伪本体）
 一个事实在系统里只能有一份真相源；在别处造出第二份影子状态或缓存，必然引发失步与补丁循环。
 - **运行配置只认 `AgentConfig`**：`Agent`、`Harness`、`Execution` 全部通过同一份 `cfg` 访问配置，连运行期动态环境变量也统一归口 `cfg.env`（`getEnv()` / `setEnv` / `updateEnv` / `unsetEnv`），`Execution` 不持有任何配置状态，谁也不越级私藏 `EnvConfig`、`ProviderConfig` 或 `ModelSpec`。
-- **谁产生事实，谁写入同一记录**：Harness 就地更新本轮 `AgentResult`，流式观测直出 `TurnContext`。CLI 服务线程直接累积本轮 `CliToolResult`，`stop` 等线程退出后裁定并交付原对象，不从本地计数和列表回填。结果用同一公共 `Status` 词汇，各对象按自己的完成条件取合法子集；`HarnessState` 仍只描述 Harness 自身的生命周期。见 [目标契约及迁移说明](AGENT.md#31a-统一执行状态)。
-- **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理。`HOME_CACHE`／`cfg.env.home_cache` 只承载可重建的加速提示或产品临时材料；删除内容不改变配置裁决，产品在运行前重建所需目录，运行后尽力清理本次临时材料。沙箱中的产品临时材料按 Agent 使用不同的精确授权目录，不能让一个产品根目录成为多个 Agent 互相可读写的共享授权。
+- **上下文所见即所得**：用户提交请求与模型给出回答是两个独立事实。Agent 在受理时记录 Prompt，Harness 用同一 `AgentContext` 读入历史、写回已核验的增量。即使没有回答，已发生的提交仍然存在。选择分支、备份或重试属于调用方，框架不为每轮复制整段会话。
+- **谁产生事实，谁写入同一记录**：`AgentResult.turns` 只收集本轮已写入历史的对象引用。CLI 服务线程直接累积本轮 `CliToolResult`，`stop` 等线程退出后裁定并交付原对象。结果用同一公共 `Status` 词汇，各对象按自己的完成条件取合法子集；`HarnessState` 只描述设施生命周期。见[统一执行状态](AGENT.md#31a-统一执行状态)。
+- **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理。
+- **临时资源按实例隔离**：`HOME_CACHE`／`cfg.env.home_cache` 可承载加速提示、产品临时材料和 CLI 的 Socket 目录，不参与配置裁决。`HOME_CACHE/clits/` 下每个挂载工具的 Agent 独占一个子目录，回收服务后再删除。沙箱按实例精确授权子目录，不共享根目录的读写权限。
 - **调用方进度不进入执行状态**：AgentRig 记录调用和上下文，不替调用方保存或推进应用进度。
 
 #### 2. 诚实的边界：程序掌确定性，模型掌语义判断
@@ -79,6 +83,8 @@
 前期调研 OpenCode、Claude Code、pi、Hermes 表明，不同产品在常驻指导、技能发现、推理暴露与工具协议上差异巨大。既不能把单一产品的内部协议硬当成通用标准，也不能为了追求“通用”造出过度间接的万能容器（如旧版 `AgentContext` 的 `BodyManager` + `Entry(section, role)` + `TurnView` + 跨产品 `Serialized`——人难用，落盘序列化又压扁丢失了推理与工具结构）。
 
 **让类型直接说出领域语义**：`PersistContext` 表达基础指导、追加材料、工具声明与技能来源。声明不授权，引用不证明加载。`list[TurnContext]` 表达 `Prompt`、`Reasoning`、`Answer`、`Compaction` 与完整 `ToolCall`。父代理只记录委派和回执；子会话独立存在，由结果索引。产品特有声明和交互分别由 `CustomToolDesc` 和 `CustomToolCall` 保留。
+
+**通用值规则归值的处理者**：声明工具不需要先理解一次工具调用。`Json.validate` 负责判断 JSON 值是否合法，`Json.copy` 在需要交付独立值时复制嵌套容器。工具声明接收外部参数、向外导出字典时需要隔离可变数据；观察本轮记录时需要看到同一对象。是否复制取决于这两种不同的使用目的。
 
 落在 Python 编码上，对象必须同时拥有状态和行为：拒绝无归属的模块级函数，拒绝 god module，拒绝用裸 `dataclass` 当数据袋子逃避领域建模。
 
@@ -128,7 +134,7 @@
 - **解决的张力**：OpenCode（`import` → `run --format json` → `export` CLI）与 Native（`python -I transport.py` + `run_command` 循环）执行机制迥异，但外部同步、流式与异步运行契约必须一致。
 - **结构落点**：
   - `Harness.run` 负责校验、输入投影、委托 `_run` 和终态检查。具体 Harness 装配产品默认内容，在真实输出边界选取片段。`Agent.tokenUsage()` 复用投影；缺少实际输入证据时返回 `None`。
-  - `deserialize(actx, hctx)` 将给定片段合入目标，返回本次写入的常驻内容和新增记录引用。消费进度属于读者，Serializer 不记游标。
+  - `_run` 同时接收公共会话 `actx` 和产品投影 `hctx`。前者是调用方的记录，后者表达原生协议。`deserialize(actx, fragment)` 将给定增量合入原会话，返回本次写入的常驻内容和新增记录引用。`on_turn` 只通知已经写入的记录。消费进度属于读者，Serializer 不记游标。
 
 ---
 

@@ -301,4 +301,11 @@ JsonValue: TypeAlias = (
 )
 ```
 
-文本解析统一由根入口导出的 `Json` 负责。`loads(text, *, jsonc=False)` 解析完整文本，`decode(text, index=0)` 解析前缀并返回结束游标；两者拒绝重复键和非有限数。`readFile(path, *, jsonc=False)` 读取 UTF-8 普通文件，`writeFile(path, value)` 以 `0600` 权限原子写入严格 JSON。已有内存值的领域检查仍由所属对象落实，例如 `HarnessConfig` 的冻结和 `ToolCall.validateJsonValue` 的键与值校验。
+**入口**：`from agentrig import Json`。
+
+- `Json.validate(value) -> None`：只校验，不修改输入。接受 `None`、布尔值、整数、有限浮点数、字符串，以及由这些值组成的列表和字符串键 `Mapping`。非字符串键、非有限数、循环引用或其他非法值抛出 `ValueError`。
+- `Json.copy(value) -> JsonValue`：按相同规则校验，递归创建独立的列表和普通字典，标量保持原值。只需判断合法性时使用 `validate`。
+- `Json.loads(text, *, jsonc=False)` 解析完整文本，`Json.decode(text, index=0)` 解析前缀并返回结束游标；两者拒绝重复键和非有限数。
+- `Json.readFile(path, *, jsonc=False)` 读取 UTF-8 普通文件，`Json.writeFile(path, value)` 以 `0600` 权限原子写入严格 JSON。
+
+通用校验通过后，各对象仍负责自己的字段约束。例如数字是合法 JSON 值，但不能用作工具声明的 `parameters` 对象。

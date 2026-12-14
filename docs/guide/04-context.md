@@ -2,7 +2,7 @@
 
 > 完整字段与工具类型见手册：[04. 上下文与轮次模型](reference/04-context-turns.md)。
 
-在 AgentRig 里，`AgentContext` 是一份完全属于你的数据对象。你直接用 `AgentContext()` 创建它，按需要修改它的内容；关闭 `Agent` 时它不会被销毁，它里面也不藏任何某家产品私有的会话 ID。
+`AgentContext` 由你创建和持有。无论选用哪个 Harness，`agent.run(ctx, prompt)` 都在原 `ctx` 上继续，关闭 `Agent` 后历史仍在。想保留当前进度，可以在运行前 `ctx.save()`；想单独试一条分支，可以把 `ctx.fork()` 的结果传给 Agent。
 
 因为足够纯粹，它可以做三件很实用的事：分层管理背景材料、不启动 `Agent` 直接读写历史、以及把同一份对话中途交给另一个产品继续往下做。
 
@@ -22,7 +22,7 @@ for turn in ctx.turns:
 
 继续工作仍使用 `agent.run(ctx, prompt)`，或保存后通过 `AgentContext.load(ctx.id)` 恢复。适配器先计算有效历史，再准备材料，因此被摘要替代的旧附件不必继续存在。编辑历史时要保留压缩边界引用；修改已概括的内容不会自动重算摘要。
 
-OpenCode 当前支持可准确映射边界的文本摘要、保留尾部与连续压缩；无法重建的原生结构会明确拒绝。Native 暂不支持带压缩记录的上下文，返回 `UNSUPPORTED`。为正确区分回答、摘要和内部续跑，OpenCode 要等 export 核验后才交付记录。即使你一开始就在读 `getTurnsIter()`，也可能等到运行临近结束才看到第一条。
+OpenCode 支持可准确映射边界的文本摘要、保留尾部与连续压缩；无法重建的原生结构会明确拒绝。Native 暂不支持带压缩记录的上下文，返回 `UNSUPPORTED`。`getTurnsIter()` 先交付已受理的 `Prompt`。为区分回答、摘要和内部续跑，OpenCode 要等 export 核验后才交付产品输出。
 
 ## 上下文的四个输入层次
 

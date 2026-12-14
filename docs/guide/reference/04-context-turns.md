@@ -53,6 +53,7 @@ restored = AgentContext.load(ctx.id)
 #### 使用约定
 
 - `revision` 由加载与保存流程维护。
+- 所有 Harness 读取传入的 `ctx`，将本轮增量直接合入它。执行失败不自动恢复旧历史，也不自动保存文件。需要独立起点时在运行前 `fork()`。
 - 上层应用直接编辑 `turns`，并决定上下文裁剪或压缩策略。
 
 ---
@@ -102,6 +103,7 @@ persist = PersistContext(
 
 - **构造方法**：`ToolDesc(name=None, description=None, parameters=None, strict=None, defer_loading=None)`。
 - **属性**：名称和说明是可选字符串；`parameters` 为可选 JSON Schema 对象。`strict`、`defer_loading` 各自可取 `True`、`False`、`None`。
+- **值的归属**：构造和 `toJson()` 导出时，`parameters` 与子类的 `custom` 通过 `Json.copy` 隔离嵌套数据。编辑原始参数或导出字典不会改动声明；直接编辑声明本身仍会影响引用它的上下文。
 - **方法**：`validate()`、`toJson()`、`fromJson(value)`（类方法）。
 
 #### 为什么这样设计
@@ -306,8 +308,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 - **`ToolCall(call_id: str, status: Status, error: str | None = None, *, id: str | None = None)`**
   - 属性：`call_id: str`（非空关联 ID）、`status: Status`、`error: str | None`。
-   - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），`fromJson` 按合法集合显式解码。详见[设计契约](../../AGENT.md#31a-统一执行状态)。
-  - 静态方法：`validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点、非字符串键及非 JSON 对象），供 `GrepToolCall` 与 `CustomToolCall` 共用。
+  - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），`fromJson` 按合法集合显式解码。详见[设计契约](../../AGENT.md#31a-统一执行状态)。
   - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；当 `error` 不为 `None` 时必须为非空字符串。
 
 #### 为什么这样设计
@@ -345,7 +346,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 #### 14. `GrepToolCall`
 - **JSON type**：`"grep"`
 - **签名**：`GrepToolCall(call_id, status, pattern, matches, truncated, path=None, include=None, error=None, *, id=None)`
-- **专属字段**：`pattern: str`、`matches: tuple[Mapping[str, JsonValue], ...]`（构造时接受 `list`/`tuple` 并深拷贝冻结为元组，复用 `ToolCall.validateJsonValue` 校验）、`truncated: bool`、`path: Path | None`、`include: str | None`。
+- **专属字段**：`pattern: str`、`matches: tuple[Mapping[str, JsonValue], ...]`（构造时接受 `list`/`tuple`，用 `Json.copy` 复制各项后保存为元组）、`truncated: bool`、`path: Path | None`、`include: str | None`。
 - **设计目的**：结构化记录按内容检索的条件、命中条目和截断状态。
 
 #### 15. `GlobToolCall`
@@ -381,7 +382,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 #### 20. `CustomToolCall`
 - **入口**：`from agentrig import CustomToolCall`（JSON `"type"` 为 `"custom"`）
 - **签名**：`CustomToolCall(call_id, status, harness_name, name, request, response, error=None, *, id=None)`
-- **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: Mapping[str, JsonValue]`、`response: Mapping[str, JsonValue]`（必须为 JSON 对象并复用基类 `ToolCall.validateJsonValue` 校验）。
+- **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: Mapping[str, JsonValue]`、`response: Mapping[str, JsonValue]`（必须为 JSON 对象，通用值校验与复制由 `Json` 提供）。
 - **为什么这样设计**：遇到某家产品私有工具或 MCP 工具时，硬塞进标准类型会扭曲含义，直接丢弃又会损失历史。`CustomToolCall` 带 `harness_name` 命名空间和严格 JSON 校验，在不污染标准工具集的前提下保留完整原始输入输出。
 - **适用范围**：可归一的操作使用标准 `ToolCall`；产品专属结构使用 `CustomToolCall`，请求和响应须为合法 JSON 对象。
 

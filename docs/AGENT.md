@@ -1,6 +1,6 @@
 # Agent 执行包：Agent、Harness 与 Execution
 
-本文与[类模型](mmds/agent-class-model.mmd)定义当前契约。[设计哲学](PHILOSOPHY.md)说明设计依据，[使用指南](guide/README.md)面向调用方。旧接口对照见 [v0.2.1 历史契约](AGENT-v0.2.1.md)。
+本文与[类模型](mmds/agent-class-model.mmd)定义本轮目标契约。[设计哲学](PHILOSOPHY.md)说明设计依据，[使用指南](guide/README.md)面向调用方。与开发快照的差异见[迭代交接](INSIGHTS.md)，旧接口对照见 [v0.2.1 历史契约](AGENT-v0.2.1.md)。
 
 ## 1. 目标和边界
 
@@ -28,9 +28,11 @@ flowchart LR
 
 ### 2.1 生命周期与所有权
 
-`Agent(builder, cli_tools=None)` 构造时取得一次运行配置、配套 Harness 和常驻 `exe`，失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，依次关闭服务、Harness、Execution 与自有资源，完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。借用的 `CliTool` 可以跨轮复用。用户的工作区、上下文和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
+`Agent(builder, cli_tools=None)` 构造时取得一次运行配置、配套 Harness 和常驻 `exe`，失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，依次关闭服务、Harness、Execution 与自有资源，完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。`CliTool` 在挂载期间由一个 Agent 独占，可跨轮复用。用户的工作区、上下文和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
 
-`AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。同一 Agent 和同一上下文均拒绝重入；后台启动前完成占用和取消信号复位。运行中通过结果观察，不并发编辑或保存同一上下文。`fork()` 拷贝独立工作基础。`cancel()` 只请求取消当前活动，不等于已经结束。
+`AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。所有 Harness 都直接读写传入的上下文。框架不为每轮备份历史，也不在失败时回滚会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。
+
+同一 Agent 和同一上下文均拒绝重入；后台启动前完成占用和取消信号复位。运行中通过结果观察，不并发编辑或保存同一上下文。`cancel()` 只请求取消当前活动，不等于已经结束。
 
 ### 2.2 生产调用路径
 
@@ -57,7 +59,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 | 字段 | 含义与读取方式 |
 | --- | --- |
 | `status` | 本轮状态。必要收尾结束、运行占用释放后发布主终态。清理失败时上下文仍可复用，原 Agent 只允许重试关闭。 |
-| `turns` | 本轮写入主上下文的同一批对象，包含真正落入历史的输入 Prompt。`getTurnsIter()` 按序交付，收尾后读完剩余记录即结束。后续运行不扩展旧列表，编辑共享对象仍可见。 |
+| `turns` | 本轮写入主上下文的同一批对象，第一条是已受理的 `Prompt`。`getTurnsIter()` 按序交付，收尾后读完剩余记录即结束。后续运行不扩展旧列表，编辑共享对象仍可见。 |
 | `subagent_ctxs` | 本轮取得的所有层级子上下文，以产品 session ID 扁平索引。先登记再发布子会话事件。`getTurnsIter(session_id)` 读取对应上下文的记录；不把子记录加入父历史。 |
 | `clits` | 已启动工具名称到本轮 `CliToolResult` 的字典。`getClitsIter(clits_name)` 读取接受的 JSON 值（包括 null），不重复验证或复制。 |
 | `events` | 追加式 `list[tuple[Status, str 或 None]]`，主会话用 `None`，子会话用对应键。`getEventIter()` 从第一项观察，读到末尾等待，终态也不自动退出。调用方显式 break，有限回看直接遍历 `events`。 |
@@ -83,13 +85,16 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ### 3.2 Harness 通信契约
 
-`Harness.run` 与 `_run` 接收共享结果，返回产品本次执行的 `Status`。只有 Agent 在完成工具回收并释放占用后才发布主终态。`Agent._candidate` 为调用准备候选输入，确保 CLI 技能注入不污染原上下文。
+主会话只有一个写入目标，即调用方传入的 `AgentContext`。每条记录只追加一次：
 
-`Harness.run` 固定串联校验、输入投影、委托 `_run` 和合法终态检查。具体产品在取得产品上下文后装配默认指导、工具和技能，负责选取完整输入或本次增量。`on_turn` 传递已译出的同一对象，不建立平行事件类。选择何时能提供可信输出是产品职责，不能用未核验的片段冒充已完成交互。
+1. **受理输入。** `Agent` 取得占用并校验上下文、Prompt 与 ID。参数非法、重复 ID 或重入等受理前拒绝不写历史。受理时，将同一个 `Prompt` 追加到 `ctx.turns` 和 `result.turns`，再启动本轮工具和产品投影。它记录用户提交的请求，不证明模型已读。
+2. **投影与写回。** `Harness.run` 校验输入，通过 `serialize` 得到产品上下文。`_run(execution, actx, hctx, result, on_turn=None)` 同时接收原会话和产品投影。具体 Harness 装配产品默认指导、工具与技能，核验并选取本轮新增片段，交给 `deserialize(actx, fragment)` 直接合入原会话。不得回写导入的历史或重复追加本轮输入。
+3. **通知观察者。** 产品按写入顺序将已合入的 turn 引用交给 `on_turn`。Agent 只向 `result.turns` 追加这些引用并发布更新。后段损坏时仍通知已写入的可信前缀，随后停止交付。子会话写入各自独立的上下文。
+4. **结束本轮。** `_run` 返回产品 `Status`，`Harness.run` 核验终态。Agent 回收工具并释放占用后发布主终态。受理后即使投影不支持、工具启动失败或取消且没有输出，也保留 Prompt 和已有记录。持久化仍由调用方显式发起。
 
-`serialize(context, workspace)` 只做输入投影。`deserialize(actx, hctx) -> tuple[PersistContext | None, list[TurnContext] | None]` 把给定片段转换并合入目标，返回本次提供的常驻内容与新增 turn 引用，缺项为 `None`。没有 persist 不改变原值；提供基础提示词时整体替换，追加指导和声明按序合入，技能按名合入。完整会话用空目标，增量更新由 Harness 只给本次片段。两方向都不注入默认值，不记消费游标，不对重复提交做历史去重；仍校验身份、顺序及引用。共享投影用于 `tokenUsage`；无法准确计量返回 `None`。
+`serialize(context, workspace)` 只读输入。`deserialize(actx, hctx) -> tuple[PersistContext | None, list[TurnContext] | None]` 合入给定片段，返回本次提供的常驻内容与新增 turn 引用，缺项为 `None`。没有 persist 不改变原值；提供基础提示词时整体替换，追加指导和声明按序合入，技能按名合入。独立导入完整会话时用空目标。两个方向都不注入默认值，不记消费游标，不对重复提交做历史去重；仍校验身份、顺序及引用。
 
-运行可使用含输入 Prompt 的候选上下文或独立译出目标。结果回调只负责向尚未收到记录的目标交付，严禁向同一个列表重复追加。首个有效输出到达时先落入 Prompt，再追加输出。零输出失败不污染原历史。部分失败保留可核验前缀，不能跳过损坏片段继续交付。
+`tokenUsage` 使用相同的输入投影，不追加记录。合法输入无法投影到该产品或无法准确计量时返回 `None`；输入本身非法仍报错。
 
 ### 3.2.1 静态配置管理和模型取得
 
@@ -99,15 +104,21 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ### 3.2.2 CliTool 工具通道与结构化反馈契约
 
-轮次由 `start` 返回的对象标识。Agent 只对本轮未能回收的服务保留 `_pending_cleanup`，关闭时只重试自己仍持有责任的轮次，不能中止借用同一工具的其他 Agent。工具声明由 `ToolDesc._copyJson` 校验并隔离嵌套 JSON，避免外部编辑输入字典改变已经建立的声明。
+**挂载与轮次分开。** `Agent(builder, cli_tools=...)` 拒绝重名、缺少命令权限或已挂载的实例。构造时独占工具实例，两轮之间仍保持挂载。构造失败只回滚自己取得的资源；关闭失败仍保留挂载，成功关闭后才可交给另一 Agent。不同 Agent 可以各自挂载同名实例，下游回调可以自行共享业务数据。
 
-`Agent(builder, cli_tools=...)` 只借用已授权的工具，拒绝重名或缺少命令权限。运行期注入保留技能与 IPC 环境，不污染原蓝图或常驻技能。每个实例同一时间只服务一轮。`start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
+**连接按 Agent 隔离。** 挂载工具的 Agent 在 `HOME_CACHE/clits/` 下创建独占短目录（`0700`），通过本实例的 `AGENTRIG_TOOL_SOCKET_DIR` 定位 `<工具名>.sock`。沙箱只为本实例开放该子目录的写权限。完整路径超过平台限制时明确报错。服务回收后才能删除目录。
+
+**临时技能只服务于本次投影。** Agent 在独占上下文时为执行与计量提供相同的 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记这一项，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
+
+**记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
 
 ## 4. 上下文
 
 `PersistContext.merge(source)` 负责将已译出的常驻片段按上节规则合入，避免各产品重复定义字段语义。`Agent._start` 统一两种运行入口的占用、交付和释放。`AgentResult._publish` 在条件锁下追加通知并唤醒观察者。CLI 答案使用本轮 `CliToolResult` 的独立条件通知。
 
 `AgentContext` 独立持有 `id`、`revision`、`lock`、`persist`、`turns`。保存单文件原子替换，检查版本冲突；默认目录为 HOME_CONTEXTS。`fork` 和复制取得新身份、独立锁和深拷贝内容。`PersistContext` 默认独立空值。四个直接字段与交互类型详见[上下文手册](guide/reference/04-context-turns.md)。不从路径外观猜测类型；只读取显式提供的文件，按 workspace 解释相对路径。产品默认注入不得覆盖显式要求，不能从历史导出臆造当时的模型输入。
+
+`Json.validate(value)` 校验内存中的 JSON 值，不修改或复制输入。`Json.copy(value)` 按相同规则生成独立值，将嵌套 `Mapping` 规范化为字典。`ToolDesc.parameters` 与 `CustomToolDesc.custom` 在构造和导出时用 `Json.copy` 隔离外部数据；声明本身仍可编辑。工具记录和 CLI 回调也使用 `Json` 的通用规则，各对象负责自己的字段语义。观察已交付记录不触发复制。
 
 `SubagentToolCall` 记录父会话收到的完整工具交互，保留 `agent_type`、`description`、`prompt`、`output`、可选 `session_id` 和调用身份、状态、错误。无 `context` 字段。父会话保存、加载、重放不需子历史。子会话可在工具闭环前单独登记；不可取得时不造记录。`session_id` 对应产品原生会话（OpenCode `metadata.sessionId`），不同于 `call_id` 和 `AgentContext.id`。从历史取得 ID 并不保证还能续调或获得原有权限。
 

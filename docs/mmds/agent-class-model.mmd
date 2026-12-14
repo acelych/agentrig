@@ -7,7 +7,6 @@ classDiagram
         -_harness : Harness
         -_cli_tools : Dict~String,CliTool~
         -_cli_socket_dir : Optional~Path~
-        -_pending_cleanup : Dict~String,CliToolResult~
         -_run_lock : Lock
         -_cancel_lock : Lock
         -_closed : bool
@@ -17,7 +16,6 @@ classDiagram
         +run(context, prompt) AgentResult
         +arun(context, prompt) AgentResult
         -_start(context, prompt, background) AgentResult
-        -_candidate(context, turns) AgentContext
         +copyWorkspace(destination) Optional~Path~
         +tokenUsage(context, unit) Optional~int~
         +cancel()
@@ -27,6 +25,8 @@ classDiagram
     namespace Misc {
         class Json {
             <<stateless mediator>>
+            +validate(value)$
+            +copy(value) JsonValue$
             +loads(text, *, jsonc=False) JsonValue$
             +decode(text, index=0) Tuple$
             +readFile(path, *, jsonc=False) JsonValue$
@@ -165,7 +165,6 @@ classDiagram
             +parameters : Optional&lt;Mapping&lt;String, JsonValue&gt;&gt;
             +strict : Optional~bool~
             +defer_loading : Optional~bool~
-            -_copyJson(value) JsonValue$
             +validate()
             +toJson() Mapping
             +fromJson(value) ToolDesc$
@@ -216,7 +215,6 @@ classDiagram
             +call_id : String
             +status : Status
             +error : Optional~String~
-            +validateJsonValue(value)$
         }
         class ReadToolCall {
             +path : Path
@@ -364,7 +362,7 @@ classDiagram
             +run(execution : Execution, context, result, on_turn=None) Status
             +tokenUsage(context, unit) Optional~int~
             +close()
-            #_run(execution : Execution, context : HarnessContext, result, on_turn=None) Status*
+            #_run(execution : Execution, actx : AgentContext, hctx : HarnessContext, result, on_turn=None) Status*
         }
         class HarnessSerializer {
             <<abstract product>>
@@ -494,9 +492,9 @@ classDiagram
     Agent *-- AgentConfig : cfg
     Agent *-- Harness : harness
     Agent *-- Execution : exe
-    Agent o-- "0..*" CliTool : cli_tools
+    Agent "0..1" o-- "0..*" CliTool : 挂载期独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
-    Agent ..> AgentContext : 运行期借用
+    Agent ..> AgentContext : 受理时追加 Prompt
     Agent ..> AgentResult : «create»
     Agent ..> AgentConfigBuilder : 构造参数
     AgentResult --> Status : status／events
@@ -504,7 +502,7 @@ classDiagram
     AgentResult o-- "0..*" AgentContext : subagent_ctxs
     AgentResult o-- "0..*" CliToolResult : clits
     CliTool ..> AgentResult : fetch(result)
-    CliTool ..> Json : 严格解析 IPC 帧与提交内容
+    CliTool ..> Json : 解析 IPC 帧／校验提交与回调值
     CliTool o-- "0..1" CliToolResult : 当前轮记录
     CliToolResult --> Status : status
     AgentConfig *-- EnvConfig : env
@@ -538,6 +536,7 @@ classDiagram
     AgentContext o-- "0..*" TurnContext : turns／可编辑有序列表
     AgentContext ..> EnvConfigBuilder : 默认 contexts 目录
     PersistContext --> "0..*" ToolDesc : tools／有序列表
+    ToolDesc ..> Json : 校验与复制声明值
     CustomToolDesc --|> ToolDesc
     Prompt --|> TurnContext
     Prompt ..> PersistContext : skills 按名称引用
@@ -547,6 +546,8 @@ classDiagram
     ToolCall --|> TurnContext
     Reasoning --> ReasoningState : state
     ToolCall --> Status : status
+    GrepToolCall ..> Json : 匹配结果
+    CustomToolCall ..> Json : 请求与响应
     ReadToolCall --|> ToolCall
     WriteToolCall --|> ToolCall
     EditToolCall --|> ToolCall
@@ -557,10 +558,10 @@ classDiagram
     SubagentToolCall --|> ToolCall
     SkillToolCall --|> ToolCall
     CustomToolCall --|> ToolCall
-    Harness ..> AgentContext : run参数
+    Harness ..> AgentContext : 原会话投影与增量写回
     Harness ..> AgentResult : 登记子会话
     Harness ..> Status : 返回产品执行状态
-    Harness ..> TurnContext : on_turn 增量推送
+    Harness ..> TurnContext : on_turn 通知已写入的记录
     Harness ..> Execution : run参数
     Harness ..> ExecutionResult : 消费命令结果
     Harness --> AgentConfig : cfg

@@ -73,14 +73,18 @@ builder.env.workspace(None)               # 构建时自动分配临时工作区
 如果你已经用仓库里的 `./scripts/config.py` 配好了本机全局配置，直接调用 `AgentConfigBuilder.default()` 是最快的方式：
 
 ```python
+from pathlib import Path
 from agentrig import Agent, AgentConfigBuilder, AgentContext
 
-with Agent(AgentConfigBuilder.default()) as agent:
-    result = agent.run(AgentContext(), "梳理当前工作区的入口模块")
+builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
+with Agent(builder) as agent:
+    result = agent.run(AgentContext(), ("从项目说明中找出示例入口", ["README.md"]))
     print(result.status.name, len(result.turns))
 ```
 
-`default()` 先根据全局文件的 `default_harness` 确定产品，自动调用 `harness.default()`；接着按顶层键应用 `default_options`，设置供应商列表 `provider_config`，最后处理 `default_model`。省略 `default_harness` 或写为 `null` 时选择 `native`。`default_options` 省略、为 `{}` 或 `null` 时保留产品选项；非空时只覆盖同名顶层键，例如保存的 `permissions` 会整体替换导入的 `permissions`。直接调用 `builder.harness.options({})` 则会清空当前选项。省略 `default_model` 会保留导入的模型，显式 `null` 会清空选中模型。
+这里有两个不同的选择：`default()` 决定用哪个产品和模型，`workspace(Path.cwd())` 决定从哪里读 `README.md`。全局配置不会替你选定某个仓库。
+
+如果本机 OpenCode 的权限和全局文件里的设置不同，哪份生效？`default()` 先导入选定产品的本机默认值，再以全局文件里的同名选项覆盖。例如，保存的 `permissions` 会**整体替换**导入的 `permissions`。省略字段、空字典和 `null` 的区别见[构建器手册](reference/01-builders.md#1-agentconfigbuilder)。
 
 加载之后，可以继续在内存里覆盖任意字段，原文件不会被改动：
 
@@ -109,11 +113,12 @@ if not ProviderConfigBuilder.verified(spec):
     raise RuntimeError("供应商网关不可达")
 
 remote_models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
+if not remote_models:
+    raise RuntimeError("网关没有返回可选模型")
 selected = remote_models[0]
 
-# 如果本地为该供应商登记了带推理强度档位的模型，或探测到了 efforts，可以选定具体档位再核对
-if spec.models:
-    candidate = spec.models[0].selectEffort("high")
+if "high" in selected.efforts:
+    candidate = selected.selectEffort("high")
     if ProviderConfigBuilder.verified(spec, candidate):
         selected = candidate
 
@@ -126,11 +131,9 @@ builder = (
 )
 ```
 
-上面这段代码里，有两处细节值得顺着看下去。
+只想列出网关上的模型时，用 `getProvidedModelList(spec)` 即可。开启 `try_efforts=True` 后，库还会为每个模型发送带无效推理档位的探测请求，尝试从错误响应中读取支持的档位。网关可能忽略该参数，不能保证请求一定在推理前被拒绝。未探测到档位时，示例保留原模型设置。
 
-第一处是 `try_efforts=True`。标准 OpenAI 的 `/models` 接口只返回模型名称，并不附带推理强度档位和上下文窗口；因此 `getProvidedModelList(spec)` 默认只发一次 `GET /models`，返回的 `ModelSpec` 只有 `(provider, api_format, name)`。如果你希望顺手拿到每个模型支持的推理档位，可以把 `try_efforts=True` 打开：库会对列出的模型额外发一次带非法值的请求，网关在参数校验层就会返回 `400` 或 `422`，不会进入模型推理，也不产生推理费用。只要报错里列出了合法值，库就会解析并填入 `efforts`；遇到不返回枚举或直接忽略参数的网关，则保持空元组，不会让查询失败。
-
-第二处是方法名本身。稍后阅读接口时，你会发现 `OpenCodeHarnessFactory` 上也有一个同名方法 `OpenCodeHarnessFactory.getProvidedModelList()`，而且不收任何参数。两者同名，是因为它们都返回 `tuple[ModelSpec, ...]`，但询问的对象不同：`ProviderConfigBuilder.getProvidedModelList(spec)` 问的是**你指定的 HTTP 网关**，而 `HarnessFactory.getProvidedModelList()` 问的是**这个执行产品自己在本机维护了哪些模型**。`NativeHarnessFactory` 不自带模型库，返回空元组 `()`；`OpenCodeHarnessFactory` 则读取本机 OpenCode 的模型目录（含内置能力表与 `opencode.json` 中的声明），因此可以直接带出 `efforts`、`context_window` 与 `max_tokens`。
+如果你想知道的是本机 OpenCode 能选哪些模型，请看下一节。它的模型目录还可能包含本机配置的声明，与单个网关返回的列表不同。
 
 ### 方法三：导入本机产品的默认配置
 

@@ -10,14 +10,15 @@
 flowchart LR
     User[调用方] --> Agent
     User --> AgentContext
+    User -->|观察与等待| AgentResult
     Agent --> Harness
     Harness --> Execution
     Agent --> Execution
-    Agent --> AgentResult
+    Agent -->|创建与发布主终态| AgentResult
     Agent -->|构造并持有| CliTool
     AgentConfigBuilder --> CliToolConfigBuilder
     CliTool -->|共享 cfg| AgentConfig
-    Harness --> AgentResult
+    Harness -->|交付主子会话记录| AgentResult
     Harness --> HarnessSerializer
     HarnessSerializer --> AgentContext
     HarnessSerializer --> HarnessContext
@@ -33,37 +34,40 @@ flowchart LR
 
 `Agent(builder)` 只接收 `AgentConfigBuilder`。构造时取得一次运行配置、配套 Harness 和常驻 `exe`，按 `builder.clits` 的声明创建本 Agent 独占的工具实例。构造失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，依次关闭服务、Harness、Execution 与自有资源，完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。用户的工作区、上下文、工具的外部业务依赖和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
 
-`AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。所有 Harness 都直接读写传入的上下文。框架不为每轮备份历史，也不在失败时回滚会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。
+`AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。Harness 基类把新增记录直接合入原会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。
 
 同一 Agent 和同一上下文均拒绝重入；后台启动前完成占用和取消信号复位。运行中通过结果观察，不并发编辑或保存同一上下文。`cancel()` 只请求取消当前活动，不等于已经结束。
 
 ### 2.2 生产调用路径
 
 ```python
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
+from agentrig import Agent, AgentConfigBuilder, AgentContext
 
 ctx = AgentContext()
 with Agent(AgentConfigBuilder.default()) as agent:
-    result = agent.arun(ctx, '检查工作区中的测试')
-    for turn in result.getTurnsIter():
-        if isinstance(turn, Answer):
-            print(turn.content)
+    result = agent.arun(ctx, '解释测试中共享数据库连接的风险')
+    # 调用方可以同时处理其他工作
+    result.join()
     print(result.status.name)
 ```
 
-调用方选择是否等待，记录如何读取与执行入口无关。`run(context, prompt)` 阻塞到收尾；`arun(context, prompt)` 是普通方法，立即返回后台继续更新的同一轮 `AgentResult`，无需 `await`。接受 `Prompt`、字符串、`(content, files)` 或 `(content, files, skills)`。移除 `stream`、`astream`；退出迭代不会自动取消。退出 `with` 前应等待本轮收尾。
+`arun(context, prompt)` 是唯一启动入口，启动工作线程后直接返回本轮 `AgentResult`，无需 `await`。`run(context, prompt)` 调用 `arun`，再调用这份结果的 `join()`。两者都接受 `Prompt`、字符串、`(content, files)` 或 `(content, files, skills)`。
+
+同步 `run()` 等待时若被 Ctrl+C 中断，只请求取消自己启动且尚未结束的那一轮，等它收尾后向调用方重抛 `KeyboardInterrupt`。单独中断 `join()` 或退出迭代只影响当前观察者。退出 `with` 前须等本轮结束。
 
 ## 3. 结果与协作契约
 
 ### 3.1 记录和观察
 
-`AgentResult` 只有五个公开字段。它不持有工作线程、执行句柄或读者游标。生产者独立推进，不依赖用户消费。列表由生产者追加，观察者只读；每个迭代器从头独立计数，以条件通知等待数据，不忙轮询，不持锁跨越 yield。发布记录后再通知，防止错过先于等待到达的数据。
+`AgentResult.join() -> AgentResult` 等到本轮发布主终态，返回自身。可以重复等待，也可以多人同时等待；已结束时立即返回。它与读者共用本轮的条件通知，不消费记录，不持有工作线程或执行句柄。
+
+`AgentResult` 只有五个公开字段。生产者不依赖读者推进。列表只追加，观察者只读；每个迭代器从头独立计数，读到末尾按条件等待，不持锁跨越 `yield`。`_publish` 在记录可见后追加事件并唤醒等待者。
 
 | 字段 | 含义与读取方式 |
 | --- | --- |
 | `status` | 本轮状态。必要收尾结束、运行占用释放后发布主终态。清理失败时上下文仍可复用，原 Agent 只允许重试关闭。 |
 | `turns` | 本轮保留在主上下文中的同一批对象。首条有效输出到达时先交付 `Prompt`，再交付输出；没有输出时列表为空。`getTurnsIter()` 在收尾后读完剩余记录即结束。后续运行不扩展旧列表，编辑共享对象仍可见。 |
-| `subagent_ctxs` | 本轮取得的所有层级子上下文，以产品 session ID 扁平索引。先登记再发布子会话事件。`getTurnsIter(session_id)` 读取对应上下文的记录；不把子记录加入父历史。 |
+| `subagent_ctxs` | 各层子会话按产品 session ID 扁平索引。`getTurnsIter(session_id)` 在该子会话或本轮结束后读完余项即退出；子记录不进入父历史。 |
 | `clits` | 已启动工具名称到本轮 `CliToolResult` 的字典。`getClitsIter(clits_name)` 读取接受的 JSON 值（包括 null），不重复验证或复制。 |
 | `events` | 追加式 `list[tuple[Status, str 或 None]]`，主会话用 `None`，子会话用对应键。`getEventIter()` 从第一项观察，读到末尾等待，终态也不自动退出。调用方显式 break，有限回看直接遍历 `events`。 |
 
@@ -80,21 +84,40 @@ with Agent(AgentConfigBuilder.default()) as agent:
 | `UPDATED = 8` | 仅用于更新通知，不赋给记录状态 |
 | `FAILED = 100` | 失败（100 段） |
 | `FAILED_CLEANUP = 101` | 仅 `CliToolResult` 使用：服务本身未失败，但清理失败。`base()` 返回 `FAILED`。 |
+| `FAILED_EARLY_EXIT = 102` | 工作线程收到 `SystemExit()`、`SystemExit(None)` 或 `SystemExit(0)`，但没有正常交回执行结果 |
+| `FAILED_USAGE = 103` | 已确认是参数用法错误，例如 `argparse` 因参数非法退出（通常为 2） |
 | `CANCELLED = 200` | 被取消（200 段） |
+| `CANCELLED_INTERRUPT = 201` | 工作线程收到 `KeyboardInterrupt`，或产品确认因中断退出（常见约定为 130） |
 | `TIMEOUT = 300` | 明确超时（300 段） |
 | `UNSUPPORTED = 400` | 能力或表达不支持（400 段） |
 | `REJECTED = 500` | 权限拒绝（500 段） |
 
-`RUNNING`、`UPDATED`、终态按实际发生发布；前置失败可直接终止。成功要求本轮协议和必要收尾均成功。一次工具失败经模型恢复后会话仍可成功。`HarnessState` 只表示执行设施状态。主结果不拼接 `text`、不保存 `error` 文案或 `complete`、`started`、`context_id`、`added_turn_ids`、`artifacts`；工具和命令自己的诊断不因此删除。
+`RUNNING`、`UPDATED`、终态按实际发生发布；前置失败可直接终止。成功要求本轮协议和必要收尾均成功。一次工具失败经模型恢复后会话仍可成功。`HarnessState` 只表示设施生命周期。
+
+**退出原因由知道它的一方解释。** 产品按自身协议把已确认的原因转成 `Status`。工作线程中未被产品处理的 `SystemExit` 由 Agent 在收尾时归类：无参、`None` 或整数 0 表示提前退出，其余原因不明的值（包括 1、字符串）归 `FAILED`。不跨线程重抛。不能仅凭数字 2 或 130 猜原因，也不能把退出码强转成 `Status`。外部命令的原始退出码仍归 `ExecutionResult.returncode`。
+
+主、子会话的终态为 `SUCCEEDED`、`FAILED`、`CANCELLED`、`TIMEOUT`、`UNSUPPORTED`、`REJECTED`，以及仅用于会话的 `FAILED_EARLY_EXIT`、`FAILED_USAGE`、`CANCELLED_INTERRUPT`。按大类处理用 `result.status.base()`；不能确定细分时直接使用相应大类。
 
 ### 3.2 Harness 通信契约
 
-主会话只有一个写入目标，即调用方传入的 `AgentContext`。每条记录只追加一次：
+`Agent.arun` 独占 Agent 和原会话，校验上下文、Prompt 与 ID。受理前拒绝不写历史；受理后暂存本轮 `Prompt`，供投影和压缩引用。此时 `result.turns` 为空。
 
-1. **准备输入。** `Agent` 取得占用并校验上下文、Prompt 与 ID。受理前拒绝不写历史。受理后在独占的原会话末尾临时放入本轮 `Prompt`，供产品投影和压缩边界引用。此时 `result.turns` 仍为空。
-2. **投影与写回。** `Harness.run` 检查调用参数和设施状态，通过 `serialize` 得到产品上下文。`_run(execution, actx, hctx, result, on_turn=None)` 同时接收原会话和产品投影。具体 Harness 装配产品默认指导、工具与技能，核验并选取本轮新增片段，交给 `deserialize(actx, fragment)` 直接合入原会话。不得回写导入的历史或重复追加本轮输入。
-3. **交付首条输出。** 产品按写入顺序将已合入的 turn 引用交给 `on_turn`。第一条有效主会话输出使本轮 Prompt 留在历史中。Agent 将同一个 Prompt 和首条输出依次加入 `result.turns` 后再通知读者，随后只交付新增引用。推理、完整工具交互、压缩等均算输出，不要求已有 `Answer`。独立子会话、CLI 提交和状态事件不计作主会话 turn。
-4. **结束本轮。** 没有主会话输出时，Agent 在释放占用前移除本轮临时 Prompt，原历史不变。已有输出时，即使后段损坏、失败或取消，也保留输入和已核验的前缀。`_run` 返回产品 `Status`，`Harness.run` 核验终态；Agent 回收工具并释放占用后发布主终态。持久化仍由调用方显式发起。
+工作线程调用 `self._harness(self.exe, context, result)`。基类 `Harness.__call__(execution, actx, result)` 检查参数和设施状态，独占设施，通过 `serialize` 得到产品输入，再调用同一实例的 `run(execution, hctx, emit) -> Status`。产品装配默认指导、工具和技能，驱动原生协议。**运行中用 `emit` 报告新内容，返回时用 `Status` 说明主会话如何结束。**
+
+`emit(fragment, *, session_id=None, status=None)` 是基类为本次调用提供的同步回调，只在产品 `run` 期间按顺序使用。`fragment` 是产品原生 `HarnessContext` 片段。产品选择新增范围和交付时机，不重复提交已导入的历史或本轮输入。
+
+| 产品调用 | 框架交付 |
+| --- | --- |
+| `emit(fragment)` | 将主会话增量合入 `actx`，按写入顺序把同一批记录交给 `result.turns`。 |
+| `emit(fragment, session_id=child)` | 创建或复用独立子上下文。首次取得记录时先登记到 `subagent_ctxs`，再发 `RUNNING`；有新记录再发 `UPDATED`。 |
+| `emit(fragment, session_id=child, status=end)` | 先交付子记录，再报告该子会话的结束状态。 |
+| `emit(None, session_id=child, status=end)` | 只为已登记的子会话报告结束，不调用 `deserialize`，不重复写最后一条记录。 |
+
+**写回与通知由基类一次完成。** 基类调用 `deserialize(target, fragment)`。即使译到一半抛错，也须先交付本次已经追加的记录，再处理错误；不能把尚未译完的片段报成成功。首条主输出到达时，先把暂存的 `Prompt` 和首条输出一起放入结果再通知。推理、完整工具交互和压缩都算主输出；子会话、CLI 提交和状态事件不算。
+
+**子会话未必有结论。** `session_id` 是非空产品 ID。`status` 只接受子会话终态，未知就省略。`RUNNING` 和 `UPDATED` 由基类根据实际写入发布。未取得记录不虚构子会话，主会话结束时也不替它补结论。基类在写入前拒绝非法参数、向已结束的会话追加内容或重复报告结束。
+
+**收尾归 Agent。** 基类核验产品返回的会话终态，非法返回或产品未处理的普通异常按 `FAILED` 处理，退出时释放本次占用。Agent 回收工具；没有主输出就移除暂存的 Prompt，否则即使失败或取消也保留输入及已写入的记录。释放运行占用后，Agent 发布主终态，唤醒 `join()` 的等待者。
 
 `serialize(context, workspace)` 只读输入。`deserialize(actx, hctx) -> tuple[PersistContext | None, list[TurnContext] | None]` 合入给定片段，返回本次提供的常驻内容与新增 turn 引用，缺项为 `None`。没有 persist 不改变原值；提供基础提示词时整体替换，追加指导和声明按序合入，技能按名合入。独立导入完整会话时用空目标。两个方向都不注入默认值，不记消费游标，不对重复提交做历史去重。
 
@@ -132,7 +155,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ## 4. 上下文
 
-`PersistContext.merge(source)` 负责将已译出的常驻片段按上节规则合入，避免各产品重复定义字段语义。`Agent._start` 统一两种运行入口的占用、交付和释放。`AgentResult._publish` 在条件锁下追加通知并唤醒观察者。CLI 答案使用本轮 `CliToolResult` 的独立条件通知。
+`PersistContext.merge(source)` 负责将已译出的常驻片段按上节规则合入，避免各产品重复定义字段语义。
 
 `AgentContext` 独立持有 `id`、`revision`、`lock`、`persist`、`turns`。保存单文件原子替换，检查版本冲突；默认目录为 HOME_CONTEXTS。`fork` 和复制取得新身份、独立锁和深拷贝内容。`PersistContext` 默认独立空值。四个直接字段与交互类型详见[上下文手册](guide/reference/04-context-turns.md)。不从路径外观猜测类型；只读取显式提供的文件，按 workspace 解释相对路径。产品默认注入不得覆盖显式要求，不能从历史导出臆造当时的模型输入。
 

@@ -15,7 +15,6 @@ classDiagram
         +__exit__(exc_type, exc_val, exc_tb) bool
         +run(context, prompt) AgentResult
         +arun(context, prompt) AgentResult
-        -_start(context, prompt, background) AgentResult
         +copyWorkspace(destination) Optional~Path~
         +tokenUsage(context, unit) Optional~int~
         +cancel()
@@ -40,7 +39,10 @@ classDiagram
             UPDATED = 8
             FAILED = 100
             FAILED_CLEANUP = 101
+            FAILED_EARLY_EXIT = 102
+            FAILED_USAGE = 103
             CANCELLED = 200
+            CANCELLED_INTERRUPT = 201
             TIMEOUT = 300
             UNSUPPORTED = 400
             REJECTED = 500
@@ -58,6 +60,7 @@ classDiagram
             -_finished : bool
             -_clits_names : Set~String~
             -_publish(status, session_id=None)
+            +join() AgentResult
             +getTurnsIter(session_id=None) Iterator~TurnContext~
             +getClitsIter(clits_name : String) Iterator~JsonValue~
             +getEventIter() Iterator&lt;Tuple&lt;Status, Optional&lt;String&gt;&gt;&gt;
@@ -369,10 +372,10 @@ classDiagram
             +serializer : HarnessSerializer
 
             +Harness(cfg, serializer)
-            +run(execution : Execution, context, result, on_turn=None) Status
+            +__call__(execution : Execution, actx : AgentContext, result : AgentResult) Status
+            +run(execution : Execution, hctx : HarnessContext, emit) Status*
             +tokenUsage(context, unit) Optional~int~
             +close()
-            #_run(execution : Execution, actx : AgentContext, hctx : HarnessContext, result, on_turn=None) Status*
         }
         class HarnessSerializer {
             <<abstract product>>
@@ -505,7 +508,7 @@ classDiagram
     Agent *-- Execution : exe
     Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
-    Agent ..> AgentContext : 首条有效输出后保留 Prompt
+    Agent ..> AgentContext : 暂存 Prompt／无主输出时移除
     Agent ..> AgentResult : «create»
     Agent ..> AgentConfigBuilder : 构造参数
     AgentResult --> Status : status／events
@@ -573,14 +576,14 @@ classDiagram
     SkillToolCall --|> ToolCall
     CustomToolCall --|> ToolCall
     Harness ..> AgentContext : 原会话投影与增量写回
-    Harness ..> AgentResult : 登记子会话
+    Harness ..> AgentResult : 交付主记录／登记子会话并通知
     Harness ..> Status : 返回产品执行状态
-    Harness ..> TurnContext : on_turn 通知已写入的记录
-    Harness ..> Execution : run参数
+    Harness ..> TurnContext : 共享新增记录引用
+    Harness ..> Execution : 传给产品 run
     Harness ..> ExecutionResult : 消费命令结果
     Harness --> AgentConfig : cfg
     Harness *-- HarnessSerializer : serializer
-    Harness ..> HarnessContext : _run
+    Harness ..> HarnessContext : run 接收投影／emit 提交片段
     Harness --> HarnessState : state
     HarnessFactory ..> Harness : creates
     HarnessFactory ..> HarnessSerializer : creates

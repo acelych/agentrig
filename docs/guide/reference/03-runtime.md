@@ -26,8 +26,8 @@
   - `__enter__() -> Agent` / `__exit__(...) -> Literal[False]`
     已关闭或正在关闭时再次进入 `with` 会抛出 `RuntimeError`；退出时保证执行 `close()` 且不吞异常。
 - **执行入口**（`prompt` 均接受 `Prompt`、字符串或 `(content, files[, skills])` 元组）
-  - `run(context: AgentContext, prompt) -> AgentResult`：同步阻塞执行，返回最终结果。
-  - `arun(context: AgentContext, prompt) -> AgentResult`：启动后台工作，立即返回同一轮结果。它是普通方法，不需要 `await`。
+  - `run(context: AgentContext, prompt) -> AgentResult`：调用 `arun` 后用 `join()` 等待。等待被 Ctrl+C 中断时，只取消自己启动且尚未结束的那一轮，等收尾后重抛 `KeyboardInterrupt`。
+  - `arun(context: AgentContext, prompt) -> AgentResult`：异步运行（async run）。启动后台工作后直接返回本轮的 `AgentResult`，调用方可以边工作边观察结果。
   - **交付边界**：非阻塞独占 Agent 和 `context.lock`，重叠执行抛出 `RuntimeError`。校验上下文、Prompt 和 ID 后临时提供本轮输入。没有有效主会话输出时移除临时输入；一旦有输出，即使失败或取消也保留本轮输入和可信前缀。发布主终态前释放占用。
 - **工作区导出与用量**
   - `copyWorkspace(destination: str | Path) -> Path | None`
@@ -43,14 +43,30 @@
 - **只接受 `AgentConfigBuilder` 而不接受 `AgentConfig`**：防止两个 `Agent` 共享同一份带独占目录的 `AgentConfig`，避免一个关闭时删掉另一个正在用的临时目录。
 - **调用方持有 `AgentContext`**：对话记录独立于 Agent 存续，调用方可在更换模型或产品后继续使用同一段对话。
 
+### 源码导读：从请求到收尾
+
+以“运行测试并解释失败原因”为例。调用方可以直接等结果，也可以先拿到结果，再决定何时等待。
+
+| 位置 | 这一层做什么 | 交给下一步的内容 |
+| --- | --- | --- |
+| 调用线程：[`Agent.arun`](../../../agentrig/agent.py) | 占用 Agent 和上下文，校验输入，暂存 Prompt，启动工作线程 | 返回本轮 `AgentResult`；同步 `run` 随即等待它 |
+| 工作线程：Agent | 启动 CLI 服务并登记结果 | 调用 `harness(execution, actx, result)` |
+| 工作线程：[`Harness.__call__`](../../../agentrig/harness/base.py) | 把原会话转为产品输入，准备本轮的 `emit` | 调用产品 `run(execution, hctx, emit)` |
+| 工作线程：产品 `run` | 通过 [`Execution.execute`](../../../agentrig/exec/execution.py) 执行命令，解读各次 `ExecutionResult` | 运行中用 `emit` 报告新内容，结束时返回产品 `Status` |
+| 工作线程：Agent | 收尾、释放占用、发布主终态 | 等待中的 `join()` 返回同一份结果 |
+
+`emit` 让基类把新记录写进 `ctx`，并把同一批对象交给读者。**一条命令失败、模型成功解释原因、本轮正常收尾**可以同时成立。产品接入示例见[第 05 章](../05-extending-harness.md)。
+
 ### 用法
 
 ```python
+from pathlib import Path
 from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
 
 ctx = AgentContext()
-with Agent(AgentConfigBuilder.default()) as agent:
-    result = agent.arun(ctx, "列出当前目录的 Python 文件并说明入口")
+builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
+with Agent(builder) as agent:
+    result = agent.arun(ctx, ("根据项目说明列出示例入口", ["README.md"]))
     for item in result.getTurnsIter():
         if isinstance(item, Answer):
             print("回复:", item.content)
@@ -81,7 +97,8 @@ with Agent(AgentConfigBuilder.default()) as agent:
   - `clits: dict[str, CliToolResult]`：只收录本轮已启动工具的结果。它与 `builder.clits` 使用相同的名称，后者保存装配声明。
   - `events: list[tuple[Status, str | None]]`：按发生顺序追加的通知。主会话对应 `None`，子会话对应 `subagent_ctxs` 中的键。
 - **观察方法**
-  - `getTurnsIter(session_id=None) -> Iterator[TurnContext]`：默认读取主会话本轮记录；指定子会话时读取其上下文，等到相应会话结束并读完余项后退出。
+  - `join() -> AgentResult`：阻塞到主终态发布，返回自身。可重复调用或同时等待，不消费记录。中断等待不会取消任务。
+  - `getTurnsIter(session_id=None) -> Iterator[TurnContext]`：默认读取主会话本轮记录。指定子会话时，收到该子会话的结束通知或本轮结束后，读完余项即退出。
   - `getClitsIter(clits_name: str) -> Iterator[JsonValue]`：按接受顺序交付提交，服务退出后读完余项即结束。未知名称抛 `KeyError`；已配置但尚未启动时可以等待。
   - `getEventIter() -> Iterator[tuple[Status, str | None]]`：从第一条开始，读到当前末尾等待。**终态事件也不关闭此迭代器**，调用方显式 `break`。有限回看直接用 `result.events`。
 
@@ -129,12 +146,17 @@ else:
 | `UPDATED` | `8` | 仅用于通知上下文更新，不是运行状态 |
 | `FAILED` | `100` | 准备、执行、协议核验或必要清理失败 |
 | `FAILED_CLEANUP` | `101` | CLI 服务仅清理失败，所属大类为 `FAILED` |
+| `FAILED_EARLY_EXIT` | `102` | 工作线程按正常退出码提前退出，未交回会话结果 |
+| `FAILED_USAGE` | `103` | 产品确认是参数用法错误 |
 | `CANCELLED` | `200` | 外部取消生效，操作未启动或中止 |
+| `CANCELLED_INTERRUPT` | `201` | 工作线程收到 `KeyboardInterrupt` 或产品确认因中断退出 |
 | `TIMEOUT` | `300` | 有界操作由期限触发中止 |
 | `UNSUPPORTED` | `400` | 产品无法无损表达输入或执行所需能力 |
 | `REJECTED` | `500` | 权限拒绝 |
 
-`base() -> Status` 返回错误所属大类，母类型和没有上级的成员返回自身。按类处理时直接使用它，不在业务代码里做整数除法。
+`base() -> Status` 返回所属大类，没有上级时返回自身。例如 `Status.FAILED_USAGE.base() is Status.FAILED`。`102`、`103` 和 `201` 只用于会话。
+
+工作线程里的 `sys.exit()` 通过结果报告，不会让等待者跟着退出。比如产品用 `argparse` 解析参数，确认因用法错误退出，可返回 `FAILED_USAGE`。单看 `SystemExit(2)` 并不知道原因，按 `FAILED` 处理。外部命令退出码另见 `ExecutionResult.returncode`。
 
 ### 为什么这样设计
 
@@ -178,12 +200,12 @@ match result.status.base():
   - `buildCommand(argv, workspace, paths) -> list[str]`
     在 `"host"` 模式原样返回 `argv`；在 `"sandbox"` 模式拼装 `bwrap` 原路径白名单隔离命令（按路径深度排序挂载 `workspace` 与 `paths`，拒绝挂载 `/`、`/proc`、`/dev` 及其子路径）。
   - `execute(argv, stdin="", timeout=None, env=None, on_stdout=None, on_stderr=None, cleanup=False) -> ExecutionResult`
-    在当前 `Execution` 上串行启动单个新会话组进程（`start_new_session=True`）：
+    在当前 `Execution` 上启动一个独立进程会话（`start_new_session=True`）。同一实例已有活动命令时，重叠调用抛 `RuntimeError`，不会排队：
     - `argv`：非空字符串序列，首项非空，任何参数不含 `\0`，不经 shell 解释；
     - `stdin`：UTF-8 字符串，非阻塞写入后关闭管道；
     - `timeout`：可选有限正数（秒），仅用于版本探测、单次 HTTP、导入导出等有界操作；若期限触发中止且无更优先故障，回收后返回 `Status.TIMEOUT`；
     - `env`：可选单次命令覆盖变量，叠加在 `getEnv()` 副本之上，不回写 `EnvConfig`；
-    - `on_stdout` / `on_stderr`：可选实时文本回调；
+    - `on_stdout` / `on_stderr`：按行接收对应输出流的文本，流结束时也交付末尾没有换行符的部分。这里收到的是进程输出，是否构成一条会话记录由产品协议决定；
     - `cleanup`：仅用于取消后的记录导出或资源收尾，启用时必须提供有限正数 `timeout`。启动前已有取消不会阻止收尾，公开取消标记保持置位；启动后的新取消或关闭仍会中断命令。不能用于继续模型会话；
     - **沙箱模式**：找不到 `bwrap` 时返回 `ExecutionResult(Status.FAILED, None, error=...)`，绝不退回 `host`。启用 `--die-with-parent --unshare-user --unshare-pid --unshare-ipc --unshare-uts --cap-drop ALL`，按路径深度挂载 `workspace` 和 `paths`；明确的预启动策略拒绝返回 `Status.REJECTED`。
 - **取消、终止与关闭**
@@ -196,7 +218,7 @@ match result.status.base():
 
 ### 为什么这样设计
 
-把所有外部命令都收口到 `Execution`：沙箱策略只有一处实现，不会出现“Native 走沙箱、OpenCode 忘了走沙箱”的漏洞；新会话组保证取消或超时能连同孙进程一起清干净；单活跃进程限制让 `cancel()` 目标明确，不会误杀无关进程。
+运行期间的命令共用 `Execution`，因此使用同一份工作区、环境变量和沙箱策略。`execute` 内部的局部函数 `run()` 准备命令并启动子进程，`collect()` 处理管道、监测取消和超时、回收进程并汇总结果。取消针对活动进程组。应用直接调用 `agent.exe.execute(...)` 也走这条路径，不经过模型或会话记录逻辑。
 
 ### 用法
 

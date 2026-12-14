@@ -24,25 +24,29 @@ AgentRig 在隔离上坚持两条简单的原则：
 
 ### 导出临时工作区的成果
 
-使用自动临时工作区时，如果在关闭前需要保留生成的文件，可以调用 `agent.copyWorkspace(destination)` 完整导出：
+假设你要让 Agent 读一份现有仓库，在别处写出 `plan.md`。下面假定当前目录里已有 `source-repo`，所选产品能在沙箱内读写文件。先取得仓库的绝对路径，把同一条路径交给沙箱和 Agent。临时工作区里不会凭空出现一个 `./source-repo`。
 
 ```python
 from pathlib import Path
-from agentrig import Agent, AgentConfigBuilder, AgentContext
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Status
 
+source = Path("./source-repo").resolve(strict=True)
 builder = (
     AgentConfigBuilder.default()
     .env.mode("sandbox")
-    .env.paths([(Path("./source-repo"), False)])  # 参考仓库只读挂载
+    .env.paths([(source, False)])
 )
 
 with Agent(builder) as agent:
-    ctx = AgentContext()
-    agent.run(ctx, "通读 ./source-repo，在当前工作区生成一份重构方案 plan.md")
+    result = agent.run(AgentContext(), f"通读 {source}，在当前工作区生成重构方案 plan.md")
+    if result.status is not Status.SUCCEEDED:
+        raise RuntimeError(result.status.name)
+    if not (agent.cfg.env.workspace / "plan.md").is_file():
+        raise FileNotFoundError("会话完成，但工作区内没有 plan.md")
     exported = agent.copyWorkspace(Path("./out/refactor-plan"))
 ```
 
-为了防止误操作，如果 `destination` 与临时工作区重合或互相包含，`copyWorkspace` 会直接报错；如果工作区原本就是你自己传入的目录，它会发出告警并返回 `None`，不做复制。
+这里做了两次检查：`result.status` 告诉你会话是否正常完成，`is_file()` 确认交付物真的存在。`copyWorkspace` 会复制整个临时工作区，因此要在退出 `with` 前调用。目标与工作区重合或互相包含时会报错；显式工作区则会告警并返回 `None`。
 
 ### 区分访问权限、目录所有权与自动回收
 
@@ -94,7 +98,7 @@ with Agent(builder) as agent:
 
 有三条红线在任何情况下都不会放开：
 
-- **禁止挂载 `/`、`/proc`、`/dev` 及其子路径**：作为显式白名单传入时直接拒绝。
+- **限制根目录和特殊文件系统**：不能把整个 `/` 加入白名单，也不能授权 `/proc`、`/dev` 或这两个目录下的路径。
 - **不自动暴露数据根目录**：`cfg.env.home`（里面存着带 `api_key` 的 `config.json`）和 `cfg.env.home_contexts` 永远不会自动挂进沙箱。
 - **产品缓存按实例隔离**：以 OpenCode 为例，沙箱下会为每个 `Agent` 在 `home_cache / "opencode"` 下分配一个专属子目录并标记为 `owned=True`。它由 `build()` 创建，供该实例存放临时配置和 XDG 状态，退出时随 `agent.close()` 彻底删除，既不污染你的代码仓库，也不会和并发运行的其他 `Agent` 冲突。
 
@@ -120,11 +124,15 @@ with Agent(builder) as agent:
 不同隔离模式的初始环境起点不同：
 
 - **`host` 模式**：从当前进程 `os.environ` 的一份拷贝起步，再叠加 `env_vals`。任何修改都不会改动宿主机的 `os.environ`。
-- **`sandbox` 模式**：从空字典 `{}` 起步，只包含你显式写入的 `env_vals`，宿主机上的无关密钥和代理变量不会泄漏进去。
+- **`sandbox` 模式**：从空字典 `{}` 起步，应用显式声明的 `env_vals`。产品和 CLI 工具还会为自己的运行添加必要变量，例如工具连接目录。
 
 ### 更新常驻环境与覆盖单条命令
 
 ```python
+from pathlib import Path
+from agentrig import Agent, AgentConfigBuilder
+
+builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 with Agent(builder) as agent:
     agent.cfg.env.setEnv("APP_ENV", "staging")
     agent.cfg.env.updateEnv({"CI": "1", "LOG_LEVEL": "info"})
@@ -145,22 +153,24 @@ with Agent(builder) as agent:
 
 ## 命令执行：通过 `agent.exe` 复用运行环境
 
-`agent.exe` 是当前 `Agent` 持有的 `Execution` 实例，每次执行都会即时读取 `agent.cfg.env` 里的工作区、白名单和环境变量。如果业务代码在调用大模型之前或之后，想在完全相同的隔离环境里先跑一次确定性检查（比如 `git diff --check` 或单元测试），可以直接复用它：
+第 02 章里，Agent 说自己查明了三条测试失败的原因。现在只想知道修复后测试是否能过，脚本可以直接在同一工作区跑命令。以下沿用上面的 `builder`，假设当前 Python 环境已安装 pytest。
 
 ```python
-from agentrig import Status
+import sys
+from agentrig import Agent, Status
 
-check = agent.exe.execute(
-    ["python", "-m", "pytest", "-q"],
-    timeout=30,
-    on_stdout=lambda chunk: print(chunk, end=""),
-    on_stderr=lambda chunk: print(chunk, end=""),
-)
-if check.status is not Status.SUCCEEDED:
-    raise RuntimeError(check.error or check.stderr)
+with Agent(builder) as agent:
+    check = agent.exe.execute(
+        [sys.executable, "-m", "pytest", "-q"],
+        timeout=30,
+        on_stdout=lambda line: print(line, end=""),
+        on_stderr=lambda line: print(line, end=""),
+    )
+    if check.status is not Status.SUCCEEDED:
+        print(check.status.name, check.returncode, check.error or check.stderr)
 ```
 
-此处采用[`Status` 契约](../AGENT.md#31a-统一执行状态)：命令正常退出 `0` 才可能成功；自然非零退出为 `FAILED`，保留 `returncode`。这里的 `timeout` 只约束单次命令，Agent 不设总超时。
+`agent.exe.execute(...)` 只执行给定命令，返回 `ExecutionResult`，不调用模型，也不会把输出写入对话。自然非零退出为 `FAILED`，保留 `returncode`。这里的 30 秒只限制这条命令。若还想让模型解释失败日志，再用 `agent.run(ctx, prompt)` 发起一轮会话，将需要的输出显式放入请求。
 
 ---
 

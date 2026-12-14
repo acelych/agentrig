@@ -86,22 +86,24 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`HarnessState(str, Enum)`**：`READY = "ready"`、`RUNNING = "running"`、`CLOSING = "closing"`、`CLOSED = "closed"`、`FAULTED = "faulted"`。
 - **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
   - 字段：`cfg: AgentConfig`、`state: HarnessState`、`serializer: HarnessSerializer`。
-  - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> Status`**
-    拒绝重入，检查参数和设施状态。由 Agent 调用时，`context` 已在运行入口校验，暂含本轮 Prompt。投影不支持时返回 `UNSUPPORTED`，由 Agent 移除未产生输出的本轮输入。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
-  - **抽象保护方法 `_run(execution: Execution, actx: AgentContext, hctx: HarnessContext, result: AgentResult, on_turn=None) -> Status`**
-    `actx` 是传给 `run` 的原会话，`hctx` 是投影。产品核验响应并选择增量，用 `deserialize(actx, fragment)` 写回。按顺序对已写入的记录调用 `on_turn`，包括失败前的可信前缀。回调只将引用交给本轮结果。没有回调时仍须写回。产品返回状态，Agent 在服务收尾、运行锁释放后发布主终态。
+  - **基类入口 `__call__(execution: Execution, actx: AgentContext, result: AgentResult) -> Status`**
+    Agent 调用 `harness(execution, actx, result)`。基类检查参数和设施状态，拒绝重入。`actx` 已经校验，末尾暂存本轮 Prompt。进入 `RUNNING` 后投影输入，无法表达时返回 `UNSUPPORTED`。基类调用产品 `run`，核验返回的会话终态，退出时恢复 `READY`。主终态由 Agent 收尾后发布。
+  - **产品实现 `run(execution: Execution, hctx: HarnessContext, emit) -> Status`**
+    `hctx` 是本产品的原生输入。用传入的 `execution` 执行命令，按协议选择新内容交给 `emit`，最后返回主会话的产品状态。已知退出原因由产品解释，不能直接返回进程退出码。
   - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
     在持锁且 `READY` 状态下校验上下文，复用执行时的输入投影，再调用 `self.serializer.tokenUsage(product, unit)`。合法会话不支持投影（`NotImplementedError`）或无法准确统计时返回 `None`；类型、内容等输入错误仍报错。
   - **`close() -> None`**  
     运行中调用抛出 `RuntimeError`；空闲时幂等将状态切至 `CLOSED`。
 
-#### 为什么这样设计
+#### 在运行中报告进展
 
-把运行锁、状态机、输入校验、序列化前置检查和异常收口都放在 `Harness.run()` 模板方法里，各个具体产品就不会漏掉锁检查或状态恢复。同时基类刻意不在 `finally` 里代替子类调用 `deserialize()`，让不同协议的产品按自身节奏决定何时增量反序列化。
+`emit(fragment, *, session_id=None, status=None) -> None` 由基类提供，仅在这次 `run` 内按顺序调用。主会话用 `emit(fragment)`。子会话指定产品的 `session_id`，已知如何结束时再带上 `status`。最后只有结束消息时，用 `emit(None, session_id=child, status=end)`；子会话须已登记，结束后不能再报告。详见[四种调用方式](../../AGENT.md#32-harness-通信契约)。
+
+`fragment` 是原生片段。基类选定目标并调用 `deserialize`，即使后半段出错，也交付前面已经写入的记录。子会话先登记再通知，只报进展时不推断成功。产品无需接触公共历史或结果列表。
 
 #### 扩展约定
 
-- 具体产品实现 `_run()`，公开 `run()` 统一管理执行流程。
+- [一轮任务的调用顺序](03-runtime.md#源码导读从请求到收尾)说明了工作线程、产品协议和单条命令之间的关系。接入示例见[第 05 章](../05-extending-harness.md)。
 - 运行环境始终通过同一 `AgentConfig` 读取。
 
 ---
@@ -161,11 +163,11 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `KNOWN_TOOLS = (RUN_COMMAND,)`
   - `DEFINITIONS`：`run_command` 的 function schema 定义。
   - `definitions(allowed) -> list[dict]`（类方法）：按白名单返回暴露给模型的工具 schema 列表。
-- **`_run(execution, actx, hctx, result, on_turn=None)`**
+- **`run(execution, hctx, emit)`**
   1. 通过独立子进程 `agentrig/harness/native/transport.py` 经 `execution.execute(...)` 发起单次 HTTP 请求，既受 `requestTimeout` 控制，也能随时响应 `Execution.cancel()`；
   2. 用 `NativeSerializer.parseCompletion()` 校验响应终态（拒绝 `"length"`、`"content_filter"` 与空答复）；
-  3. 若模型请求工具调用：未知工具或非法参数记为 `REJECTED`/`FAILED` 并回传；合法 `run_command` 交由 `execution.execute(argv, stdin=input)` 在当前 `host`/`sandbox` 环境中执行，将完整的 `BashToolCall` 合入 `actx` 后经 `on_turn` 通知并继续下一轮；
-  4. 收到终态文本后提交 `Reasoning`（如有）和 `Answer`，标记 `SUCCEEDED`。
+  3. 未知工具或非法参数记为 `REJECTED`/`FAILED` 并回传；合法 `run_command` 交由 `execution.execute(argv, stdin=input)` 执行。请求与回执配对后用 `emit` 提交原生消息，再继续请求模型；
+  4. 收到完整回复后用 `emit` 提交原生回复，返回 `SUCCEEDED`。Serializer 负责还原 `Reasoning`（如有）和 `Answer`。
 - **为什么这样设计**：只保留无 shell 的 `run_command(argv, input)` 一个工具，既保留了 POSIX 命令行的表达力，又让命令执行隔离边界集中在 `Execution` 一处。
 
 ### 9. `NativeSerializer`
@@ -217,11 +219,11 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 **定义位置**：`agentrig/harness/entry/opencode/runtime.py`（继承 `Harness`）
 
-- **`_run(execution, actx, hctx, result, on_turn=None)`** 按三步驱动外部 CLI：
+- **`run(execution, hctx, emit)`** 按三步驱动外部 CLI：
   1. **准备隔离运行目录并导入会话**：在当前 Agent 的缓存目录内创建临时 `run-*` 子目录，生成配置 overlay（含供应商、模型与权限）和导出格式会话文件，通过 `execution.execute(["opencode", "import", ...])` 导入；
   2. **执行与观测缓存**：执行 `opencode run --format json --auto ...`，通过 stdin 传入消息，在 `on_stdout` 中将事件交给 `readEvent(line)` 缓存；NDJSON 无法可靠区分回答、压缩摘要和内部用户消息，因此此时不交付 turn。
   3. **导出核对与终态裁定**：运行结束或取消收尾时调用有界 `export`，核对导入消息和已观测 part，再分类交付普通输出与 `Compaction`。坏记录之前可验证的前缀保留；真实失败优先于不支持，取消后收尾不重启模型会话。临时目录在 `finally` 清理。
-- **交付时机**：OpenCode 在权威 export 核验后才交付产品输出，不能据此观察运行中的实时进度。Agent 收到首条有效输出后才交付本轮 Prompt。摘要与内部续跑不进入最终答案。
+- **交付时机**：核对导出后才用 `emit` 提交本轮片段。摘要与内部续跑不进入最终答案。恢复子会话时，先核对父会话的委派记录与子导出的 `id`、`parentID`。仅当没有错误、末条是普通助手消息且 `finish="stop"`，才可报告成功。若最后一个工具仍在运行，保留此前完整的记录，不补造回执或成功通知。
 
 ### 13. `OpenCodeSerializer`
 

@@ -2,43 +2,28 @@
 
 > 完整字段与工具类型见手册：[04. 上下文与轮次模型](reference/04-context-turns.md)。
 
-`AgentContext` 由你创建和持有。无论选用哪个 Harness，`agent.run(ctx, prompt)` 都在原 `ctx` 上继续，关闭 `Agent` 后历史仍在。想保留当前进度，可以在运行前 `ctx.save()`；想单独试一条分支，可以把 `ctx.fork()` 的结果传给 Agent。
+下午两点，网关突然报了一批 502。第一轮，你让 Agent 读日志找线索。第二轮，你想让它对照连接池代码提出修复方案。明天换一位同事接手，哪些东西还能接着用？
 
-因为足够纯粹，它可以做三件很实用的事：分层管理背景材料、不启动 `Agent` 直接读写历史、以及把同一份对话中途交给另一个产品继续往下做。
-
----
-
-## 压缩历史与继续工作
-
-OpenCode 自动压缩后，`ctx.turns` 会追加 `Compaction`，旧历史仍保留。它的 `content` 是会话摘要，`replaces_through` 引用被替代前缀的最后一条 turn，`continuation` 保存产品生成的续跑提示（如有）。如果你只挑 `Answer` 展示给读者，摘要就不会混进回复。它也不同于推理摘要 `Reasoning(SUMMARY)`。
-
-```python
-from agentrig import Compaction
-
-for turn in ctx.turns:
-    if isinstance(turn, Compaction):
-        print(turn.content)
-```
-
-继续工作仍使用 `agent.run(ctx, prompt)`，或保存后通过 `AgentContext.load(ctx.id)` 恢复。适配器先计算有效历史，再准备材料，因此被摘要替代的旧附件不必继续存在。编辑历史时要保留压缩边界引用；修改已概括的内容不会自动重算摘要。
-
-OpenCode 支持可准确映射边界的文本摘要、保留尾部与连续压缩；无法重建的原生结构会明确拒绝。Native 暂不支持带压缩记录的上下文，返回 `UNSUPPORTED`。为区分回答、摘要和内部续跑，OpenCode 要等 export 核验出首条有效输出后，`getTurnsIter()` 才开始交付本轮 Prompt 和输出。
+两轮用同一个 `AgentContext`，就能接着上次的历史工作。要看第二轮单独做了什么，查这一轮的 `AgentResult`。两份记录都由你持有，关闭 Agent 后仍能读取。
 
 ## 上下文的四个输入层次
 
-写提示词时最容易犹豫的是：一条规范、一份架构文档、一个临时日志文件，分别应该放在哪里？AgentRig 按生效周期把输入分成四层：
+先把手里的材料分一分。项目规范和架构文档每轮都要用，下午两点的日志只需要在第一轮指定。
 
 | 层次 | 存放位置 | 生效范围 | 适合放什么 |
 | --- | --- | --- | --- |
 | 基础指导与能力说明 | `ctx.persist.system`、`tools`、`skills` | 整个会话持续生效 | 角色要求、工具声明、技能索引 `name -> (说明, 正文或路径)` |
 | 追加指导与项目背景 | `ctx.persist.instructions` | 整个会话持续生效 | 项目约定、文档路径和阅读提示，按给定顺序排列 |
-| 单轮输入 | `Prompt(content, files, skills)` | 只针对当前这一轮 | 本轮任务指令、本轮要看的源码或日志、本轮要启用的技能名 |
+| 单轮输入 | `Prompt(content, files, skills)` | 在本轮指定，保留后成为历史 | 本轮任务指令、源码或日志、要启用的技能名 |
 | 对话历史 | `ctx.turns` | 随多轮交互不断累积 | 每一轮的 `Prompt`、`Reasoning`、`Answer` 与各类 `ToolCall` |
+
+假设你在项目根目录运行下面的脚本，提到的文件都已存在：
 
 ```python
 from pathlib import Path
-from agentrig import AgentContext, Prompt
+from agentrig import Agent, AgentConfigBuilder, AgentContext, Prompt, Status
 
+builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 ctx = AgentContext()
 
 # 1. 整个会话有效的约束和技能目录
@@ -53,8 +38,12 @@ ctx.persist.instructions = [
 ]
 
 # 3. 发起单轮请求：按需附带临时日志并启用已登记的技能
-r1 = agent.run(ctx, ("排查 14:00 的 502 波动", [Path("./logs/1400.log")], ["triage"]))
-r2 = agent.run(ctx, Prompt("结合连接池配置给出最小修复方案", files=[Path("./src/pool.py")]))
+with Agent(builder) as agent:
+    r1 = agent.run(ctx, ("排查 14:00 的 502 波动", [Path("./logs/1400.log")], ["triage"]))
+    if r1.status is not Status.SUCCEEDED:
+        raise RuntimeError(r1.status.name)
+    r2 = agent.run(ctx, Prompt("结合连接池配置给出最小修复方案", files=[Path("./src/pool.py")]))
+    usage = agent.tokenUsage(ctx)
 ```
 
 有三个细节值得记一下：
@@ -85,7 +74,7 @@ for turn in r2.turns:
 
 `r2.turns` 的范围到第二轮结束就定了，第三轮再多跑十条命令也不会混进来。不过它和 `ctx.turns` 引用同一批对象。你若改掉某条记录的正文，从两边看到的内容都会变。
 
-如果担心上下文太长，可以先调 `agent.tokenUsage(ctx)` 查询当前产品的实际投影 token 数。如果产品无法给出准确数字，它会返回 `None`，不会拿字符长度拍脑袋估算。
+上面的 `usage` 是在 Agent 关闭前查询的上下文用量。产品无法给出准确的 token 数时，`agent.tokenUsage(ctx)` 返回 `None`。
 
 ### 如果活儿交给了子代理呢？
 
@@ -108,39 +97,65 @@ for call in r2.turns:
 
 ## 独立于 Agent 的持久化与恢复
 
-持久化方法直接定义在 `AgentContext` 上，不需要先构造 `Agent` 或校验模型。写命令行列表页、Web 历史面板或离线分析脚本时可以直接调用：
+现在 Agent 已经关闭。把刚才的会话保存到默认目录，明天只需凭 ID 就能恢复：
 
 ```python
-from pathlib import Path
 from agentrig import AgentContext
 
-# 方式一：使用默认目录（EnvConfigBuilder.HOME_CONTEXTS，默认为 ~/.agents/agentrig/contexts）
 ctx.save()
 all_ids = AgentContext.listContexts()
 restored = AgentContext.load(ctx.id)
-
-# 方式二：指定自己的存储目录
-custom_dir = Path("./sessions/contexts")
-ctx.save(custom_dir)
-ids_in_dir = AgentContext.listContexts(custom_dir)
-restored_from_dir = AgentContext.load(ctx.id, custom_dir)
 ```
+
+如果还想在项目目录里留一份可独立编辑的副本，用 `fork()` 给它新的身份：
+
+```python
+from pathlib import Path
+
+branch = restored.fork()
+custom_dir = Path("./sessions/contexts")
+branch.save(custom_dir)
+ids_in_dir = AgentContext.listContexts(custom_dir)
+restored_from_dir = AgentContext.load(branch.id, custom_dir)
+```
+
+也可以从第一次保存起就指定 `ctx.save(custom_dir)`，以后一直使用该目录。已经保存过的会话带有版本号，直接换到没有对应文件的目录再保存，会触发版本冲突。
 
 保存前再想一下例子里的 `1400.log`。如果日志到了午夜就会轮转，明天拿到 `restored` 时，文件名还在，内容却可能换了。要让同事复现下午两点的故障，先把这份日志归档，再把稳定的归档路径交给 `Prompt`。保存上下文只保存引用，不会替你保管文件。
 
 保存与读取有三层保护：
 
 1. **原子落盘与权限控制**：目录权限 `0700`，文件权限 `0600`，先写入同目录临时文件并 `fsync`，再原子替换目标文件，拒绝向符号链接写入。
-2. **有序 ID 与版本校验**：新创建的 `id` 带毫秒时间戳前缀，`listContexts()` 按文件名排序就对应创建时间先后。每次 `save()` 都会核对磁盘上现有的 `revision` 并加 1，防止旧副本无声覆盖较新的记录。
+2. **ID 与版本校验**：新建会话的 `id` 带毫秒时间戳前缀，`listContexts()` 按文件名排序。同一毫秒内创建的会话不保证先后顺序。再次 `save()` 时会核对磁盘版本，成功后 `revision` 加 1，避免旧副本无声覆盖较新的记录。
 3. **公开实例锁与显式分叉**：`AgentContext` 公开了 `ctx.lock`（`threading.Lock`）。`Agent` 执行期间会非阻塞持有这把锁，阻止两个 `Agent` 并发改写同一份 `ctx`；外部多线程读写或落盘同一个实例时也可以共用 `ctx.lock`。需要从同一段历史分叉出独立副本并行运行时，调用 `ctx.fork()` 生成新 `id`、`revision = 0` 和独立 `lock`。
+
+---
+
+## 压缩历史与继续工作
+
+排查持续了几十轮，OpenCode 自动压缩了前半段对话。为什么打开 `ctx.turns`，两点那份日志的引用还在？因为**保留下来的历史**和**下一轮发给模型的内容**是两件事。
+
+```python
+from agentrig import Compaction
+
+for turn in ctx.turns:
+    if isinstance(turn, Compaction):
+        print("摘要覆盖至：", turn.replaces_through)
+        print(turn.content)
+```
+
+`Compaction` 是一条新记录。`replaces_through` 指向被摘要替代的最后一条旧记录，`continuation` 保存产品实际生成的续跑提示（如有）。它和普通回答 `Answer`、推理摘要 `Reasoning(SUMMARY)` 各有用途。
+
+继续用 `agent.run(ctx, prompt)` 时，OpenCode 先确定有效历史，再读取所需材料。若日志只被已替代的旧记录引用，重放不再依赖该文件。编辑旧历史不会自动重算摘要，删除记录时还要保留有效的压缩边界。无法准确重建的结构会明确拒绝。Native 暂不支持带压缩记录的历史。
 
 ---
 
 ## 跨产品接续对话
 
-因为 `AgentContext` 里没有绑死任何一家产品的私有状态，你可以先用 Native 跑一轮，再把同一个 `ctx` 交给 OpenCode 接着做：
+下面另开一段会话。假设 `native_builder` 和 `opencode_builder` 指向同一个项目，并且已授予所需的命令权限。先用 Native 跑测试，再让 OpenCode 接着排查：
 
 ```python
+ctx = AgentContext()
 with Agent(native_builder) as native_agent:
     r1 = native_agent.run(ctx, "运行 pytest -q 检查测试现状")
 

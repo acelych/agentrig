@@ -1,4 +1,13 @@
-# 迭代交接：`PersistContext` 与 `AgentResult` 重构
+# 迭代交接：执行入口与 Harness 交付
+
+## 从 `5f0d18c` 迁移（设计已更新，代码待实现）
+
+旧版 `acme` 接入实验中，产品把回答写进历史却漏掉 `on_turn`。从空会话运行，结果是 `SUCCEEDED`、`result.turns` 为空、`ctx.turns` 只剩 `Answer`。写回与通知需要一起完成。
+
+- `Agent.arun` 接管 `_start`，去掉 `background`。`run` 调用 `arun` 后等待 `result.join()`，保留调用线程被中断时的取消与收尾。工作线程的 `SystemExit` 改用[执行状态](AGENT.md#31a-统一执行状态)表达，替换原同步重抛预期。
+- 公共流程从 `Harness.run` 移到 `__call__`。产品把 `_run` 换成 `run(execution, hctx, emit)`，用 [emit](AGENT.md#32-harness-通信契约) 交付原生片段及子会话状态。基类负责合入记录并通知，包含译到一半出错前已写入的部分。
+
+以下保留上一轮的设计背景和验收记录。
 
 ## 2026-12-14 设计修订
 

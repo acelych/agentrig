@@ -5,14 +5,18 @@ AgentRig 是纯标准库实现的 Python Agent 执行底座包（Python ≥ 3.11
 ## 快速开始
 
 ```python
+from pathlib import Path
 from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
 
-with Agent(AgentConfigBuilder.default()) as agent:
-    result = agent.run(AgentContext(), "总结当前工作区的核心模块")
+builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
+with Agent(builder) as agent:
+    result = agent.run(AgentContext(), ("根据项目说明总结核心模块", ["README.md"]))
     for turn in result.turns:
         if isinstance(turn, Answer):
             print(turn.content)
 ```
+
+在含有 `README.md` 的项目根目录运行上例。未设置工作区时，Agent 会新建临时目录。首次使用请先[配置模型](docs/guide/01-configuration.md)。
 
 `EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 定义进程级目录基线（均以 `Path` 存储，初值分别为 `~/.agents/agentrig` 及其 `contexts`、`cache` 子目录），可通过类方法 `EnvConfigBuilder.home(path)` 一键切换并自动联动更新三个常量。`HOME/config.json` 存放全局 provider 与可选默认项，供无参数 `AgentConfigBuilder.default()` / `getProviderList()` 读取；上下文持久化省略目录时使用 `HOME_CONTEXTS`。Builder 蓝图通过 `save(path)` / `load(path)` 存取，但不序列化这三个类常量。
 
@@ -22,7 +26,7 @@ CLI 工具通过 `builder.clits.add(ToolType, *args, **kwargs)` 在内存中登�
 
 > 进程、会话、工具调用与 CLI 服务使用统一的 [`Status`](docs/AGENT.md#31a-统一执行状态)，分别按自己的完成条件裁定结果。`CliTool` 按轮创建可变记录，支持幂等停止、非阻塞取消和清理重试。
 
-- **`agentrig`**（公共调用入口）：`Agent.run` 阻塞到收尾，`Agent.arun` 直接返回后台更新的 `AgentResult`，无需 `await`。通过 `getTurnsIter()`、`getClitsIter(name)` 和 `getEventIter()` 分别观察记录、工具提交和事件。事件迭代由调用方显式退出。[执行示例](docs/guide/02-execution.md)
+- **`agentrig`**（公共调用入口）：`agent.run(ctx, prompt)` 等到收尾，`agent.arun(ctx, prompt)` 先返回本轮结果，无需 `await`。可以边跑边看记录、工具提交和事件，也可以随时用 `result.join()` 等本轮结束。[执行示例](docs/guide/02-execution.md)
 - **`agentrig.harness`**（扩展契约与内置产品族）：定义 `HarnessFactory` / `Harness` / `HarnessSerializer` / `HarnessContext`，通过 `__all__` 显式导出具体工厂。当前内置两个产品：
   - `native`：基于独立 `python -I` 子进程的最小 OpenAI-compatible 模型循环与显式授权的 `run_command` 工具。
   - `opencode`：逐行接收原生 CLI 事件，取得权威 export 后交付可核验的记录。

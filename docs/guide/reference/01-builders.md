@@ -153,7 +153,7 @@ builder = (
     不传参时返回当前 `ModelSpec | None`；传参时校验类型并写入，返回 `root`。
 - **静态方法**
   - `getProvidedModelList(spec: ProviderSpec, try_efforts: bool = False) -> tuple[ModelSpec, ...]`  
-    向 `spec.gateway` 发起有界 HTTP `GET /models` 请求，返回规范化后的 `tuple[ModelSpec, ...]`。默认 `try_efforts=False` 只填 `(provider, api_format, name)`；传入 `try_efforts=True` 时，额外并发对每个模型发一次零推理成本的非法哨兵值请求，若网关在 `400`/`422` 校验报错中列出支持值则解析填入 `efforts`，否则静默保持 `efforts=()`，不影响模型发现本身。不自动修改任何构建器。
+    向 `spec.gateway` 发起有界 HTTP `GET /models` 请求，返回规范化后的 `tuple[ModelSpec, ...]`。默认 `try_efforts=False` 只填 `(provider, api_format, name)`。传入 `try_efforts=True` 时，为每个模型额外发送一次带无效推理档位的请求。若网关在 `400`/`422` 响应中列出支持值，则解析填入 `efforts`，否则保持 `efforts=()`。网关可能忽略该参数，是否推理和计费由网关决定。该方法不修改构建器。
   - `verified(spec: ProviderSpec, model: ModelSpec | None = None) -> bool`  
     探测 `spec` 对应的网关与凭据是否可达；传入 `model` 时一并确认该模型存在于远端 `/models` 列表（仅核对身份，不验证推理能力）。目标网关可达但指定模型不存在时返回 `False`；参数非法、网络故障、鉴权失败或返回非法 JSON 时抛出对应异常（`TypeError` / `ValueError` / `RuntimeError`）。
 

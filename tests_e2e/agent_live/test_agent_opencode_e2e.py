@@ -25,10 +25,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from support import (  # noqa: E402
+    answerText,
     assertCleanImport,
-    assertLastAssistant,
     assertPytestToolEvidence,
-    describeEvents,
+    describeTurns,
     preflight,
     pythonResources,
     runRound,
@@ -186,20 +186,19 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
     context = AgentContext()
 
     nonce = f"LIVE-TOKEN-{uuid.uuid4().hex}"
-    result1, events1 = runRound(
+    result1 = runRound(
         agent, context,
         "Run the tests and report the exact failure. Do not modify files. "
         f"Remember this token for a later message: {nonce}",
     )
     assert result1.status is Status.SUCCEEDED, (
-        f"round 1 status={result1.status.name.lower()} error={result1.error!r} "
-        f"events={describeEvents(events1)}"
+        f"round 1 status={result1.status.name.lower()} "
+        f"turns={describeTurns(result1.turns)}"
     )
-    assert result1.text.strip(), (
-        f"round 1 produced no text; events={describeEvents(events1)}"
+    assert answerText(result1).strip(), (
+        f"round 1 produced no text; turns={describeTurns(result1.turns)}"
     )
-    assertLastAssistant(context, result1, "round 1")
-    assertPytestToolEvidence(events1, "1 failed", "round 1")
+    assertPytestToolEvidence(result1.turns, "1 failed", "round 1")
     tree1 = treeDigest(project)
     assert treeChanges(initialTree, tree1) == [], (
         f"round 1 changed the project tree: "
@@ -212,23 +211,21 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
         f"round 1 modified calc.py; project={project}"
     )
     assert "left - right" in (project / "calc.py").read_text(encoding="utf-8")
-    result2, events2 = runRound(
+    result2 = runRound(
         agent, context,
         "Fix the implementation without changing tests, then run tests.",
     )
     assert result2.status is Status.SUCCEEDED, (
-        f"round 2 status={result2.status.name.lower()} error={result2.error!r} "
-        f"events={describeEvents(events2)}"
+        f"round 2 status={result2.status.name.lower()} "
+        f"turns={describeTurns(result2.turns)}"
     )
-    assert result2.complete is True
-    assertLastAssistant(context, result2, "round 2")
-    assertPytestToolEvidence(events2, "1 passed", "round 2")
+    assertPytestToolEvidence(result2.turns, "1 passed", "round 2")
     assert sha256(project / "test_calc.py") == initial["test_calc.py"], (
         f"round 2 modified test_calc.py; project={project}"
     )
     assert sha256(project / "calc.py") != initial["calc.py"], (
         f"round 2 did not change calc.py; project={project} "
-        f"events={describeEvents(events2)}"
+        f"turns={describeTurns(result2.turns)}"
     )
     tree2 = treeDigest(project)
     assert treeChanges(tree1, tree2) == ["calc.py"], (
@@ -250,24 +247,25 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
         f"stdout={host.stdout[-2000:]}"
     )
 
-    agent.saveContext(context)
-    loaded = agent.loadContext(context.id)
+    contexts = root / "contexts"
+    context.save(contexts)
+    loaded = AgentContext.load(context.id, contexts)
     assert loaded.toJson() == context.toJson()
     savedTurns = [turn.toJson() for turn in loaded.turns]
 
-    result3, events3 = runRound(
+    result3 = runRound(
         agent, loaded,
         "Return only the token I asked you to remember from my first message.",
     )
     assert result3.status is Status.SUCCEEDED, (
-        f"round 3 status={result3.status.name.lower()} error={result3.error!r} "
-        f"events={describeEvents(events3)}"
+        f"round 3 status={result3.status.name.lower()} "
+        f"turns={describeTurns(result3.turns)}"
     )
-    assert result3.text.strip() == nonce, (
+    reply = answerText(result3)
+    assert reply.strip() == nonce, (
         f"round 3 did not return the first-message token; "
-        f"text={result3.text!r} expected={nonce!r}"
+        f"text={reply!r} expected={nonce!r}"
     )
-    assertLastAssistant(loaded, result3, "round 3")
     assert [turn.toJson() for turn in loaded.turns[:len(savedTurns)]] == savedTurns
     tree3 = treeDigest(project)
     assert treeChanges(tree2, tree3) == [], (
@@ -276,13 +274,13 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
     )
 
     assert [turn.toJson() for turn in loaded.turns] == [
-        turn.toJson() for turn in events1 + events2 + events3
+        turn.toJson() for turn in result1.turns + result2.turns + result3.turns
     ]
-    for index, turns in enumerate((events1, events2, events3), 1):
-        assert isinstance(turns[0], Prompt)
-        assert any(isinstance(turn, Answer) for turn in turns), f"round {index} has no answer"
-    assert any(isinstance(turn, ToolCall) for turn in events1)
-    assert any(isinstance(turn, ToolCall) for turn in events2)
+    for index, result in enumerate((result1, result2, result3), 1):
+        assert isinstance(result.turns[0], Prompt)
+        assert any(isinstance(turn, Answer) for turn in result.turns), f"round {index} has no answer"
+    assert any(isinstance(turn, ToolCall) for turn in result1.turns)
+    assert any(isinstance(turn, ToolCall) for turn in result2.turns)
 
     assert snapshotHome(adapterHome) == homeBefore, (
         "the live run changed ~/.agents/agentrig"

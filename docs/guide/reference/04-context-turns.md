@@ -1,39 +1,400 @@
 # 四、上下文与轮次模型
 
-## AgentContext 与 PersistContext
+本节介绍 `agentrig/utils/context.py` 中的上下文与轮次类型，以及 `agentrig/utils/misc.py` 中的公共 `Status`；这些类型从根包 `agentrig` 导出：
 
-`AgentContext(*, persist=None, turns=None)` 自动分配 `id`、`revision=0`、独立锁和缺省常驻区。`validate()` 检查记录身份及压缩引用；`save(directory=None)`、`load(id, directory=None)`、`listContexts(directory=None)` 管理磁盘记录，`toJson/fromJson` 往返结构。`fork` 及复制操作不共享锁或可变内容。使用示例见[上下文指南](../04-context.md)。
+- **上下文与工具声明**：`AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`
+- **轮次基类与核心内容**：`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`
+- **工具调用基类与状态**：`ToolCall`、公共 [`Status`](03-runtime.md#3-status)
+- **标准工具调用与自定义兜底**：`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall`
 
-| 常驻字段 | 语义 |
-| --- | --- |
-| `system` | 可选基础提示词，缺省 `None`，明确提供时替换 |
-| `instructions` | 有序的字符串正文或 Path 文件，按顺序投放 |
-| `tools` | 有序的 `ToolDesc` 或其产品扩展 |
-| `skills` | 技能名到 `(cue, str 或 Path)` 的映射，字符串是内联正文，路径可表示目录 |
+整套模型让对话和工具轨迹归调用方所有，并且独立于具体执行产品，既可以直接存盘回放，也可以在产品间转移。
 
-持久化区分正文与路径。技能声明不表示已加载，工具说明不授予能力。产品可在运行时补充默认内容。空输入与完整服务端请求不要求相等。
+---
 
-## 工具声明
+## 一、上下文与工具声明
 
-`ToolDesc` 表达 `name`、`description`、输入 Schema `parameters`、`strict`、`defer_loading`，保留缺省与显式 false 的区别。`CustomToolDesc` 另有非空 `harness` 和可含嵌套 JSON 的 `custom`，用于产品特有文法或命名空间等声明。不能以同名额外字段覆盖基础值。声明、真实授权与执行实现分离；无法兑现的显式声明应报不支持。
+### 1. `AgentContext`
 
-## TurnContext
+**入口**：`from agentrig import AgentContext`
 
-每条记录有非空且在列表内唯一的 `id`。`Prompt(content, files, skills)` 可引用文件和技能；`Answer.content` 表达回答；`Reasoning` 以 `ReasoningState.FULL`、`SUMMARY` 或 `UNAVAILABLE` 区分推理正文、摘要和不可用。`Compaction(content, replaces_through, continuation=None)` 是会话摘要，引用被替代前缀的最后一个 turn。原历史保留，投影时先替换前缀，再保留尾部并追加可选续跑提示，不重复解析已被替代的文件。
+#### 契约
 
-## ToolCall
+- **构造方法**：`AgentContext(*, persist: PersistContext | None = None, turns: list[TurnContext] | None = None)`
+  自动生成带毫秒时间戳前缀的唯一 `id`（格式 `"{unix_ms}-{uuid4_hex_6}"`），初始化 `revision = 0`、`persist`（默认空 `PersistContext()`）、`turns` 列表以及公开实例锁 `lock = Lock()`。
+- **属性**：`id: str`、`revision: int`、`persist: PersistContext`、`turns: list[TurnContext]`、`lock: threading.Lock`。
+- **分叉与拷贝**
+  - `fork() -> AgentContext`：非阻塞获取 `self.lock`（已被占用时抛出 `RuntimeError`），校验 `self.validate()` 后深拷贝 `persist` 与 `turns`，返回带有全新 `id`、`revision = 0` 和独立 `lock` 的新 `AgentContext`，释放 `self.lock`。
+  - `__copy__() -> AgentContext` / `__deepcopy__(memo) -> AgentContext`：直接委托 `fork()`，确保 `copy.copy(ctx)` 与 `copy.deepcopy(ctx)` 同样产出全新 `id`、`revision = 0` 与独立 `lock` 的安全副本（不会产生同 `id` 影子对象）。
+- **校验与 JSON 转换**
+  - `validate() -> None`：检查 `id` 非空、`revision` 为非负整数（拒绝 `bool`）、`persist` 合法、`turns` 中每项均为合法 `TurnContext` 且 `turn.id` 互不重复。
+  - `toJson() -> dict[str, JsonValue]`：先校验，再导出含 `id`、`revision`、`persist`、`turns` 的字典。
+  - `fromJson(value: Mapping) -> AgentContext`（类方法）：严格校验字段集合与每个轮次对象后还原。
+- **文件持久化**
+  - `defaultDirectory() -> Path`（类方法）：返回当前 `EnvConfigBuilder.HOME_CONTEXTS`。
+  - `save(directory: str | Path | None = None) -> None`：校验上下文，核对目标文件现有 `revision` 防止旧副本覆盖新版本，递增 `revision`，以目录 `0700`、文件 `0600`、`fsync` + `os.replace` 原子写入 `{id}.json`（拒绝符号链接目标）。
+  - `load(id: str, directory: str | Path | None = None) -> AgentContext`（类方法）：拒绝包含 `/`、`\`、`..` 的非法 ID，读取 `{id}.json` 并经 `fromJson()` 还原。
+  - `listContexts(directory: str | Path | None = None) -> list[str]`（类方法）：扫描目标目录下的 `*.json` 并按文件名排序返回可读上下文 ID 列表；目录不存在时返回空列表。
 
-完整请求与响应配对才成为记录。共有 `call_id`、终态 `status` 和可选 `error`。持久化按状态名称小写编码。字段详见[结构图](../../mmds/agent-class-model.mmd)。
+#### 为什么这样设计
 
-| 类型 | 记录内容 |
-| --- | --- |
-| `ReadToolCall` | 路径、偏移、限制、正文和截断 |
-| `WriteToolCall` | 路径、写入内容、原存在性和输出 |
-| `EditToolCall` | 路径、行号与前后内容 |
-| `GrepToolCall` | 模式、目录、过滤条件、匹配及截断 |
-| `GlobToolCall` | 模式、目录、匹配路径及截断 |
-| `BashToolCall` | 命令、工作目录、输入、退出码、标准输出及错误流 |
-| `WebFetchToolCall` | URL、请求格式、响应正文与内容类型 |
-| `SkillToolCall` | 技能名、实际输出、可选基目录；后续脚本及读取独立记录 |
-| `SubagentToolCall` | `agent_type`、`description`、启动 `prompt`、实际 `output`、可选 `session_id`。父记录不嵌套子上下文 |
-| `CustomToolCall` | `harness_name`、名称、请求和响应，保留无法无损标准化的产品交互 |
+把 `AgentContext` 做成脱离 `Agent` 存活的独立记录，同时自带公开实例锁 `lock` 与显式 `fork()`，带来四个直接好处：不启动 `Agent` 就能读写会话列表；带时间戳前缀的 ID 让文件名顺序就是时间顺序；乐观 `revision` 校验防止多处打开同一份会话时彼此静默覆盖；公开 `lock` 既能让 `Agent` 在运行时拦截同一上下文的并发冲突，又能供调用方在外部读写时共用，而 `fork()` 则安全解决多 Agent 从同一历史分叉并行的需求。
+
+#### 用法
+
+```python
+from agentrig import AgentContext, PersistContext
+
+ctx = AgentContext(persist=PersistContext(instructions=["仅使用标准库。"]))
+branch = ctx.fork()  # 新 id、revision=0、独立 lock，与 ctx 互不影响
+ctx.save()
+restored = AgentContext.load(ctx.id)
+```
+
+#### 使用约定
+
+- `revision` 由加载与保存流程维护。
+- 上层应用直接编辑 `turns`，并决定上下文裁剪或压缩策略。
+
+---
+
+### 2. `PersistContext`
+
+**入口**：`from agentrig import PersistContext`
+
+#### 契约
+
+- **构造方法**：`PersistContext(system=None, instructions=None, tools=None, skills=None)`。缺省时，基础提示词为 `None`，其余字段分别是本实例的空列表或空字典。
+- **属性**
+  - `system: str | None`：基础系统提示词。留空时，具体 Harness 可以使用产品默认值。
+  - `instructions: list[str | Path]`：按投放顺序交错排列正文和文件路径。
+  - `tools: list[ToolDesc]`：工具的有序声明。给使用者的操作说明放在 `instructions` 中。
+  - `skills: dict[str, tuple[str, str | Path]]`：技能名映射到简短提示和内联正文或位置。路径可以指向技能目录。
+- **方法**：`validate()`、`toJson()`、`fromJson(value)`（类方法）。`merge(source)` 就地合入增量：非 `None` 的 `system` 替换原值，指导与声明按序追加，技能按名更新。反复合入同一份指导会得到多份正文。
+
+#### 为什么这样设计
+
+将跨轮次持续生效的背景约定和按时间累积的 `turns` 分开，各产品在投影时可以直接把持久背景放进系统消息，而不用把它伪装成一条假的用户输入。
+
+#### 用法
+
+```python
+from pathlib import Path
+from agentrig import PersistContext
+
+persist = PersistContext(
+    system="你负责核对发版条件。",
+    instructions=["运行环境为 Python 3.12。", Path("AGENTS.md"), "只报告未通过项。"],
+    skills={"release-check": ("发版前核对清单", Path("skills/release-check"))},
+)
+```
+
+#### 职责归属
+
+`PersistContext` 保存跨轮背景，`Prompt` 保存本轮指令与附件。`"AGENTS.md"` 本身是九个字符的正文，`Path("AGENTS.md")` 才表示文件。保存时路径编码为 `{"path": "AGENTS.md"}`，加载后仍是 `Path`，不会顺便把当天的文件内容存下来。
+
+---
+
+### 3. `ToolDesc`
+
+**入口**：`from agentrig import ToolDesc`
+
+#### 契约
+
+- **构造方法**：`ToolDesc(name=None, description=None, parameters=None, strict=None, defer_loading=None)`。
+- **属性**：名称和说明是可选字符串；`parameters` 为可选 JSON Schema 对象。`strict`、`defer_loading` 各自可取 `True`、`False`、`None`。
+- **方法**：`validate()`、`toJson()`、`fromJson(value)`（类方法）。
+
+#### 为什么这样设计
+
+“这个工具能接收哪些参数”和“本轮是否调用了这个工具”是两个问题。比如查验一次发版，可能声明了查版本号的工具，但模型从已有日志就找到了版本号。此时有 `ToolDesc`，未必有对应的 `ToolCall`。
+
+#### 用法
+
+```python
+from agentrig import ToolDesc
+
+lookup = ToolDesc(
+    name="lookup_version",
+    description="查询指定包的已发布版本。",
+    parameters={"type": "object", "properties": {"package": {"type": "string"}}},
+    strict=False,
+)
+persist.tools.append(lookup)
+```
+
+#### 使用约定
+
+`strict=False` 与没有提供 `strict` 是不同声明。写入声明不会自动注册回调、连接服务器或改变命令权限，实际可用能力取决于 Harness。
+
+---
+
+### 4. `CustomToolDesc`
+
+**入口**：`from agentrig import CustomToolDesc`
+
+#### 契约
+
+- **构造方法**：`CustomToolDesc(harness, custom, *, name=None, description=None, parameters=None, strict=None, defer_loading=None)`。
+- **属性**：继承 `ToolDesc`，增加非空产品名 `harness` 与产品专用 JSON 字典 `custom`。
+- **方法**：`validate()`、`toJson()`、`fromJson(value)`（类方法）。
+
+#### 为什么这样设计
+
+有些工具直接接受符合指定文法的文本。若把它改写成只有一个 `text` 参数的函数，模型就得额外输出一层 JSON，重放出来的调用协议已经变了。把文法留给原产品解释，公共层仍然可以按名称查看和编辑这条声明。
+
+#### 用法
+
+```python
+from agentrig import CustomToolDesc
+
+version = CustomToolDesc(
+    harness="acme", name="select_version",
+    custom={"format": {"syntax": "regex", "definition": r"v[0-9]+"}},
+)
+```
+
+#### 使用约定
+
+`acme` 是示例产品。只在 `custom` 中放专用字段，名称等通用信息不要重复填写。不能忠实表达该协议的产品应明确拒绝。
+
+---
+
+## 二、轮次基类与核心内容
+
+### 5. `TurnContext`
+
+**入口**：`from agentrig import TurnContext`
+
+#### 契约
+
+抽象基类（`ABC`），既是历史记录元素，也是 `result.getTurnsIter()` 逐项交付的对象。
+
+- **构造方法**：`TurnContext(id: str | None = None)`，省略时自动生成唯一非空 ID。
+- **属性**：`id: str`。
+- **方法**
+  - `validate() -> None`（抽象）：校验字段合法性。
+  - `toJson() -> dict[str, JsonValue]`（抽象）：导出含 `"type"` 判别标签的规范字典。
+  - `fromJson(value: Mapping) -> TurnContext`（类方法）：按 `"type"` 分发到具体子类还原，并执行严格规范往返核对，拒绝多余或非规范字段。
+
+#### 为什么这样设计
+
+用同一套 `TurnContext` 承担流式推送与历史记录，省去了平行的 `StreamEvent` 类以及两者之间的重复转换逻辑。
+
+#### 用法
+
+```python
+from agentrig import Answer, Prompt, Reasoning, ToolCall, TurnContext
+
+def renderTurn(turn: TurnContext) -> None:
+    if isinstance(turn, Prompt):
+        print(f"[用户] {turn.content}")
+    elif isinstance(turn, Reasoning):
+        print(f"[思考:{turn.state.value}] {turn.content or ''}")
+    elif isinstance(turn, ToolCall):
+        print(f"[工具:{type(turn).__name__}] status={turn.status.value}")
+    elif isinstance(turn, Answer):
+        print(f"[回复] {turn.content}")
+```
+
+#### 使用约定
+
+每个 `TurnContext` 都是经过校验的完整语义记录，流式接口以完整 turn 为交付单位。
+
+---
+
+### 6. `Prompt`
+
+**入口**：`from agentrig import Prompt`（继承 `TurnContext`，JSON `"type"` 为 `"prompt"`）
+
+#### 契约
+
+- **构造方法**：`Prompt(content: str, files: Sequence[str | Path] | None = None, skills: list[str] | None = None, *, id: str | None = None)`。
+- **属性**：`content: str`、`files: list[Path]`、`skills: list[str]`。
+- **方法**
+  - `fromInput(value: Prompt | str | tuple) -> Prompt`（静态方法）：将字符串、`(content, files)`、`(content, files, skills)` 或 `Prompt` 实例统一规范化为校验通过的 `Prompt`。
+  - `validate()`、`toJson()`、`fromJson(value)`。
+
+#### 为什么这样设计
+
+既保留了 `agent.run(ctx, "一句话指令")` 的简洁写法，又允许复杂调用传入附件路径和本轮技能，而底层产品始终只需要面对强类型的 `Prompt`。
+
+#### 用法
+
+```python
+from pathlib import Path
+from agentrig import Prompt
+
+p = Prompt("核对接口变更", files=[Path("docs/AGENT.md")], skills=["api-review"])
+```
+
+#### 使用约定
+
+附件以路径记录，正文由 Serializer 在产品投影阶段读取。
+
+---
+
+### 7. `Reasoning` 与 8. `ReasoningState`
+
+**入口**：`from agentrig import Reasoning, ReasoningState`（`Reasoning` 继承 `TurnContext`，JSON `"type"` 为 `"reasoning"`）
+
+#### 契约
+
+- **`ReasoningState(str, Enum)`**：`FULL = "full"`（完整思考正文）、`SUMMARY = "summary"`（摘要）、`UNAVAILABLE = "unavailable"`（存在思考步骤但未提供明文）。
+- **`Reasoning(state: ReasoningState | str, content: str | None = None, *, id: str | None = None)`**
+  - 属性：`state: ReasoningState`、`content: str | None`。
+  - 校验规则：`state` 必须为有效 `ReasoningState`，`content` 必须为 `str` 或 `None`（部分产品如 `Native` 与 `OpenCode` 在投影时进一步要求 `FULL` 且 `content` 非 `None`）。
+  - 方法：`validate()`、`toJson()`、`fromJson(value)`。
+
+#### 为什么这样设计
+
+不同模型对思考过程的暴露程度不同：有的给全文，有的给摘要，有的只告知发生过推理但不给原文。用 `ReasoningState` 明确区分这三种情况，不会把“拿不到原文”误记成空字符串。
+
+#### 用法
+
+```python
+from agentrig import Reasoning, ReasoningState
+
+r1 = Reasoning(ReasoningState.FULL, "先检查校验逻辑，再定位问题。")
+r2 = Reasoning(ReasoningState.UNAVAILABLE)
+```
+
+#### 职责归属
+
+`Reasoning` 表达推理内容，面向用户的答复使用 `Answer`。
+
+---
+
+### 9. `Answer`
+
+**入口**：`from agentrig import Answer`（继承 `TurnContext`，JSON `"type"` 为 `"answer"`）
+
+#### 契约
+
+- **构造方法**：`Answer(content: str, *, id: str | None = None)`。
+- **属性**：`content: str`。
+- **方法**：`validate()`、`toJson()`、`fromJson(value)`。
+
+#### 为什么这样设计
+
+把最终答复独立于思考和工具调用，调用方过滤 `isinstance(turn, Answer)` 就能准确取出面向用户的结论。
+
+#### 用法
+
+```python
+answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
+```
+
+#### 使用约定
+
+推理与工具轨迹分别使用 `Reasoning` 和 `ToolCall`。具体产品负责校验答复有效性，例如 Native 在无工具调用时要求非空最终答复。
+
+---
+
+### 补充：`Compaction`
+
+`Compaction(content, replaces_through, continuation=None, *, id=None)` 保存一段会话摘要、被替代历史前缀的末条 ID，以及可能存在的自动续跑提示。`replaces_through` 必须能指向本列表中更早的一条记录。
+
+例如，前三轮排查产生了很长的日志，第四轮还在等一个测试结果。压缩可以概括前三轮并保留第四轮。存盘时原日志仍在；下次向模型投影时先确定有效历史，不再读取已经被替代的旧附件。手工删掉作为边界的记录后，必须一并修正引用。
+
+## 三、工具调用基类、状态与具体类型
+
+### 10. `ToolCall`
+
+**入口**：`from agentrig import Status, ToolCall`（`ToolCall` 为抽象基类，继承 `TurnContext`）
+
+#### 契约
+
+- **`ToolCall(call_id: str, status: Status, error: str | None = None, *, id: str | None = None)`**
+  - 属性：`call_id: str`（非空关联 ID）、`status: Status`、`error: str | None`。
+   - 只记录完整调用响应，构造时接受 `SUCCEEDED`、`FAILED`、`CANCELLED`、`REJECTED`、`UNSUPPORTED`、`TIMEOUT`。JSON 以成员名的小写形式保存状态（如 `succeeded`、`timeout`），`fromJson` 按合法集合显式解码。详见[设计契约](../../AGENT.md#31a-统一执行状态)。
+  - 静态方法：`validateJsonValue(value)` 递归校验严格 JSON 合法性（拒绝非有限浮点、非字符串键及非 JSON 对象），供 `GrepToolCall` 与 `CustomToolCall` 共用。
+  - 公共校验：`SUCCEEDED` 时 `error` 必须为 `None`；当 `error` 不为 `None` 时必须为非空字符串。
+
+#### 为什么这样设计
+
+把执行出错（`FAILED`）和策略拦阻（`REJECTED`）分开，审计时一眼就能分辨是环境故障还是权限边界按预期挡住了越界请求。
+
+#### 职责归属
+
+基类保存调用身份与终态，具体标准工具声明与操作对应的强类型字段。
+
+---
+
+### 11 至 20. 九种标准工具调用与 `CustomToolCall`
+
+以下具体子类均继承 `ToolCall`，均支持关键字参数 `*, id: str | None = None`，并实现 `validate()`、`toJson()` 与 `fromJson()`。
+
+#### 11. `ReadToolCall`
+- **JSON type**：`"read"`
+- **签名**：`ReadToolCall(call_id, status, path, content, truncated, offset=None, limit=None, error=None, *, id=None)`
+- **专属字段**：`path: Path`、`content: str`、`truncated: bool`（严格 `bool`）、`offset: int | None`（若提供须为非负整数 `>= 0`）、`limit: int | None`（若提供须为非负整数 `>= 0`）。
+- **设计目的**：完整记录一次读文件的路径、行范围与截断状态，回放时能清楚看到模型实际读了哪一段。
+
+#### 12. `WriteToolCall`
+- **JSON type**：`"write"`
+- **签名**：`WriteToolCall(call_id, status, path, content, existed=None, output="", error=None, *, id=None)`
+- **专属字段**：`path: Path`、`content: str`、`existed: bool | None`（写入前文件是否已存在）、`output: str`。
+- **设计目的**：通过 `existed` 区分新建文件与覆盖既有文件。
+
+#### 13. `EditToolCall`
+- **JSON type**：`"edit"`
+- **签名**：`EditToolCall(call_id, status, path, line, before, after, error=None, *, id=None)`
+- **专属字段**：`path: Path`、`line: int`（严格 `int` 且 `>= 1`）、`before: str`、`after: str`。
+- **设计目的**：用结构化行号和前后片段保留局部替换记录，方便变更审阅。
+
+#### 14. `GrepToolCall`
+- **JSON type**：`"grep"`
+- **签名**：`GrepToolCall(call_id, status, pattern, matches, truncated, path=None, include=None, error=None, *, id=None)`
+- **专属字段**：`pattern: str`、`matches: tuple[Mapping[str, JsonValue], ...]`（构造时接受 `list`/`tuple` 并深拷贝冻结为元组，复用 `ToolCall.validateJsonValue` 校验）、`truncated: bool`、`path: Path | None`、`include: str | None`。
+- **设计目的**：结构化记录按内容检索的条件、命中条目和截断状态。
+
+#### 15. `GlobToolCall`
+- **JSON type**：`"glob"`
+- **签名**：`GlobToolCall(call_id, status, pattern, path=None, matches=(), truncated=False, error=None, *, id=None)`
+- **专属字段**：`pattern: str`、`path: Path | None`、`matches: tuple[Path, ...]`、`truncated: bool`。
+- **设计目的**：将按文件名通配查找与按内容搜索分开，结果保持强类型 `Path`。
+
+#### 16. `WebFetchToolCall`
+- **JSON type**：`"webfetch"`
+- **签名**：`WebFetchToolCall(call_id, status, url, format=None, content="", content_type=None, truncated=False, error=None, *, id=None)`
+- **专属字段**：`url: str`、`format: str | None`、`content: str`、`content_type: str | None`、`truncated: bool`。
+- **设计目的**：保留外部网页抓取的来源 URL、请求格式、响应类型和截断状态。
+
+#### 17. `SubagentToolCall`
+- **JSON type**：`"subagent"`
+- **签名**：`SubagentToolCall(call_id, status, agent_type, description, prompt, output="", session_id=None, error=None, *, id=None)`
+- **专属字段**：`agent_type: str`、`description: str`、`prompt: str`、`output: str`、`session_id: str | None`。`call_id` 标记一次委派，`session_id` 用于查 `result.subagent_ctxs`，不等于公共 `AgentContext.id`。
+- **设计目的**：当 OpenCode 等产品内部委派子代理时，把委派指令和汇总结果留在主历史中，不变成黑盒。
+
+#### 18. `BashToolCall`
+- **JSON type**：`"bash"`
+- **签名**：`BashToolCall(call_id, status, command, stdout, stderr, workdir=None, input=None, exit_code=None, error=None, *, id=None)`
+- **专属字段**：`command: str`、`stdout: str`、`stderr: str`、`workdir: Path | None`、`input: str | None`（无标准输入时规范值为 `None`）、`exit_code: int | None`（严格 `int`）。
+- **设计目的**：标准命令执行记录，同时也是 `NativeHarness` 内置工具 `run_command` 对应的轮次类型。
+
+#### 19. `SkillToolCall`
+- **JSON type**：`"skill"`
+- **签名**：`SkillToolCall(call_id, status, name, output, directory=None, error=None, *, id=None)`
+- **专属字段**：技能名 `name`、实际工具响应 `output`、可选基目录 `directory`。
+- **设计目的**：能从记录中分清“看过技能目录”“调用技能工具取得说明”和“执行目录里的脚本”。只有第二件事记作技能工具调用，脚本执行另记。
+
+#### 20. `CustomToolCall`
+- **入口**：`from agentrig import CustomToolCall`（JSON `"type"` 为 `"custom"`）
+- **签名**：`CustomToolCall(call_id, status, harness_name, name, request, response, error=None, *, id=None)`
+- **专属字段**：`harness_name: str`（非空产品名）、`name: str`（非空工具名）、`request: Mapping[str, JsonValue]`、`response: Mapping[str, JsonValue]`（必须为 JSON 对象并复用基类 `ToolCall.validateJsonValue` 校验）。
+- **为什么这样设计**：遇到某家产品私有工具或 MCP 工具时，硬塞进标准类型会扭曲含义，直接丢弃又会损失历史。`CustomToolCall` 带 `harness_name` 命名空间和严格 JSON 校验，在不污染标准工具集的前提下保留完整原始输入输出。
+- **适用范围**：可归一的操作使用标准 `ToolCall`；产品专属结构使用 `CustomToolCall`，请求和响应须为合法 JSON 对象。
+
+#### 工具调用遍历示例
+
+```python
+from agentrig import BashToolCall, CustomToolCall, Status, ToolCall
+
+for turn in ctx.turns:
+    if isinstance(turn, BashToolCall):
+        print(f"$ {turn.command} -> exit={turn.exit_code} ({turn.status.value})")
+    elif isinstance(turn, CustomToolCall):
+        print(f"[{turn.harness_name}:{turn.name}] status={turn.status.value}")
+    elif isinstance(turn, ToolCall) and turn.status is not Status.SUCCEEDED:
+        print(f"工具异常: {type(turn).__name__}: {turn.error}")
+```

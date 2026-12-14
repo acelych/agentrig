@@ -1,11 +1,9 @@
 """The configured work subject and its result value."""
 
-from collections.abc import AsyncIterator, Iterator, Sequence
-import asyncio
+from collections.abc import Sequence
 from copy import deepcopy
 import os
 from pathlib import Path
-from queue import Queue
 import shutil
 import sys
 import sysconfig
@@ -14,7 +12,7 @@ from threading import Event, Lock, Thread
 from typing import Literal
 import warnings
 
-from .clits import CliTool
+from .clits import CliTool, CliToolResult
 from .utils.configbuilder import AgentConfigBuilder
 from .utils.context import AgentContext, Compaction, PersistContext, Prompt, TurnContext
 from .utils.result import AgentResult
@@ -166,7 +164,7 @@ class Agent:
         finally:
             self._run_lock.release()
 
-    def _startStream(self, context, prompt, notify=None, requestCancel=None):
+    def _start(self, context, prompt, background) -> AgentResult:
         if not isinstance(context, AgentContext):
             raise TypeError("Agent run requires an AgentContext")
         prompt = Prompt.fromInput(prompt)
@@ -186,9 +184,12 @@ class Agent:
                 raise RuntimeError("AgentContext is already in use")
             context_locked = True
             context.validate()
-            before = {turn.id for turn in context.turns}
-            if prompt.id in before:
+            turn_ids = {turn.id for turn in context.turns}
+            if prompt.id in turn_ids:
                 raise ValueError("duplicate turn id")
+            result = AgentResult()
+            result._clits_names = set(self._cli_tools)
+            candidate = self._candidate(context, [*context.turns, prompt])
         except BaseException:
             try:
                 if context_locked:
@@ -197,97 +198,56 @@ class Agent:
                 self._run_lock.release()
             raise
 
-        released = False
-
         def releaseOperation():
-            nonlocal released
-            if not released:
-                released = True
-                try:
-                    context.lock.release()
-                finally:
-                    self._run_lock.release()
+            try:
+                context.lock.release()
+            finally:
+                self._run_lock.release()
 
-        try:
-            result = AgentResult()
-            persist = context.persist
-            if self._cli_tools:
-                if _CLI_SKILL in persist.system.skills:
-                    raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
-                persist = PersistContext.fromJson(persist.toJson())
-                persist.system.skills[_CLI_SKILL] = (
-                    "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
-                              for name, tool in self._cli_tools.items()),
-                    _CLITS_DIR / _CLI_SKILL,
-                )
-            candidate = AgentContext(
-                persist=persist,
-                turns=deepcopy([*context.turns, prompt]) if self._cli_tools else [*context.turns, prompt],
-            )
-            candidate.id = context.id
-            candidate.revision = context.revision
-            queue = Queue()
-            done = object()
-            added = []
-            promptAppended = False
-            failure = None
-            fatal = None
-            cleanup_error = None
-        except BaseException:
-            releaseOperation()
-            raise
-
-        def ensurePrompt():
-            nonlocal promptAppended
-            if not promptAppended:
-                context.turns.append(prompt)
-                added.append(prompt)
-                promptAppended = True
-
-        def deliver(item):
-            queue.put(item)
-            if notify is not None:
-                notify()
+        invalid_turn = False
+        fatal = None
 
         def appendTurn(item):
-            nonlocal failure
-            valid = isinstance(item, TurnContext)
-            if valid:
-                try:
-                    item.validate()
-                except Exception:
-                    valid = False
-            if valid and isinstance(item, Compaction):
-                target = item.replaces_through
-                valid = ((not promptAppended and target == prompt.id)
-                         or any(turn.id == target for turn in context.turns))
-            if (not valid or item.id == prompt.id
-                    or any(turn.id == item.id for turn in context.turns)):
-                failure = "Harness emitted an invalid or duplicate turn"
-                if requestCancel is None:
-                    self.exe.cancel()
-                else:
-                    requestCancel()
-                return False
-            ensurePrompt()
-            context.turns.append(item)
-            added.append(item)
-            return True
+            nonlocal invalid_turn
+            if invalid_turn:
+                return
+            try:
+                if not isinstance(item, TurnContext):
+                    raise TypeError("Harness emitted a non-turn record")
+                item.validate()
+                if item.id == prompt.id or item.id in turn_ids:
+                    raise ValueError("Harness emitted a duplicate turn")
+                if (isinstance(item, Compaction) and item.replaces_through != prompt.id
+                        and item.replaces_through not in turn_ids):
+                    raise ValueError("Compaction must reference an earlier turn")
+            except Exception:
+                invalid_turn = True
+                self.exe.cancel()
+                return
+            with result._condition:
+                if not result.turns:
+                    context.turns.append(prompt)
+                    result.turns.append(prompt)
+                context.turns.append(item)
+                result.turns.append(item)
+                turn_ids.add(item.id)
+            result._publish(Status.UPDATED)
 
         def work():
-            nonlocal fatal, cleanup_error
+            nonlocal fatal
             started = []
             cleanup_done = Event()
             cancel_errors = []
             cancel_worker = None
-            errors = []
+            cleanup_failed = False
+            status = Status.FAILED
 
             def broadcastCancel():
-                for name, tool in reversed(started):
+                for _, tool in reversed(started):
                     try:
                         tool.stop(cancel=True)
                     except BaseException as error:
-                        cancel_errors.append((name, error))
+                        cancel_errors.append(error)
 
             def watchCancellation():
                 # The active Execution publishes cancellation before terminating its process.
@@ -298,43 +258,49 @@ class Agent:
                         return
 
             try:
+                if not self.exe.cancellationRequested():
+                    result._publish(Status.RUNNING)
                 for name, tool in self._cli_tools.items():
                     if self.exe.cancellationRequested():
                         break
                     socket_path = self._cli_socket_dir / f"{name}.sock"
                     path_existed = socket_path.exists()
                     try:
-                        tool.start(socket_path)
+                        record = tool.start(socket_path)
                     except BaseException:
                         # A new socket at our path identifies a failed bind-and-start
                         # rollback. A rejected start may still refer to another round.
                         if not path_existed and socket_path.is_socket():
                             try:
                                 record = tool.stop()
-                                if record.status not in (Status.SUCCEEDED, Status.CANCELLED):
-                                    errors.append(f"CLI tool {name} startup cleanup failed")
-                            except Exception as error:
-                                errors.append(f"CLI tool {name} startup cleanup failed: {type(error).__name__}: {error}")
+                                cleanup_failed = record.status.base() not in (Status.SUCCEEDED, Status.CANCELLED)
+                            except BaseException as error:
+                                cleanup_failed = True
+                                if not isinstance(error, Exception):
+                                    fatal = error
                         raise
                     started.append((name, tool))
+                    if not isinstance(record, CliToolResult) or record.name != name:
+                        raise ValueError(f"CLI tool {name} returned an invalid round record")
+                    with result._condition:
+                        result.clits[name] = record
+                        result._condition.notify_all()
                 if started:
                     thread = Thread(target=watchCancellation, daemon=True)
                     thread.start()
                     cancel_worker = thread
                 if self.exe.cancellationRequested():
-                    result.markCancelled()
+                    status = Status.CANCELLED
                 else:
-                    self._harness.run(self.exe, candidate, result, on_turn=deliver)
+                    status = self._harness.run(self.exe, candidate, result, on_turn=appendTurn)
             except KeyboardInterrupt:
-                result.markCancelled()
-            except Exception as error:
-                result.markFailed(f"{type(error).__name__}: {error}")
+                status = Status.CANCELLED
             except BaseException as error:
-                result.markFailed(f"{type(error).__name__}: {error}")
-                fatal = error
+                status = Status.FAILED
+                if not isinstance(error, Exception) and fatal is None:
+                    fatal = error
             finally:
                 try:
-                    tool_results = {}
                     try:
                         if started and self.exe.cancellationRequested():
                             if cancel_worker is not None:
@@ -344,276 +310,95 @@ class Agent:
                         for name, tool in reversed(started):
                             try:
                                 record = tool.stop()
-                                tool_results[name] = record
-                                if record.status is Status.FAILED:
-                                    errors.append(f"CLI tool {name} service or cleanup failed")
+                                if (record is not result.clits.get(name)
+                                        or record.status.base() not in (Status.SUCCEEDED, Status.CANCELLED)):
+                                    cleanup_failed = True
                             except BaseException as error:
-                                errors.append(f"CLI tool {name} stop failed: {type(error).__name__}: {error}")
+                                cleanup_failed = True
                                 if not isinstance(error, Exception) and fatal is None:
                                     fatal = error
                     finally:
                         cleanup_done.set()
                         if cancel_worker is not None:
                             cancel_worker.join()
-                    for name, error in cancel_errors:
-                        errors.append(f"CLI tool {name} cancel failed: {type(error).__name__}: {error}")
+                    cleanup_failed = cleanup_failed or bool(cancel_errors)
+                    for error in cancel_errors:
                         if not isinstance(error, Exception) and fatal is None:
                             fatal = error
-                    if errors:
-                        self._closing = True
-                    if started:
-                        try:
-                            result.setCliTools(tool_results)
-                        except Exception as error:
-                            errors.append(f"CLI tool result collection failed: {type(error).__name__}: {error}")
-                    if errors:
-                        cleanup_error = "; ".join(errors)
-                        result.markFailed("; ".join(filter(None, (result.error, cleanup_error))))
-                    elif self.exe.cancellationRequested() and result.status is Status.SUCCEEDED:
-                        result.markCancelled()
+                except BaseException as error:
+                    cleanup_failed = True
+                    if not isinstance(error, Exception) and fatal is None:
+                        fatal = error
                 finally:
-                    deliver(done)
+                    # Keep the final cancellation check and publication in the same
+                    # lifecycle boundary, while releasing both run locks before notifying.
+                    with self._cancel_lock:
+                        if cleanup_failed:
+                            self._closing = True
+                        if cleanup_failed or invalid_turn:
+                            status = Status.FAILED
+                        elif status is Status.SUCCEEDED and self.exe.cancellationRequested():
+                            status = Status.CANCELLED
+                        releaseOperation()
+                        result._publish(status)
+            if fatal is not None and background:
+                raise fatal
 
-        def reportAbandonedCleanup():
-            if cleanup_error is not None:
-                error = sys.exc_info()[1]
-                if error is None or isinstance(error, GeneratorExit):
-                    raise RuntimeError(cleanup_error)
-                error.add_note(cleanup_error)
-
-        worker = Thread(target=work, daemon=True)
         try:
-            worker.start()
+            Thread(target=work, daemon=True).start()
         except BaseException:
             releaseOperation()
             raise
 
-        def iterate():
-            finished = False
+        if not background:
             try:
-                while True:
-                    if notify is not None:
-                        yield None
-                    item = queue.get()
-                    if item is done:
-                        finished = True
-                        break
-                    if appendTurn(item):
-                        yield item
-            finally:
-                if not finished and requestCancel is None:
-                    self.exe.cancel()
-                if requestCancel is None and (notify is None or not finished):
-                    worker.join()
-                while not queue.empty():
-                    item = queue.get_nowait()
-                    if item is not done:
-                        appendTurn(item)
-                if failure is not None:
-                    result.markFailed("; ".join(filter(None, (result.error, failure))))
-                result.setContextTurns(context.id, [turn.id for turn in context.turns if any(turn is item for item in added)])
+                with result._condition:
+                    result._condition.wait_for(lambda: result._finished)
+            except BaseException:
+                try:
+                    with self._cancel_lock:
+                        if not result._finished:
+                            self.exe.cancel()
+                finally:
+                    with result._condition:
+                        result._condition.wait_for(lambda: result._finished)
+                raise
             if fatal is not None:
                 raise fatal
-            yield result
-
-        return iterate(), worker, releaseOperation, reportAbandonedCleanup
-
-    def stream(
-        self, context: AgentContext,
-        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
-        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
-    ) -> Iterator[TurnContext | AgentResult]:
-        operation = None
-        releaseOperation = None
-        reportAbandonedCleanup = None
-        completed = False
-
-        try:
-            operation, worker, releaseOperation, reportAbandonedCleanup = self._startStream(context, prompt)
-            for item in operation:
-                if isinstance(item, AgentResult):
-                    worker.join()
-                    try:
-                        operation.close()
-                    finally:
-                        releaseOperation()
-                    completed = True
-                yield item
-        finally:
-            try:
-                if operation is not None:
-                    operation.close()
-                if not completed and reportAbandonedCleanup is not None:
-                    reportAbandonedCleanup()
-            finally:
-                if releaseOperation is not None:
-                    releaseOperation()
+        return result
 
     def run(
         self, context: AgentContext,
         prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
         | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
     ) -> AgentResult:
-        for item in self.stream(context, prompt):
-            if isinstance(item, AgentResult):
-                return item
-        raise RuntimeError("Agent operation did not return a result")
+        """Run a round and return its result after cleanup."""
+        return self._start(context, prompt, background=False)
 
-    async def astream(
-        self, context: AgentContext,
-        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
-        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
-    ) -> AsyncIterator[TurnContext | AgentResult]:
-        loop = asyncio.get_running_loop()
-        notifications = asyncio.Queue()
-        worker = None
-        cleanup = None
-        releaseOperation = None
-        reportAbandonedCleanup = None
-
-        async def finishAsyncCleanup(task):
-            if task is None:
-                return
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-            task.result()
-
-        async def drainAsyncOperation(operation, notifications, task, waiting):
-            interrupted = False
-            completed = False
-            while not task.done():
-                while not waiting or not notifications.empty():
-                    if waiting:
-                        notifications.get_nowait()
-                        waiting = False
-                    try:
-                        item = next(operation)
-                    except StopIteration:
-                        completed = True
-                        break
-                    if item is None:
-                        waiting = True
-                if task.done():
-                    break
-                notification = asyncio.create_task(notifications.get())
-                try:
-                    done, _ = await asyncio.wait(
-                        (task, notification),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                except asyncio.CancelledError:
-                    interrupted = True
-                    if notification.done() and not notification.cancelled():
-                        notification.result()
-                        waiting = False
-                    else:
-                        notification.cancel()
-                    continue
-                if notification in done:
-                    notification.result()
-                    waiting = False
-                else:
-                    notification.cancel()
-            task.result()
-            while not completed:
-                if waiting:
-                    try:
-                        await notifications.get()
-                    except asyncio.CancelledError:
-                        interrupted = True
-                        continue
-                    waiting = False
-                try:
-                    item = next(operation)
-                except StopIteration:
-                    break
-                if item is None:
-                    waiting = True
-            if interrupted:
-                raise asyncio.CancelledError
-
-        def requestCancel():
-            nonlocal cleanup
-            if cleanup is None:
-                def cancelAndJoin():
-                    try:
-                        self.exe.cancel()
-                    finally:
-                        worker.join()
-                cleanup = asyncio.create_task(asyncio.to_thread(cancelAndJoin))
-
-        def requestJoin():
-            nonlocal cleanup
-            if cleanup is None:
-                cleanup = asyncio.create_task(asyncio.to_thread(worker.join))
-            return cleanup
-
-        operation = None
-        completed = False
-        waiting = False
-        try:
-            operation, worker, releaseOperation, reportAbandonedCleanup = self._startStream(
-                context, prompt,
-                lambda: loop.call_soon_threadsafe(notifications.put_nowait, None),
-                requestCancel,
-            )
-            while True:
-                try:
-                    item = next(operation)
-                except StopIteration:
-                    completed = True
-                    break
-                if item is None:
-                    waiting = True
-                    await notifications.get()
-                    waiting = False
-                else:
-                    if isinstance(item, AgentResult):
-                        await asyncio.shield(requestJoin())
-                        cleanup.result()
-                        try:
-                            operation.close()
-                        finally:
-                            releaseOperation()
-                        completed = True
-                    yield item
-                    if completed:
-                        break
-        finally:
-            try:
-                if operation is not None and not completed and operation.gi_frame is not None:
-                    requestCancel()
-                    await drainAsyncOperation(
-                        operation, notifications, cleanup, waiting,
-                    )
-                elif worker is not None and not completed:
-                    await asyncio.shield(requestJoin())
-                    cleanup.result()
-            except BaseException:
-                await finishAsyncCleanup(cleanup)
-                raise
-            finally:
-                try:
-                    if operation is not None:
-                        operation.close()
-                    if not completed and reportAbandonedCleanup is not None:
-                        reportAbandonedCleanup()
-                finally:
-                    if releaseOperation is not None:
-                        releaseOperation()
-
-    async def arun(
+    def arun(
         self, context: AgentContext,
         prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
         | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
     ) -> AgentResult:
-        async for item in self.astream(context, prompt):
-            if isinstance(item, AgentResult):
-                return item
-        raise RuntimeError("Agent operation did not return a result")
+        """Start a round and return its result while the worker runs."""
+        return self._start(context, prompt, background=True)
+
+    def _candidate(self, context: AgentContext, turns: list[TurnContext]) -> AgentContext:
+        persist = context.persist
+        if self._cli_tools:
+            if _CLI_SKILL in persist.skills:
+                raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
+            persist = PersistContext.fromJson(persist.toJson())
+            persist.skills[_CLI_SKILL] = (
+                "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
+                          for name, tool in self._cli_tools.items()),
+                _CLITS_DIR / _CLI_SKILL,
+            )
+            turns = deepcopy(turns)
+        candidate = AgentContext(persist=persist, turns=turns)
+        candidate.id = context.id
+        candidate.revision = context.revision
+        return candidate
 
     def tokenUsage(self, context: AgentContext, unit: str = "tokens") -> int | None:
         if not self._run_lock.acquire(blocking=False):
@@ -628,21 +413,9 @@ class Agent:
                     raise RuntimeError("AgentContext is already in use")
                 try:
                     context.validate()
-                    if _CLI_SKILL in context.persist.system.skills:
-                        raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
-                    candidate = AgentContext(
-                        persist=PersistContext.fromJson(context.persist.toJson()),
-                        turns=deepcopy(context.turns),
-                    )
-                    candidate.id = context.id
-                    candidate.revision = context.revision
+                    candidate = self._candidate(context, context.turns)
                 finally:
                     context.lock.release()
-                candidate.persist.system.skills[_CLI_SKILL] = (
-                    "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
-                              for name, tool in self._cli_tools.items()),
-                    _CLITS_DIR / _CLI_SKILL,
-                )
                 return self._harness.tokenUsage(candidate, unit)
             return self._harness.tokenUsage(context, unit)
         finally:

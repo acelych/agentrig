@@ -6,13 +6,12 @@ import os
 import sys
 import sysconfig
 from copy import deepcopy
-from decimal import Decimal
 from importlib.resources import files
 from pathlib import Path
 
 from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
-from ...utils.context import Answer
+from ...utils.context import AgentContext
 from ...utils.misc import Json, Status
 from .serializer import NativeContext, NativeSerializer
 
@@ -152,7 +151,7 @@ class NativeHarness(Harness):
         definition["function"]["description"] = description
         return [definition]
 
-    def _run(self, execution, context, result, on_turn=None):
+    def _run(self, execution, context, result, on_turn=None) -> Status:
         if not isinstance(context, NativeContext):
             raise TypeError("NativeHarness requires NativeContext")
         model = self.cfg.provider.model
@@ -163,36 +162,26 @@ class NativeHarness(Harness):
         tools = self.definitions(allowed)
 
         def emit(messages):
-            for turn in self.serializer.deserialize(NativeContext(messages)):
-                if isinstance(turn, Answer):
-                    result.appendText(turn.content)
-                if on_turn is not None:
+            _, turns = self.serializer.deserialize(AgentContext(), NativeContext(messages))
+            if on_turn is not None and turns is not None:
+                for turn in turns:
                     on_turn(turn)
 
         try:
             while True:
                 payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
                            "apiKey": provider.api_key, "model": model.name,
-                           "messages": context.messages, "tools": tools, "requestTimeout": timeout}
+                           "messages": [{key: value for key, value in message.items() if key != "_turn_ids"}
+                                        for message in context.messages],
+                           "tools": tools, "requestTimeout": timeout}
                 if provider.headers:
                     payload["headers"] = dict(provider.headers)
                 if model.effort is not None:
                     payload["reasoning_effort"] = model.effort
                 process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],
                                             stdin=json.dumps(payload, ensure_ascii=False), timeout=timeout)
-                if process.status is Status.CANCELLED:
-                    result.markCancelled()
-                    return result
-                if process.status is Status.TIMEOUT:
-                    result.markFailed(f"Model HTTP request timed out after {Decimal(str(timeout)):f} seconds")
-                    return result
                 if process.status is not Status.SUCCEEDED:
-                    if process.status is Status.FAILED and process.error is None:
-                        result.markFailed(f"Model HTTP worker exited with code {process.returncode}")
-                    else:
-                        result.markFailed("Model HTTP worker failed")
-                    return result
-                response = None
+                    return process.status
                 try:
                     if not isinstance(process.stdout, str):
                         raise ValueError("invalid worker response")
@@ -203,28 +192,22 @@ class NativeHarness(Harness):
                         worker_error = response.get("error")
                         if not isinstance(worker_error, str) or not worker_error:
                             raise ValueError("invalid worker error")
-                        result.markFailed(
-                            f"Model HTTP request failed: {worker_error}",
-                        )
-                        return result
+                        return Status.FAILED
                     body = response.get("body")
                     if isinstance(body, str):
                         body = Json.loads(body)
                     elif not isinstance(body, dict):
                         raise ValueError("invalid worker body")
-                    response["body"] = body
-                except (ValueError, RuntimeError) as error:
-                    result.markFailed(f"Model response failed: {error}")
-                    return result
+                except (ValueError, RuntimeError):
+                    return Status.FAILED
                 try:
-                    reply = self.serializer.parseCompletion(response.get("body"))
-                except ValueError as error:
-                    message = self.serializer.partialAssistantMessage(response.get("body"))
+                    reply = self.serializer.parseCompletion(body)
+                except ValueError:
+                    message = self.serializer.partialAssistantMessage(body)
                     if message is not None:
                         context.messages.append(message)
                         emit([message])
-                    result.markFailed(f"Model response failed: {error}")
-                    return result
+                    return Status.FAILED
                 calls = reply["tool_calls"]
                 assistant = {"role": "assistant", "content": reply["content"] or None}
                 if calls:
@@ -232,12 +215,12 @@ class NativeHarness(Harness):
                 if reply["reasoning"] is not None:
                     assistant["reasoning_content"] = reply["reasoning"]
                 context.messages.append(assistant)
-                emit([assistant])
+                # Text is independently verifiable. Deliver each tool request only with its reply.
+                emit([{key: value for key, value in assistant.items() if key != "tool_calls"}])
                 if not calls:
-                    result.markSucceeded()
-                    return result
-                for call in calls:
-                    fatal_error = None
+                    return Status.SUCCEEDED
+                for call, wire_call in zip(calls, assistant["tool_calls"]):
+                    fatal_status = None
                     if call["name"] not in self.KNOWN_TOOLS:
                         status, error = Status.UNSUPPORTED, "unknown tool"
                         response = {}
@@ -254,26 +237,24 @@ class NativeHarness(Harness):
                             command = execution.execute(values["argv"], stdin=values["input"])
                             status, error = command.status, None
                             response = {"returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
-                            if status is Status.CANCELLED:
+                            if status.base() is Status.CANCELLED:
                                 error = "command cancelled"
-                            elif status is Status.REJECTED:
+                            elif status.base() is Status.REJECTED:
                                 error = "command rejected by execution policy"
-                            elif status is Status.TIMEOUT:
-                                fatal_error = error = "command timed out"
-                            elif status is Status.FAILED and command.error is not None:
-                                fatal_error = error = "command infrastructure failed"
+                            elif status.base() is Status.TIMEOUT:
+                                fatal_status, error = status, "command timed out"
+                            elif status.base() is Status.FAILED and command.error is not None:
+                                fatal_status, error = status, "command infrastructure failed"
                     if status is not Status.SUCCEEDED:
                         response.update(status=status.name.lower(), error=error)
                     message = {"role": "tool", "tool_call_id": call["id"],
                                "content": json.dumps(response, ensure_ascii=False)}
                     context.messages.append(message)
                     emit([{"role": "assistant", "content": None,
-                           "tool_calls": assistant["tool_calls"]}, message])
-                    if status is Status.CANCELLED:
-                        result.markCancelled()
-                        return result
-                    if fatal_error is not None:
-                        result.markFailed(fatal_error)
-                        return result
+                           "tool_calls": [wire_call]}, message])
+                    if status.base() is Status.CANCELLED:
+                        return status
+                    if fatal_status is not None:
+                        return fatal_status
         except KeyboardInterrupt:
-            return result.markCancelled()
+            return Status.CANCELLED

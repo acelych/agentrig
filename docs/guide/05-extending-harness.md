@@ -69,20 +69,17 @@ class AcmeHarness(Harness):
     def _run(self, execution, context: AcmeContext, result, on_turn=None):
         probe = execution.execute(["acme", "run"], timeout=None)
         if probe.status is not Status.SUCCEEDED:
-            result.status = probe.status
-            return result
+            return probe.status
         # 示例协议：最后一行必须是独立的完成标记。
         content, _, finish = probe.stdout.rstrip("\n").rpartition("\n")
         if finish != "ACME_DONE" or not content.strip():
-            result.status = Status.FAILED
-            return result
+            return Status.FAILED
         reply = AcmeContext([{"role": "assistant", "content": content}])
         _, turns = self.serializer.deserialize(AgentContext(), reply)
         for turn in turns or ():
             if on_turn is not None:
                 on_turn(turn)
-        result.status = Status.SUCCEEDED
-        return result
+        return Status.SUCCEEDED
 
 
 class AcmeHarnessFactory(HarnessFactory):

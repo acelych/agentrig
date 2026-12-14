@@ -36,10 +36,10 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def describeEvents(events, limit: int = 300) -> str:
+def describeTurns(turns, limit: int = 300) -> str:
     described = [
         f"{type(turn).__name__}:{json.dumps(turn.toJson(), ensure_ascii=False)[:limit]}"
-        for turn in events
+        for turn in turns
     ]
     return " | ".join(described)
 
@@ -260,24 +260,24 @@ def runRound(agent, context, message: str):
     finally:
         watchdog.cancel()
         watchdog.join()
-    events = context.turns[before:]
-    assert result.context_id == context.id
-    assert result.added_turn_ids == tuple(turn.id for turn in events)
-    assert events and isinstance(events[0], Prompt) and events[0].content == message
     if cancellation.is_set():
         raise AssertionError(
             f"live round exceeded the {ROUND_TIMEOUT}s test watchdog; "
-            f"status={result.status.name.lower()} error={result.error!r} "
-            f"events={describeEvents(events)}"
+            f"status={result.status.name.lower()} turns={describeTurns(result.turns)}"
         )
-    return result, events
+    appended = context.turns[before:]
+    assert len(result.turns) == len(appended)
+    assert all(turn is stored for turn, stored in zip(result.turns, appended))
+    assert result.events[-1] == (result.status, None)
+    assert appended and isinstance(appended[0], Prompt) and appended[0].content == message
+    return result
 
 
 def assertPytestToolEvidence(
-    events, expected: str, label: str,
+    turns, expected: str, label: str,
 ) -> None:
-    tools = [turn for turn in events if isinstance(turn, ToolCall)]
-    assert tools, f"{label}: no tool turns; events={describeEvents(events)}"
+    tools = [turn for turn in turns if isinstance(turn, ToolCall)]
+    assert tools, f"{label}: no tool turns; turns={describeTurns(turns)}"
     pytestTools = []
     for turn in tools:
         if isinstance(turn, BashToolCall):
@@ -291,7 +291,7 @@ def assertPytestToolEvidence(
             pytestTools.append(output)
     assert pytestTools, (
         f"{label}: no tool command mentioned pytest; "
-        f"tools={describeEvents(tools)}"
+        f"tools={describeTurns(tools)}"
     )
     assert any(expected.lower() in text.lower() for text in pytestTools), (
         f"{label}: no pytest tool output contained {expected!r}; "
@@ -299,16 +299,5 @@ def assertPytestToolEvidence(
     )
 
 
-def assertLastAssistant(context, result, label: str) -> None:
-    assistants = [
-        turn for turn in context.turns
-        if turn.id in result.added_turn_ids and isinstance(turn, Answer)
-    ]
-    assert assistants, (
-        f"{label}: no answer turn; turns={describeEvents(context.turns)}"
-    )
-    value = "".join(turn.content for turn in assistants)
-    assert value == result.text, (
-        f"{label}: answer turns do not match result text; "
-        f"turns={value[:500]!r} result={result.text[:500]!r}"
-    )
+def answerText(result) -> str:
+    return "".join(turn.content for turn in result.turns if isinstance(turn, Answer))

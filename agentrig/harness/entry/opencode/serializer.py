@@ -12,7 +12,7 @@ from uuid import uuid4
 from ...serializer import HarnessContext, HarnessSerializer
 from ....utils.context import (
     Answer, BashToolCall, Compaction, CustomToolCall, EditToolCall, GrepToolCall, GlobToolCall, Prompt,
-    ReadToolCall, Reasoning, ReasoningState, SubagentToolCall, ToolCall,
+    PersistContext, ReadToolCall, Reasoning, ReasoningState, SkillToolCall, SubagentToolCall, ToolCall,
     WebFetchToolCall, WriteToolCall,
 )
 from ....utils.misc import Json, Status
@@ -27,12 +27,11 @@ class OpenCodeContext(HarnessContext):
         self.system = system
         self.workspace = workspace
         self.session_id = document["info"]["id"]
-        self.existing_ids = {item["info"]["id"] for item in document["messages"]}
-        self.consumed = set()
+        self.existing_ids = set() if message_turn_ids is None else set(message_turn_ids)
         self.event_error = False
         self.prompt_id = prompt_id
         self.message_turn_ids = {} if message_turn_ids is None else message_turn_ids
-        self.export_ready = False
+        self.export_ready = message_turn_ids is None and message is None
         self.observed_parts = {}
 
     def readExport(self, document):
@@ -149,8 +148,16 @@ class OpenCodeSerializer(HarnessSerializer):
             tool = "task"
             request = {"subagent_type": turn.agent_type, "description": turn.description, "prompt": turn.prompt}
             output, title = turn.output, turn.description
-            metadata = {"sessionId": turn.task_id}
-            empty_result = not turn.output and turn.task_id is None
+            metadata = {} if turn.session_id is None else {"sessionId": turn.session_id}
+            empty_result = not turn.output and turn.session_id is None
+        elif isinstance(turn, SkillToolCall):
+            tool = "skill"
+            request = {"name": turn.name}
+            output, title = turn.output, f"Loaded skill: {turn.name}"
+            metadata = {"name": turn.name}
+            if turn.directory is not None:
+                metadata["dir"] = str(turn.directory)
+            empty_result = not turn.output and turn.directory is None
         elif isinstance(turn, ReadToolCall):
             tool = "read"
             request = {"filePath": str(turn.path)}
@@ -339,6 +346,13 @@ class OpenCodeSerializer(HarnessSerializer):
                         return None
                     return SubagentToolCall(call_id, status, request["subagent_type"], request["description"],
                                             request["prompt"], output, metadata.get("sessionId"), error)
+                if value["tool"] == "skill" and set(request) == {"name"}:
+                    if (not isinstance(metadata, dict) or metadata.get("name", request["name"]) != request["name"]
+                            or not isinstance(metadata.get("dir", ""), str)
+                            or metadata.get("truncated", False) is not False):
+                        return None
+                    return SkillToolCall(call_id, status, request["name"], output,
+                                         metadata.get("dir"), error)
                 if value["tool"] == "read":
                     if (set(request) - {"filePath", "offset", "limit"}
                             or not isinstance(request.get("filePath"), str) or not request["filePath"]):
@@ -429,6 +443,7 @@ class OpenCodeSerializer(HarnessSerializer):
             "write": {"diagnostics", "filepath", "exists", "truncated"},
             "glob": {"truncated"}, "webfetch": {"truncated"},
             "task": {"parentSessionId", "sessionId", "model", "truncated"},
+            "skill": {"name", "dir", "truncated"},
             "read": {"truncated"}, "edit": {"diff", "diagnostics"},
             "grep": {"matches", "truncated"},
             "bash": {"output", "exit", "truncated"},
@@ -465,8 +480,7 @@ class OpenCodeSerializer(HarnessSerializer):
     def serialize(self, context, workspace):
         context.validate()
         workspace = Path(workspace)
-        system = context.persist.system
-        project = context.persist.project
+        persist = context.persist
         current = context.turns[-1] if context.turns and isinstance(context.turns[-1], Prompt) else None
         history = context.turns[:-1] if current is not None else context.turns
         positions = {turn.id: index for index, turn in enumerate(history)}
@@ -485,14 +499,19 @@ class OpenCodeSerializer(HarnessSerializer):
                 json.dumps({"path": str(path), "content": self._readFile(path, workspace)}, ensure_ascii=False)
                 for path in turn.files
             ]
-            selected = self._resolveSkills(system.skills, workspace, turn.skills)
+            selected = self._resolveSkills(persist.skills, workspace, turn.skills)
             return turn.content + ("\n\nOpenCode context files (JSON):\n" + "\n".join(files) if files else "") + ("\n\nReferenced skills (JSON):\n" + json.dumps(selected, ensure_ascii=False) if selected else "")
 
-        files = [{"path": str(path), "content": self._readFile(path, workspace)}
-                 for path in project.files]
-        skills = self._resolveSkills(system.skills, workspace)
-        guidance = json.dumps({"meta": system.meta, "tools": system.tools, "texts": project.texts,
-                               "files": files, "skills": skills}, ensure_ascii=False)
+        instructions = [entry if isinstance(entry, str) else
+                        {"path": str(entry), "content": self._readFile(entry, workspace)}
+                        for entry in persist.instructions]
+        tools = [{key: value for key, value in tool.toJson().items() if value is not None}
+                 for tool in persist.tools]
+        skills = self._resolveSkills(persist.skills, workspace)
+        guidance = persist.system
+        if instructions or tools or skills:
+            extra = json.dumps({"instructions": instructions, "tools": tools, "skills": skills}, ensure_ascii=False)
+            guidance = f"{guidance}\n\n{extra}" if guidance is not None else extra
         session = "ses_" + uuid4().hex
         now = int(time.time() * 1000)
         document = {"info": {"id": session, "slug": uuid4().hex, "title": "Imported context", "version": "1.19.4", "time": {"created": now, "updated": now}}, "messages": []}
@@ -555,7 +574,7 @@ class OpenCodeSerializer(HarnessSerializer):
                     if turn.state != ReasoningState.FULL or turn.content is None:
                         raise NotImplementedError("OpenCode only supports full reasoning with text")
                     part.update({"type": "reasoning", "text": turn.content, "time": {"start": now}})
-                elif isinstance(turn, (ReadToolCall, WriteToolCall, EditToolCall, GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall, SubagentToolCall)):
+                elif isinstance(turn, (ReadToolCall, WriteToolCall, EditToolCall, GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall, SubagentToolCall, SkillToolCall)):
                     tool, state = self.standardToolState(turn, now)
                     part.update({"type": "tool", "callID": turn.call_id,
                                  "tool": tool, "state": state})
@@ -604,11 +623,18 @@ class OpenCodeSerializer(HarnessSerializer):
                                prompt_id=None if current is None else current.id,
                                message_turn_ids=message_turn_ids)
 
-    def deserialize(self, source):
+    def deserialize(self, actx, hctx):
+        """Apply the supplied span, preserving its verified prefix on error."""
+        source = hctx
         if not isinstance(source, OpenCodeContext):
             raise TypeError("Expected OpenCodeContext")
         if not source.export_ready:
-            return []
+            return None, None
+        persist = None
+        if "persist" in source.document:
+            persist = PersistContext.fromJson(source.document["persist"])
+            actx.persist.merge(persist)
+        start = len(actx.turns)
 
         def messageId(message):
             info = message.get("info") if isinstance(message, dict) else None
@@ -622,7 +648,7 @@ class OpenCodeSerializer(HarnessSerializer):
             if (identifier is None or positions[identifier] != index
                     or not isinstance(message.get("parts"), list)
                     or message["info"].get("role") not in ("user", "assistant")
-                    or message["info"].get("sessionID", source.session_id) != source.session_id):
+                    or message["info"].get("sessionID") != source.session_id):
                 raise ValueError("Invalid OpenCode export message")
             return message
 
@@ -633,8 +659,8 @@ class OpenCodeSerializer(HarnessSerializer):
             checkBoundary(position)
             part_offsets[offset] = position[1] + 1
             if (not isinstance(part, dict) or not isinstance(part.get("id"), str) or not part["id"]
-                    or part["id"] in part_ids or part.get("messageID", identifier) != identifier
-                    or part.get("sessionID", source.session_id) != source.session_id):
+                    or part["id"] in part_ids or part.get("messageID") != identifier
+                    or part.get("sessionID") != source.session_id):
                 raise ValueError("Invalid OpenCode export part linkage")
             part_ids.add(part["id"])
             if part["id"] in observed_part_ids and not source.jsonEqual(
@@ -652,9 +678,6 @@ class OpenCodeSerializer(HarnessSerializer):
             for part in message["parts"]:
                 try:
                     checkPart(message, part)
-                    key = (message["info"]["id"], part["id"])
-                    if key in source.consumed:
-                        continue
                     kind = part.get("type")
                     if kind in ("text", "reasoning"):
                         timing = part.get("time", {})
@@ -675,8 +698,8 @@ class OpenCodeSerializer(HarnessSerializer):
                     if not isinstance(kind, str):
                         raise ValueError("Invalid OpenCode part")
                     if kind in ("text", "reasoning"):
-                        if not isinstance(part.get("text"), str):
-                            raise ValueError("Invalid OpenCode text part")
+                        if part.get("synthetic") or part.get("ignored"):
+                            raise NotImplementedError("Unsupported OpenCode assistant text")
                         turn = (Answer(part["text"]) if kind == "text"
                                 else Reasoning(ReasoningState.FULL, part["text"]))
                     elif kind == "tool":
@@ -684,7 +707,8 @@ class OpenCodeSerializer(HarnessSerializer):
                                 or not isinstance(part.get("tool"), str) or not part["tool"]
                                 or not isinstance(part.get("callID"), str) or not part["callID"]):
                             raise ValueError("Invalid OpenCode tool part")
-                        status = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(state.get("status"))
+                        wire_status = state.get("status")
+                        status = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
                         if status is None:
                             raise ValueError("Invalid OpenCode tool state")
                         error = state.get("error") if status is Status.FAILED else None
@@ -708,7 +732,7 @@ class OpenCodeSerializer(HarnessSerializer):
                         raise NotImplementedError("Unsupported OpenCode part")
                 except (ValueError, TypeError, NotImplementedError):
                     raise
-                yield key, turn
+                yield turn
 
         def continuation(message):
             if message["info"]["role"] != "user":
@@ -725,7 +749,10 @@ class OpenCodeSerializer(HarnessSerializer):
                 raise ValueError("Invalid OpenCode compaction continuation text")
             return text
 
-        messages = source.document["messages"]
+        prefix = source.document.get("prefix", [])
+        if [item["info"]["id"] for item in prefix] != list(source.message_turn_ids):
+            raise ValueError("Invalid OpenCode prefix evidence")
+        messages = [*prefix, *source.document["messages"]]
         positions = {}
         for offset, item in enumerate(messages):
             identifier = messageId(item)
@@ -759,15 +786,16 @@ class OpenCodeSerializer(HarnessSerializer):
             if position >= missing_boundary:
                 raise ValueError("OpenCode export omitted an observed part")
         mapped = dict(source.message_turn_ids)
-        consumed = set(source.consumed)
-        turns = []
         index = len(source.existing_ids)
         part_ids = {part["id"] for message in messages[:index] for part in message["parts"]}
         previous_compaction_end = 0
-        for offset, message in enumerate(messages[:index]):
-            if (message["info"].get("summary") is True or continuation(message) is not None):
-                previous_compaction_end = offset + 1
         expected_parent = None
+        for offset, message in enumerate(messages[:index]):
+            info = message["info"]
+            if info["role"] == "user" and not any(part.get("type") == "compaction" for part in message["parts"]):
+                expected_parent = info["id"]
+            if info.get("summary") is True or continuation(message) is not None:
+                previous_compaction_end = offset + 1
         if source.prompt_id is not None:
             if index == len(messages):
                 raise EOFError("OpenCode export omitted the current prompt")
@@ -795,7 +823,18 @@ class OpenCodeSerializer(HarnessSerializer):
                 if not any(part.get("type") == "compaction" for part in parts):
                     if continuation(message) is not None:
                         raise ValueError("OpenCode continuation has no adjacent summary")
-                    raise NotImplementedError("Unsupported additional OpenCode user message")
+                    if (source.prompt_id is not None or len(parts) != 1
+                            or parts[0].get("type") != "text" or parts[0].get("synthetic")
+                            or parts[0].get("ignored") or parts[0].get("metadata")
+                            or info.get("system") is not None or info.get("tools")):
+                        raise NotImplementedError("Unsupported OpenCode user message")
+                    text = parts[0].get("text")
+                    if not isinstance(text, str):
+                        raise ValueError("Invalid OpenCode user text")
+                    turn = Prompt(text)
+                    actx.turns.append(turn)
+                    mapped[identifier] = [turn.id]
+                    return index + 1, identifier, previous_compaction_end
                 if len(parts) != 1:
                     raise NotImplementedError("Unsupported OpenCode compaction marker parts")
                 marker = parts[0]
@@ -864,37 +903,26 @@ class OpenCodeSerializer(HarnessSerializer):
                     checkBoundary((end, len(following["parts"])))
                     expected_parent = following["info"]["id"]
                     end += 1
-                key = (identifier, marker["id"])
-                if key not in consumed:
-                    turn = Compaction(text, boundary, followup)
-                    turns.append(turn)
-                    for item in messages[index:end]:
-                        mapped[item["info"]["id"]] = [turn.id]
-                    consumed.add(key)
+                turn = Compaction(text, boundary, followup)
+                actx.turns.append(turn)
+                for item in messages[index:end]:
+                    mapped[item["info"]["id"]] = [turn.id]
                 return end, expected_parent, end
             if info.get("summary") is True:
                 raise ValueError("OpenCode summary has no adjacent compaction marker")
-            if source.prompt_id is not None:
-                if info.get("parentID") != expected_parent:
-                    raise ValueError("OpenCode assistant has an invalid user parent")
-            for key, turn in ordinary(message):
-                consumed.add(key)
+            if expected_parent is None or info.get("parentID") != expected_parent:
+                raise ValueError("OpenCode assistant has an invalid user parent")
+            for turn in ordinary(message):
                 if turn is not None:
-                    mapped[identifier] = [*mapped.get(identifier, ()), turn.id]
-                    turns.append(turn)
+                    mapped.setdefault(identifier, []).append(turn.id)
+                    actx.turns.append(turn)
             checkBoundary((index, len(parts)))
             return index + 1, expected_parent, previous_compaction_end
 
-        try:
-            while index < len(messages):
-                index, expected_parent, previous_compaction_end = parse(index, expected_parent, previous_compaction_end)
-            checkBoundary((index, 0))
-        except (ValueError, TypeError, NotImplementedError, EOFError):
-            if not turns:
-                raise
-        source.message_turn_ids = mapped
-        source.consumed = consumed
-        return turns
+        while index < len(messages):
+            index, expected_parent, previous_compaction_end = parse(index, expected_parent, previous_compaction_end)
+        checkBoundary((index, 0))
+        return persist, actx.turns[start:] or None
 
     def tokenUsage(self, context, unit):
         return None

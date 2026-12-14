@@ -71,7 +71,9 @@ def test_fetch_returns_shared_mutable_record():
         ReportTool.fetch(result)
     with pytest.raises(TypeError):
         ReportTool.fetch({"report": record})
-    result.setCliTools({"report": record, "other": other})
+    with result._condition:
+        result.clits.update(report=record, other=other)
+        result._condition.notify_all()
     assert ReportTool.fetch(result) is record
     assert ReportTool().fetch(result) is record
     record.calls = 1

@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from ...base import Harness, HarnessFactory, RequiredPath
 from ....utils.config import ApiFormat, ModelSpec
-from ....utils.context import Answer
+from ....utils.context import AgentContext
 from ....utils.misc import Json, Status
 from .serializer import OpenCodeContext, OpenCodeSerializer
 
@@ -27,13 +27,95 @@ class OpenCodeHarness(Harness):
     """Import a fresh session, run it, and export the resulting history."""
 
     def _run(self, execution, context, result, on_turn=None):
-        def emit():
-            while turns := self.serializer.deserialize(context):
-                for turn in turns:
-                    if isinstance(turn, Answer):
-                        result.appendText(turn.content)
-                    if on_turn is not None:
-                        on_turn(turn)
+        def finalStatus(messages):
+            assistants = [item["info"] for item in messages if isinstance(item, dict)
+                          and isinstance(item.get("info"), dict) and item["info"].get("role") == "assistant"]
+            errors = [info["error"] for info in assistants if info.get("error") is not None]
+            if errors:
+                if all(isinstance(error, dict) and error.get("name") == "MessageAbortedError" for error in errors):
+                    return Status.CANCELLED
+                return Status.FAILED
+            final = messages[-1].get("info") if messages and isinstance(messages[-1], dict) else None
+            if not isinstance(final, dict):
+                return None
+            if (final.get("role") == "assistant" and final.get("summary") is not True
+                    and final.get("finish") == "stop"):
+                return Status.SUCCEEDED
+            return None
+
+        def recoverChildren(messages, cleanup):
+            pending = [(context.session_id, messages, context.observed_parts)]
+            attempted = {context.session_id}
+            while pending:
+                parent, messages, observed = pending.pop()
+                users = set()
+                for item in messages:
+                    if not isinstance(item, dict) or not isinstance(info := item.get("info"), dict):
+                        continue
+                    owner = info.get("id")
+                    if info.get("sessionID") != parent or not isinstance(owner, str) or not owner:
+                        continue
+                    if info.get("role") == "user":
+                        users.add(owner)
+                        continue
+                    if (info.get("role") != "assistant" or info.get("summary") is True
+                            or not isinstance(info.get("parentID"), str) or info["parentID"] not in users
+                            or not isinstance(parts := item.get("parts"), list)):
+                        continue
+                    for part in parts:
+                        if (not isinstance(part, dict) or part.get("type") != "tool" or part.get("tool") != "task"
+                                or part.get("messageID") != owner or part.get("sessionID") != parent
+                                or not isinstance(part_id := part.get("id"), str) or not part_id
+                                or not isinstance(part.get("callID"), str) or not part["callID"]
+                                or not isinstance(state := part.get("state"), dict)
+                                or state.get("status") not in ("running", "completed", "error")
+                                or not isinstance(request := state.get("input"), dict)
+                                or any(not isinstance(request.get(key), str)
+                                       for key in ("subagent_type", "description", "prompt"))
+                                or not isinstance(metadata := state.get("metadata"), dict)
+                                or metadata.get("parentSessionId", parent) != parent):
+                            continue
+                        witness = observed.get((owner, part_id))
+                        if witness is not None and not context.jsonEqual(witness, part):
+                            continue
+                        child = metadata.get("sessionId")
+                        if not isinstance(child, str) or not re.fullmatch(r"ses_[A-Za-z0-9]+", child) or child in attempted:
+                            continue
+                        attempted.add(child)
+                        response = execution.execute([program, "export", child], timeout=30, env=env, **cleanup)
+                        if response.status.base() is Status.CANCELLED:
+                            return
+                        if response.status is not Status.SUCCEEDED:
+                            continue
+                        try:
+                            document = Json.loads(response.stdout)
+                            if (not isinstance(document, dict) or not isinstance(header := document.get("info"), dict)
+                                    or header.get("id") != child or header.get("parentID") != parent
+                                    or not isinstance(child_messages := document.get("messages"), list)):
+                                continue
+                            fragment = OpenCodeContext(document, None, None, context.workspace)
+                            target = AgentContext()
+                            status = finalStatus(child_messages)
+                            try:
+                                self.serializer.deserialize(target, fragment)
+                            except EOFError:
+                                if status not in (Status.FAILED, Status.CANCELLED):
+                                    status = None
+                            except NotImplementedError:
+                                if status not in (Status.FAILED, Status.CANCELLED):
+                                    status = Status.UNSUPPORTED
+                            except (ValueError, TypeError):
+                                status = Status.FAILED
+                            target.validate()
+                        except (ValueError, TypeError):
+                            continue
+                        if target.turns:
+                            result.subagent_ctxs[child] = target
+                            result._publish(Status.RUNNING, child)
+                            result._publish(Status.UPDATED, child)
+                            if status is not None:
+                                result._publish(status, child)
+                        pending.append((child, child_messages, {}))
 
         model = self.cfg.provider.model
         options = self.cfg.harness.options
@@ -43,7 +125,7 @@ class OpenCodeHarness(Harness):
         environment = self.cfg.env.getEnv()
         executable = OpenCodeHarnessFactory.executable(environment)
         if executable is None:
-            return result.markFailed("OpenCode executable is unavailable")
+            return Status.FAILED
         program = str(executable)
         for message in context.document["messages"]:
             info = message["info"]
@@ -93,34 +175,34 @@ class OpenCodeHarness(Harness):
             permissions["question"] = "deny"
             overlay["permission"] = permissions
             overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
-            if options.get("promptMode", "append") == "replace":
+            if options.get("promptMode") == "replace" and context.system is not None:
                 overlay.setdefault("agent", {}).setdefault(agent, {}).update(
                     {"mode": "primary", "prompt": context.system},
                 )
         except (ValueError, TypeError, AttributeError):
-            return result.markFailed("Invalid OpenCode configuration overlay")
+            return Status.FAILED
         cache_root = (self.cfg.env.home_cache / "opencode").absolute()
         private_cache = self.cfg.env.mode == "sandbox"
         if private_cache:
             caches = [path for path in self.cfg.env.owned_paths
                       if path.parent.name == "opencode" and path.name.startswith("agent-")]
             if len(caches) != 1:
-                return result.markFailed("OpenCode sandbox requires one private cache grant")
+                return Status.FAILED
             cache = caches[0]
         else:
             cache = cache_root
         run_dir = None
         try:
             if any(path.is_symlink() for path in (cache, *cache.parents)):
-                return result.markFailed("OpenCode cache requires a non-symlink directory")
+                return Status.FAILED
             if private_cache and not cache.exists():
                 cache.mkdir(parents=True, mode=0o700)
             elif not private_cache:
                 cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             if any(path.is_symlink() for path in (cache, *cache.parents)) or not cache.is_dir():
-                return result.markFailed("OpenCode cache requires a non-symlink directory")
+                return Status.FAILED
             if private_cache and any(cache.iterdir()):
-                return result.markFailed("OpenCode private cache contains stale run data")
+                return Status.FAILED
             run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=cache))
             env = {"OPENCODE_DISABLE_PRUNE": "1"}
             if private_cache:
@@ -152,14 +234,14 @@ class OpenCodeHarness(Harness):
                         pattern = home + pattern[len(prefix):]
                     rules.append({"permission": tool, "pattern": pattern, "action": action})
             context.document["info"]["permission"] = rules
-            if options.get("promptMode", "append") == "append":
+            if options.get("promptMode", "append") == "append" and context.system is not None:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
                                                  prefix="opencode-guidance-", delete=False) as stream:
                     guidance_file = Path(stream.name)
                     stream.write(context.system)
                 instructions = overlay.setdefault("instructions", [])
                 if not isinstance(instructions, list) or any(not isinstance(item, str) for item in instructions):
-                    return result.markFailed("Invalid OpenCode instructions")
+                    return Status.FAILED
                 instructions.append(str(guidance_file))
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay, ensure_ascii=False)
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
@@ -170,27 +252,20 @@ class OpenCodeHarness(Harness):
             probe = execution.execute([program, "--version"], timeout=10, env=env)
             match = OpenCodeHarnessFactory.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
             if probe.status is Status.CANCELLED:
-                return result.markCancelled()
+                return Status.CANCELLED
             if probe.status is Status.TIMEOUT:
-                return result.markFailed("OpenCode version probe timed out after 10 seconds")
-            if probe.status is Status.FAILED and probe.error is None:
-                return result.markFailed(f"OpenCode version probe exited with code {probe.returncode}")
-            if probe.status is not Status.SUCCEEDED:
-                return result.markFailed("OpenCode version probe failed")
-            if match is None:
-                return result.markFailed("OpenCode version probe returned an unrecognized version (requires >= 1.19.4)")
-            if tuple(map(int, match.groups())) < (1, 19, 4):
-                detected = ".".join(match.groups())
-                return result.markFailed(f"Incompatible OpenCode version {detected} (requires >= 1.19.4)")
+                return Status.TIMEOUT
+            if probe.status is not Status.SUCCEEDED or match is None or tuple(map(int, match.groups())) < (1, 19, 4):
+                return Status.FAILED
             imported = execution.execute([program, "import", str(filename)], timeout=30, env=env)
-            if imported.status is Status.CANCELLED:
-                return result.markCancelled()
+            if imported.status in (Status.CANCELLED, Status.TIMEOUT):
+                return imported.status
             if (imported.status is not Status.SUCCEEDED
                     or imported.stdout.strip() != f"Imported session: {context.session_id}"):
-                return result.markFailed("OpenCode session import failed")
+                return Status.FAILED
             command = [program, "run", "--format", "json", "--thinking", "--auto", "--dir",
                        str(context.workspace), "--session", context.session_id]
-            if "agent" in options or options.get("promptMode") == "replace":
+            if "agent" in options or (options.get("promptMode") == "replace" and context.system is not None):
                 command.extend(["--agent", agent])
             if model:
                 command.extend(["--model", f"{model.provider}/{model.name}"])
@@ -207,41 +282,45 @@ class OpenCodeHarness(Harness):
             run = execution.execute(command, stdin=context.message or "", env=env, on_stdout=receive)
             cancelled = run.status is Status.CANCELLED or execution.cancellationRequested()
             failed = context.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
-            cleanup = {"cleanup": True} if run.status is Status.CANCELLED else {}
+            cleanup = {"cleanup": True} if cancelled else {}
             exported = execution.execute([program, "export", context.session_id], timeout=30, env=env, **cleanup)
             cancelled = cancelled or exported.status is Status.CANCELLED or execution.cancellationRequested()
             if exported.status is not Status.SUCCEEDED:
                 if cancelled and not failed:
-                    return result.markCancelled()
-                return result.markFailed("OpenCode session export failed")
+                    return Status.CANCELLED
+                return Status.TIMEOUT if not failed and exported.status is Status.TIMEOUT else Status.FAILED
             try:
                 context.readExport(Json.loads(exported.stdout))
-                messages = [info for item in context.document["messages"] if isinstance(item, dict)
-                            and isinstance(info := item.get("info"), dict)
-                            and info.get("role") == "assistant" and isinstance(info.get("id"), str)
-                            and info["id"] not in context.existing_ids]
-                for info in messages:
-                    error = info.get("error")
-                    if error is not None and not (cancelled and isinstance(error, dict)
-                                                   and error.get("name") == "MessageAbortedError"):
-                        failed = True
-                emit()
-            except (NotImplementedError, EOFError, ValueError, TypeError) as error:
-                if failed:
-                    return result.markFailed(str(error))
-                if cancelled and isinstance(error, (EOFError, NotImplementedError)):
-                    return result.markCancelled()
-                if isinstance(error, NotImplementedError):
-                    return result.markUnsupported(str(error))
-                return result.markFailed(str(error))
+            except (ValueError, TypeError):
+                return Status.FAILED
+
+            # The imported messages are reference evidence, outside the supplied span.
+            prefix_size = len(context.existing_ids)
+            messages = context.document["messages"][prefix_size:]
+            context.document = {"info": context.document["info"], "messages": messages,
+                                "prefix": context.document["messages"][:prefix_size]}
+            translated = AgentContext()
+            terminal = finalStatus(messages)
+            failed = failed or terminal is Status.FAILED or (terminal is Status.CANCELLED and not cancelled)
+            try:
+                self.serializer.deserialize(translated, context)
+            except (ValueError, TypeError):
+                terminal = Status.FAILED
+            except EOFError:
+                terminal = Status.CANCELLED if cancelled else Status.FAILED
+            except NotImplementedError:
+                terminal = Status.CANCELLED if cancelled else Status.UNSUPPORTED
+            if on_turn is not None:
+                for turn in translated.turns:
+                    on_turn(turn)
+            recoverChildren(messages, cleanup)
             if failed:
-                return result.markFailed("OpenCode run or session did not finish successfully")
+                return Status.FAILED
+            if terminal in (Status.FAILED, Status.UNSUPPORTED):
+                return terminal
             if cancelled or execution.cancellationRequested():
-                return result.markCancelled()
-            final = messages[-1] if messages else {}
-            if final.get("summary") or final.get("finish") != "stop":
-                return result.markFailed("OpenCode run or session did not finish successfully")
-            return result.markSucceeded()
+                return Status.CANCELLED
+            return terminal if terminal is not None else Status.FAILED
         finally:
             if run_dir is not None:
                 try:

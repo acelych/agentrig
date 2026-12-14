@@ -56,7 +56,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 | 字段 | 含义与读取方式 |
 | --- | --- |
-| `status` | 本轮状态。必要收尾完成后才向结果读者发布主终态；届时可安全复用 Agent 和上下文。 |
+| `status` | 本轮状态。必要收尾结束、运行占用释放后发布主终态。清理失败时上下文仍可复用，原 Agent 只允许重试关闭。 |
 | `turns` | 本轮写入主上下文的同一批对象，包含真正落入历史的输入 Prompt。`getTurnsIter()` 按序交付，收尾后读完剩余记录即结束。后续运行不扩展旧列表，编辑共享对象仍可见。 |
 | `subagent_ctxs` | 本轮取得的所有层级子上下文，以产品 session ID 扁平索引。先登记再发布子会话事件。`getTurnsIter(session_id)` 读取对应上下文的记录；不把子记录加入父历史。 |
 | `clits` | 已启动工具名称到本轮 `CliToolResult` 的字典。`getClitsIter(clits_name)` 读取接受的 JSON 值（包括 null），不重复验证或复制。 |
@@ -83,6 +83,8 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ### 3.2 Harness 通信契约
 
+`Harness.run` 与 `_run` 接收共享结果，返回产品本次执行的 `Status`。只有 Agent 在完成工具回收并释放占用后才发布主终态。`Agent._candidate` 为调用准备候选输入，确保 CLI 技能注入不污染原上下文。
+
 `Harness.run` 固定串联校验、输入投影、委托 `_run` 和合法终态检查。具体产品在取得产品上下文后装配默认指导、工具和技能，负责选取完整输入或本次增量。`on_turn` 传递已译出的同一对象，不建立平行事件类。选择何时能提供可信输出是产品职责，不能用未核验的片段冒充已完成交互。
 
 `serialize(context, workspace)` 只做输入投影。`deserialize(actx, hctx) -> tuple[PersistContext | None, list[TurnContext] | None]` 把给定片段转换并合入目标，返回本次提供的常驻内容与新增 turn 引用，缺项为 `None`。没有 persist 不改变原值；提供基础提示词时整体替换，追加指导和声明按序合入，技能按名合入。完整会话用空目标，增量更新由 Harness 只给本次片段。两方向都不注入默认值，不记消费游标，不对重复提交做历史去重；仍校验身份、顺序及引用。共享投影用于 `tokenUsage`；无法准确计量返回 `None`。
@@ -96,6 +98,8 @@ with Agent(AgentConfigBuilder.default()) as agent:
 工厂按 `agentrig.harness.__all__` 与唯一 `name` 解析。校验模型、effort、配置、权限与安装；无法落实的要求明确拒绝。Factory 不进入运行配置。运行态只通过同一 `cfg` 取得配置和资源。构建时仅 sandbox 执行路径发现，`owned=True` 仅用于本实例在 cache 内独占创建、回收的精确可写目录。host 不提供隔离。
 
 ### 3.2.2 CliTool 工具通道与结构化反馈契约
+
+轮次由 `start` 返回的对象标识。Agent 只对本轮未能回收的服务保留 `_pending_cleanup`，关闭时只重试自己仍持有责任的轮次，不能中止借用同一工具的其他 Agent。工具声明由 `ToolDesc._copyJson` 校验并隔离嵌套 JSON，避免外部编辑输入字典改变已经建立的声明。
 
 `Agent(builder, cli_tools=...)` 只借用已授权的工具，拒绝重名或缺少命令权限。运行期注入保留技能与 IPC 环境，不污染原蓝图或常驻技能。每个实例同一时间只服务一轮。`start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
 

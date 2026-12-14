@@ -6,12 +6,11 @@ import json
 
 import pytest
 
-from agentrig import Compaction, Json
-from agentrig.utils.context import (
-    AgentContext, Answer, BashToolCall, CustomToolCall, EditToolCall,
-    GrepToolCall, PersistContext, ProjectContext, Prompt, ReadToolCall,
-    Reasoning, ReasoningState, Status, SystemContext, TurnContext,
-    WriteToolCall, GlobToolCall, WebFetchToolCall, SubagentToolCall,
+from agentrig import (
+    AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, CustomToolDesc,
+    EditToolCall, GlobToolCall, GrepToolCall, Json, PersistContext, Prompt, ReadToolCall,
+    Reasoning, ReasoningState, SkillToolCall, Status, SubagentToolCall, ToolDesc,
+    TurnContext, WebFetchToolCall, WriteToolCall,
 )
 
 pytestmark = pytest.mark.unit
@@ -19,8 +18,8 @@ pytestmark = pytest.mark.unit
 
 def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
     context = AgentContext(persist=PersistContext(
-        SystemContext("meta", "tools", {"skill": ("cue", "~/skill")}),
-        ProjectContext(["project"], ["../project.md"]),
+        system="meta", instructions=["project", Path("../project.md")],
+        skills={"skill": ("cue", Path("~/skill"))},
     ))
     context.turns.extend([
         Prompt.fromInput(("work", ["./input.md"], ["skill"])),
@@ -39,7 +38,8 @@ def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
     document = Json.loads(json.dumps(context.toJson()))
     restored = AgentContext.fromJson(document)
     assert restored.toJson() == document
-    assert restored.persist.system.skills["skill"][1] == Path("~/skill")
+    assert restored.persist.instructions == ["project", Path("../project.md")]
+    assert restored.persist.skills == {"skill": ("cue", Path("~/skill"))}
     assert restored.turns[0].skills == ["skill"]
     assert restored.turns[-3].matches == (Path("a.py"),)
     assert restored.turns[4].call_id == restored.turns[5].call_id
@@ -49,7 +49,16 @@ def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
 
 
 def test_defaults_and_prompt_input():
-    assert ProjectContext().files == []
+    first = AgentContext()
+    second = AgentContext()
+    first.persist.system = "guide"
+    first.persist.instructions.append("note")
+    first.persist.tools.append(ToolDesc(name="read"))
+    first.persist.skills["lookup"] = ("cue", "body")
+    assert second.persist.system is None
+    assert second.persist.instructions == []
+    assert second.persist.tools == []
+    assert second.persist.skills == {}
     prompt = Prompt.fromInput("hello")
     assert Prompt.fromInput(prompt) is prompt
     assert Prompt.fromInput(("hello", ["~/file"])).files == [Path("~/file")]
@@ -58,10 +67,36 @@ def test_defaults_and_prompt_input():
             Prompt.fromInput(invalid)
 
 
+def test_persist_merge_updates_existing_context_in_order():
+    base_tool = ToolDesc(name="read")
+    extra_tool = CustomToolDesc("product", {"namespace": "workspace"}, name="read")
+    context = AgentContext(persist=PersistContext(
+        "original", ["first"], [base_tool], {"local": ("keep", "body"), "shared": ("old", "body")},
+    ))
+    persist = context.persist
+    source = PersistContext(
+        instructions=[Path("guide.md"), "last"], tools=[extra_tool],
+        skills={"shared": ("new", Path("skills/shared")), "other": ("cue", "body")},
+    )
+    persist.merge(source)
+    assert context.persist.system == "original"
+    assert context.persist.instructions == ["first", Path("guide.md"), "last"]
+    assert context.persist.tools == [base_tool, extra_tool]
+    assert context.persist.skills == {
+        "local": ("keep", "body"), "shared": ("new", Path("skills/shared")), "other": ("cue", "body"),
+    }
+    assert source.instructions == [Path("guide.md"), "last"]
+    persist.merge(PersistContext(system=""))
+    assert context.persist.system == ""
+
+
 def test_strict_documents_and_mutable_list_validation():
     context = AgentContext(turns=[Prompt("one")])
     document = context.toJson()
-    document["persist"]["system"]["extra"] = 1
+    document["persist"]["instructions"] = [{"path": "a.md", "extra": 1}]
+    with pytest.raises(ValueError):
+        AgentContext.fromJson(document)
+    document["persist"] = {"system": {"meta": "old", "tools": "", "skills": {}}, "project": {}}
     with pytest.raises(ValueError):
         AgentContext.fromJson(document)
     document = context.toJson()
@@ -135,6 +170,30 @@ def test_tool_validation_and_json_values():
         CustomToolCall("id", Status.SUCCEEDED, "native", "x", {"bad": object()}, {})
     with pytest.raises(ValueError):
         ReadToolCall("id", Status.SUCCEEDED, "a", "", False, error="bad")
+    with pytest.raises(ValueError):
+        ToolDesc(strict=1)
+    with pytest.raises(ValueError):
+        ToolDesc(parameters={"default": float("nan")})
+    with pytest.raises(ValueError):
+        CustomToolDesc("", {})
+    with pytest.raises(ValueError):
+        CustomToolDesc("product", {"bad": object()})
+
+
+def test_subagent_document_uses_session_id_and_skill_can_omit_directory():
+    delegation = SubagentToolCall("delegate", Status.SUCCEEDED, "worker", "desc", "task")
+    document = delegation.toJson()
+    assert TurnContext.fromJson(document).session_id is None
+    document["task_id"] = document.pop("session_id")
+    with pytest.raises(ValueError):
+        TurnContext.fromJson(document)
+
+    skill = SkillToolCall("load", Status.FAILED, "lookup", "", error="not available")
+    restored = TurnContext.fromJson(skill.toJson())
+    assert isinstance(restored, SkillToolCall)
+    assert restored.directory is None
+    assert restored.status is Status.FAILED
+    assert restored.error == skill.error
 
 
 @pytest.mark.parametrize("status,wire_value", [
@@ -147,7 +206,7 @@ def test_tool_status_json_round_trip(status, wire_value):
     document = tool.toJson()
     assert document["status"] == wire_value
     assert TurnContext.fromJson(document).status is status
-    for invalid in (status.value, False, "pending", "running"):
+    for invalid in (status.value, False, "pending", "running", "updated"):
         with pytest.raises(ValueError):
             TurnContext.fromJson({**document, "status": invalid})
 
@@ -156,7 +215,7 @@ def test_tool_status_requires_terminal_status_member():
     for invalid in (0, False, "succeeded"):
         with pytest.raises(TypeError):
             ReadToolCall("read", invalid, "a", "", False)
-    for invalid in (Status.PENDING, Status.RUNNING):
+    for invalid in (Status.PENDING, Status.RUNNING, Status.UPDATED):
         with pytest.raises(ValueError):
             ReadToolCall("read", invalid, "a", "", False)
 
@@ -181,8 +240,9 @@ def test_context_public_lock_present_and_excluded_from_json():
 def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
     context = AgentContext(
         persist=PersistContext(
-            SystemContext("meta", "tools", {"skill": ("cue", "~/skill")}),
-            ProjectContext(["project"], ["AGENTS.md"]),
+            system="meta", instructions=["project", Path("AGENTS.md")],
+            tools=[CustomToolDesc("native", {"extra": {"items": [1]}}, parameters={"type": "object"})],
+            skills={"skill": ("cue", Path("~/skill"))},
         ),
         turns=[
             Prompt.fromInput(("work", ["./input.md"], ["skill"])),
@@ -203,21 +263,23 @@ def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
     assert forked.lock.acquire(blocking=False)
     forked.lock.release()
 
-    forked.persist.system.meta = "changed"
-    forked.persist.system.skills["skill"] = ("other", Path("~/other"))
-    forked.persist.system.skills["extra"] = ("new", Path("~/new"))
-    forked.persist.project.texts.append("branch note")
-    forked.persist.project.files.append(Path("EXTRA.md"))
+    forked.persist.system = "changed"
+    forked.persist.skills["skill"] = ("other", Path("~/other"))
+    forked.persist.skills["extra"] = ("new", Path("~/new"))
+    forked.persist.instructions.extend(["branch note", Path("EXTRA.md")])
+    forked.persist.tools[0].custom["extra"]["items"].append(2)
+    forked.persist.tools[0].parameters["type"] = "array"
     forked.turns[0].files.append(Path("extra.txt"))
     forked.turns[0].skills.append("extra")
     forked.turns[1].matches[0]["line"] = 99
     forked.turns[2].request["nested"].append(2)
     forked.turns.append(Answer("branch"))
 
-    assert context.persist.system.meta == "meta"
-    assert context.persist.system.skills == {"skill": ("cue", Path("~/skill"))}
-    assert context.persist.project.texts == ["project"]
-    assert context.persist.project.files == [Path("AGENTS.md")]
+    assert context.persist.system == "meta"
+    assert context.persist.skills == {"skill": ("cue", Path("~/skill"))}
+    assert context.persist.instructions == ["project", Path("AGENTS.md")]
+    assert context.persist.tools[0].custom == {"extra": {"items": [1]}}
+    assert context.persist.tools[0].parameters == {"type": "object"}
     assert len(context.turns) == 4
     assert context.turns[0].files == [Path("./input.md")]
     assert context.turns[0].skills == ["skill"]
@@ -251,7 +313,7 @@ def test_context_fork_rejects_locked_and_releases_lock_on_validation_error():
 
 def test_context_copy_and_deepcopy_delegate_to_fork():
     context = AgentContext(
-        persist=PersistContext(SystemContext("meta"), ProjectContext(["note"], ["AGENTS.md"])),
+        persist=PersistContext(system="meta", instructions=["note", Path("AGENTS.md")]),
         turns=[Prompt("hello")],
     )
     shallow = copy.copy(context)
@@ -261,10 +323,10 @@ def test_context_copy_and_deepcopy_delegate_to_fork():
         assert cloned.id != context.id
         assert cloned.revision == 0
         assert cloned.lock is not context.lock
-        cloned.persist.project.texts.append("branch")
+        cloned.persist.instructions.append("branch")
         cloned.turns.append(Answer("reply"))
 
-    assert context.persist.project.texts == ["note"]
+    assert context.persist.instructions == ["note", Path("AGENTS.md")]
     assert len(context.turns) == 1
 
     pair = copy.deepcopy([context, context])

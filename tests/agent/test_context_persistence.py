@@ -1,10 +1,14 @@
 """Context persistence directory selection and validation."""
 import re
 import stat
+from pathlib import Path
 
 import pytest
 
-from agentrig import AgentContext, Answer, Compaction, EnvConfigBuilder, Json, Prompt
+from agentrig import (
+    AgentContext, Answer, Compaction, CustomToolDesc, EnvConfigBuilder, Json, PersistContext, Prompt,
+    SkillToolCall, Status, SubagentToolCall, ToolDesc,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -87,6 +91,59 @@ def test_failed_context_write_does_not_advance_revision(tmp_path, monkeypatch):
     assert [turn.content for turn in AgentContext.load(context.id, tmp_path).turns] == ["saved"]
     context.save(tmp_path)
     assert context.revision == 2
+
+
+def test_context_file_preserves_materials_declarations_and_tool_results(tmp_path):
+    material = "skills/lookup"
+    schema = {"type": "object", "properties": {"key": {"enum": [1, False, None]}}}
+    custom = {"namespace": "project", "grammar": {"tokens": ["lookup", " "]}}
+    context = AgentContext(
+        persist=PersistContext(
+            system="guide", instructions=[material, Path(material), "tail"],
+            tools=[ToolDesc(name="lookup", parameters=schema, strict=False),
+                   CustomToolDesc("product", custom, name="lookup", defer_loading=False)],
+            skills={"lookup": ("find", Path(material)), "inline": ("read", material)},
+        ),
+        turns=[Prompt("look up a key", skills=["lookup"]),
+               SkillToolCall("load", Status.SUCCEEDED, "lookup", "loaded body", directory=material),
+               SubagentToolCall("delegate", Status.SUCCEEDED, "worker", "lookup", "find key", "found key",
+                                session_id="child-session")],
+    )
+    context.save(tmp_path)
+
+    document = Json.readFile(tmp_path / f"{context.id}.json")
+    assert document["persist"] == {
+        "system": "guide", "instructions": [material, {"path": material}, "tail"],
+        "tools": [
+            {"name": "lookup", "description": None, "parameters": schema, "strict": False, "defer_loading": None},
+            {"name": "lookup", "description": None, "parameters": None, "strict": None, "defer_loading": False,
+             "harness": "product", "custom": custom},
+        ],
+        "skills": {"lookup": ["find", {"path": material}], "inline": ["read", material]},
+    }
+    assert document["turns"][1]["type"] == "skill"
+    assert document["turns"][1]["directory"] == material
+    assert document["turns"][2]["session_id"] == "child-session"
+
+    restored = AgentContext.load(context.id, tmp_path)
+    assert restored.persist.instructions == [material, Path(material), "tail"]
+    assert restored.persist.skills == {"lookup": ("find", Path(material)), "inline": ("read", material)}
+    standard, extended = restored.persist.tools
+    assert type(standard) is ToolDesc
+    assert standard.parameters == schema and standard.strict is False and standard.defer_loading is None
+    assert isinstance(extended, CustomToolDesc)
+    assert extended.harness == "product" and extended.custom == custom and extended.defer_loading is False
+    prompt, skill, delegation = restored.turns
+    assert prompt.skills == ["lookup"]
+    assert isinstance(skill, SkillToolCall)
+    assert (skill.call_id, skill.status, skill.name, skill.directory, skill.output) == (
+        "load", Status.SUCCEEDED, "lookup", Path(material), "loaded body",
+    )
+    assert isinstance(delegation, SubagentToolCall)
+    assert (delegation.call_id, delegation.session_id, delegation.prompt, delegation.output) == (
+        "delegate", "child-session", "find key", "found key",
+    )
+    assert AgentContext.listContexts(tmp_path) == [context.id]
 
 
 def test_compaction_history_survives_save_load_and_fork(tmp_path):

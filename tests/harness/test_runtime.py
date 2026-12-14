@@ -26,9 +26,9 @@ class ProductSerializer(HarnessSerializer):
     def serialize(self, context, workspace):
         return ProductContext(workspace)
 
-    def deserialize(self, source):
-        turns, source.added = source.added, []
-        return turns
+    def deserialize(self, target, source):
+        target.turns.extend(source.added)
+        return None, source.added or None
 
     def tokenUsage(self, context, unit):
         assert isinstance(context, ProductContext)
@@ -43,16 +43,13 @@ class ProductHarness(Harness):
 
     def _run(self, execution, context, result, on_turn=None):
         try:
-            self.action(execution, context, result)
+            status = self.action(execution, context, result)
         finally:
-            try:
-                for turn in self.serializer.deserialize(context):
-                    if on_turn is not None:
-                        on_turn(turn)
-            except NotImplementedError as error:
-                if result.status not in (Status.FAILED, Status.CANCELLED):
-                    result.markFailed(str(error) or type(error).__name__)
-        return result
+            _, turns = self.serializer.deserialize(AgentContext(), context)
+            if on_turn is not None:
+                for turn in turns or ():
+                    on_turn(turn)
+        return status
 
 
 @pytest.fixture
@@ -65,32 +62,32 @@ def setup(tmp_path):
     return cfg, Execution(cfg), AgentContext()
 
 
-@pytest.mark.parametrize("status", [Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.UNSUPPORTED])
+@pytest.mark.parametrize("status", [
+    Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED,
+])
 def test_shared_result_and_deserialize_all_terminal_states(setup, status):
     cfg, execution, context = setup
+    answer = Answer("partial")
+    shared = AgentResult()
+
     def action(execution, product, result):
+        assert result is shared
         assert product.workspace == cfg.env.workspace
-        product.added.append(Answer("partial"))
-        result.appendText("output")
-        if status is Status.FAILED:
-            result.markFailed("failure")
-        elif status is Status.UNSUPPORTED:
-            result.markUnsupported("unsupported")
-        else:
-            getattr(result, "mark" + status.name.capitalize())()
+        product.added.append(answer)
+        return status
     harness = ProductHarness(cfg, action)
-    result = AgentResult()
     turns = []
-    assert harness.run(execution, context, result, on_turn=turns.append) is result
-    assert result.status == status and result.text == "output"
-    assert turns[0].content == "partial" and context.turns == []
+    assert harness.run(execution, context, shared, on_turn=turns.append) is status
+    assert shared.status is Status.PENDING and shared.events == []
+    emitted, = turns
+    assert emitted is answer and context.turns == []
     assert harness.state is HarnessState.READY
 
 
 @pytest.mark.parametrize("error,status,propagates", [
     (ValueError("boom"), Status.FAILED, False),
     (KeyboardInterrupt(), Status.CANCELLED, False),
-    (SystemExit("stop"), Status.FAILED, True),
+    (SystemExit("stop"), None, True),
 ])
 def test_exception_restores_new_turns(setup, error, status, propagates):
     cfg, execution, context = setup
@@ -104,16 +101,20 @@ def test_exception_restores_new_turns(setup, error, status, propagates):
         with pytest.raises(SystemExit):
             harness.run(execution, context, result, on_turn=turns.append)
     else:
-        harness.run(execution, context, result, on_turn=turns.append)
-    assert result.status == status
+        assert harness.run(execution, context, result, on_turn=turns.append) is status
+    assert result.status is Status.PENDING and result.events == []
     assert turns[0].content == "before error" and context.turns == []
     assert harness.state is HarnessState.READY
 
 
-def test_missing_terminal_status_is_failure(setup):
+@pytest.mark.parametrize("invalid", [Status.PENDING, Status.RUNNING, Status.UPDATED, 0, AgentResult()])
+def test_invalid_terminal_status_is_failure(setup, invalid):
     cfg, execution, context = setup
-    result = ProductHarness(cfg, lambda *args: None).run(execution, context, AgentResult())
-    assert result.status is Status.FAILED and result.error
+
+    def action(execution, product, result):
+        return invalid
+
+    assert ProductHarness(cfg, action).run(execution, context, AgentResult()) is Status.FAILED
 
 
 def test_execution_exposes_cancellation_signal(setup):
@@ -137,29 +138,7 @@ def test_unsupported_projection_and_token_usage(setup):
         def serialize(self, context, workspace):
             raise NotImplementedError("cannot represent turn")
     harness.serializer = UnsupportedSerializer()
-    result = harness.run(execution, context, AgentResult())
-    assert result.status is Status.UNSUPPORTED and result.error
-
-
-@pytest.mark.parametrize("initial,expected", [(Status.SUCCEEDED, Status.FAILED), (Status.FAILED, Status.FAILED), (Status.CANCELLED, Status.CANCELLED)])
-def test_uninterpretable_product_output_never_becomes_unsupported(setup, initial, expected):
-    cfg, execution, context = setup
-    class UnreadableSerializer(ProductSerializer):
-        def deserialize(self, source):
-            raise NotImplementedError("unrecognized product output")
-    def action(execution, product, result):
-        if initial is Status.FAILED:
-            result.markFailed("original failure")
-        else:
-            getattr(result, "mark" + initial.name.capitalize())()
-    harness = ProductHarness(cfg, action)
-    harness.serializer = UnreadableSerializer()
-    result = harness.run(execution, context, AgentResult())
-    assert result.status == expected
-    if initial is Status.FAILED:
-        assert result.error == "original failure"
-    if initial is Status.SUCCEEDED:
-        assert result.error
+    assert harness.run(execution, context, AgentResult()) is Status.UNSUPPORTED
 
 
 def test_concurrent_operations_and_close(setup):
@@ -168,7 +147,7 @@ def test_concurrent_operations_and_close(setup):
     def action(execution, product, result):
         started.set()
         assert release.wait(5)
-        result.markSucceeded()
+        return Status.SUCCEEDED
     harness = ProductHarness(cfg, action)
     thread = Thread(target=harness.run, args=(execution, context, AgentResult()))
     thread.start()

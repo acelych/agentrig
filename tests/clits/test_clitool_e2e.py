@@ -7,10 +7,9 @@ from threading import Thread
 
 import pytest
 
-from agentrig import Json
 from agentrig import (
-    Agent, AgentConfigBuilder, AgentContext, ApiFormat,
-    CliTool, CliToolResult, ModelSpec, ProviderSpec, Status,
+    Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat,
+    CliTool, Json, ModelSpec, ProviderSpec, Status,
 )
 
 
@@ -136,11 +135,15 @@ def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_pat
                 socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
                 first = agent.run(context, "Reserve and record a booking.")
                 assert not model_errors
-                assert first.status is Status.SUCCEEDED, first.error
+                assert first.status is Status.SUCCEEDED
                 assert not list(socket_dir.iterdir())
-                second = agent.run(context, "Confirm the recorded booking.")
+                second = agent.arun(context, "Confirm the recorded booking.")
+                confirmations = list(second.getClitsIter(RecordBooking.name))
+                turns = list(second.getTurnsIter())
                 assert not model_errors
-                assert second.status is Status.SUCCEEDED, second.error
+                assert second.status is Status.SUCCEEDED
+                assert isinstance(turns[-1], Answer)
+                assert confirmations == [{"receipt": 102, "confirmed": True}]
                 assert not list(socket_dir.iterdir())
         finally:
             server.shutdown()
@@ -148,8 +151,7 @@ def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_pat
 
     assert not socket_dir.exists()
     reservation = ReserveSlot.fetch(first)
-    assert isinstance(reservation, CliToolResult)
-    assert reservation.name == ReserveSlot.name
+    assert reservation is first.clits[ReserveSlot.name]
     assert (reservation.status, reservation.calls, reservation.answers) == (Status.SUCCEEDED, 2, [2])
     assert len(reservation.errors) == 1
     assert ReserveSlot.fetch(second) is not reservation

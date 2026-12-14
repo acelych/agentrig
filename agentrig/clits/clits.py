@@ -12,7 +12,7 @@ from copy import deepcopy
 from errno import EBADF, ENOTCONN
 from pathlib import Path
 from select import POLLHUP, POLLIN, poll
-from threading import Event, Thread, current_thread
+from threading import Condition, Event, Thread, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -32,6 +32,7 @@ class CliToolResult:
         self.calls = 0
         self.answers: list[JsonValue] = []
         self.errors: list[str] = []
+        self._condition = Condition()
 
 
 class CliTool(ABC):
@@ -145,9 +146,10 @@ class CliTool(ABC):
 
         if not isinstance(result, AgentResult):
             raise TypeError("result must be an AgentResult")
-        return result.cli_tools[cls.name]
+        with result._condition:
+            return result.clits[cls.name]
 
-    def start(self, socket_path: Path) -> None:
+    def start(self, socket_path: Path) -> CliToolResult:
         if self._socket is not None or (self._thread is not None and self._thread.is_alive()):
             raise RuntimeError("CLI tool already started")
         path = Path(socket_path).absolute()
@@ -243,6 +245,7 @@ class CliTool(ABC):
             return frame
 
         def serve():
+            failed = False
             try:
                 readiness = poll()
                 readiness.register(listener, POLLIN)
@@ -295,7 +298,9 @@ class CliTool(ABC):
                                     if self._cancel_requested.is_set():
                                         break
                                     output = self.hookReply(callback_data)
-                                    result.answers.append(data)
+                                    with result._condition:
+                                        result.answers.append(data)
+                                        result._condition.notify_all()
                                 else:
                                     if self._cancel_requested.is_set():
                                         break
@@ -327,9 +332,9 @@ class CliTool(ABC):
                             connection.sendall(response)
                         except OSError:
                             result.errors.append("Could not send CLI tool response")
-            except Exception as exc:
+            except BaseException as exc:
+                failed = True
                 result.errors.append(f"CLI tool service failed: {exc}")
-                result.status = Status.FAILED
             finally:
                 try:
                     listener.shutdown(socket.SHUT_RDWR)
@@ -337,11 +342,15 @@ class CliTool(ABC):
                     listener.close()
                 except OSError as exc:
                     result.errors.append(f"CLI tool cleanup failed: {exc}")
-                    result.status = Status.FAILED
                 else:
-                    if result.status is not Status.FAILED:
-                        result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
                     self._socket = None
+                finally:
+                    with result._condition:
+                        if failed or self._socket is not None:
+                            result.status = Status.FAILED
+                        else:
+                            result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
+                        result._condition.notify_all()
 
         # One UTF-8 JSON line each way. Keeping the reply payload as JSON text
         # lets the server count submissions even when their JSON cannot be parsed.
@@ -362,24 +371,30 @@ class CliTool(ABC):
         except BaseException as exc:
             self._thread = None
             result.errors.append(f"CLI tool startup failed: {exc}")
-            result.status = Status.FAILED
-            if self._socket is not None:
-                try:
-                    Path(listener.getsockname()).unlink(missing_ok=True)
-                    listener.close()
-                except OSError as cleanup_error:
-                    result.errors.append(f"CLI tool cleanup failed: {cleanup_error}")
-                else:
-                    self._socket = None
+            try:
+                if self._socket is not None:
+                    try:
+                        Path(listener.getsockname()).unlink(missing_ok=True)
+                        listener.close()
+                    except OSError as cleanup_error:
+                        result.errors.append(f"CLI tool cleanup failed: {cleanup_error}")
+                    else:
+                        self._socket = None
+            finally:
+                with result._condition:
+                    result.status = Status.FAILED
+                    result._condition.notify_all()
             raise
+        return result
 
     def stop(self, cancel: bool = False) -> CliToolResult:
         listener, thread, result = self._socket, self._thread, self._result
         if result is None:
             raise RuntimeError("CLI tool has no round to stop")
         if cancel:
-            if listener is not None and thread is not None and thread.is_alive():
-                self._cancel_requested.set()
+            with result._condition:
+                if result.status is Status.RUNNING and thread is not None and thread.is_alive():
+                    self._cancel_requested.set()
             return result
 
         # The first wait reports the worker's outcome even if it already exited.
@@ -392,6 +407,10 @@ class CliTool(ABC):
                     listener.shutdown(socket.SHUT_RDWR)
                 except OSError as exc:
                     if exc.errno not in (EBADF, ENOTCONN):
+                        with result._condition:
+                            if result.status is Status.RUNNING:
+                                self._cancel_requested.set()
+                        thread.join()
                         raise
             thread.join()
             self._thread = None
@@ -406,9 +425,10 @@ class CliTool(ABC):
                     listener.close()
             except OSError as exc:
                 result.errors.append(f"CLI tool cleanup failed: {exc}")
-                result.status = Status.FAILED
                 return result
             self._socket = None
-        if result.status is Status.FAILED:
-            result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
+        with result._condition:
+            if result.status is Status.FAILED:
+                result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
+                result._condition.notify_all()
         return result

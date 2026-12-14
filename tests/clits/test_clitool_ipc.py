@@ -3,6 +3,7 @@ from importlib.resources import files
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import shutil
 import socket
 import subprocess
@@ -12,7 +13,7 @@ from threading import Event, Thread
 
 import pytest
 
-from agentrig import CliTool, Json
+from agentrig import AgentResult, CliTool, Json
 from agentrig.utils.misc import Status
 
 
@@ -71,8 +72,7 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
     first = {"items": [1.0], "label": "AB", "mode": 1.0, "flag": {"enabled": True}}
     second = {"items": [1, 2], "label": None, "extra": False}
     third = {"items": [0], "label": "last"}
-    assert tool.start(path) is None
-    running = tool._result
+    running = tool.start(path)
     assert running.status is Status.RUNNING
     try:
         with pytest.raises(RuntimeError):
@@ -106,17 +106,73 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
     assert (initial.calls, initial.answers, initial.errors) == (3, [first, second, third], [])
     assert tool.stop() is tool.stop(cancel=True) is initial
     assert initial.status is Status.SUCCEEDED
-    tool.start(path)
+    next_running = tool.start(path)
     try:
         assert invoke("report").returncode == 0
     finally:
         next_round = tool.stop()
-    assert next_round is not initial
+    assert next_round is next_running and next_round is not initial
     assert next_round.status is Status.SUCCEEDED
     assert (next_round.calls, next_round.answers, next_round.errors) == (0, [], [])
     assert (initial.status, initial.calls, initial.answers, initial.errors) == (
         Status.SUCCEEDED, 3, [first, second, third], [],
     )
+
+
+@pytest.mark.parametrize("terminal", [Status.SUCCEEDED, Status.CANCELLED, Status.FAILED])
+def test_cli_answer_reader_wakes_on_acceptance_and_service_exit(endpoint, monkeypatch, terminal):
+    class Nullable(ReportTool):
+        def schema(self):
+            return {"type": "null"}
+
+        def hookReply(self, data):
+            return None
+
+    path, invoke = endpoint
+    tool = Nullable()
+    record = tool.start(path)
+    result = AgentResult()
+    result._clits_names = {tool.name}
+    with result._condition:
+        result.clits[tool.name] = record
+        result._condition.notify_all()
+
+    waits, observed = Queue(), Queue()
+    wait = record._condition.wait
+
+    def observed_wait(timeout=None):
+        waits.put(None)
+        return wait(timeout)
+
+    def read_answers():
+        for answer in result.getClitsIter(tool.name):
+            observed.put(answer)
+
+    monkeypatch.setattr(record._condition, "wait", observed_wait)
+    reader = Thread(target=read_answers, daemon=True)
+    reader.start()
+    try:
+        waits.get(timeout=2)
+        assert invoke("report", "null").returncode == 0
+        assert observed.get(timeout=2) is None
+        waits.get(timeout=2)
+        assert record.status is Status.RUNNING
+        with monkeypatch.context() as patch:
+            if terminal is Status.FAILED:
+                def fail_unlink(*args, **kwargs):
+                    raise PermissionError
+
+                patch.setattr(Path, "unlink", fail_unlink)
+            if terminal is Status.CANCELLED:
+                assert tool.stop(cancel=True) is record
+            assert tool.stop() is record
+            assert record.status is terminal
+            reader.join(2)
+            assert not reader.is_alive()
+            assert Nullable.fetch(result) is record
+            assert list(result.getClitsIter(tool.name)) == [None]
+    finally:
+        tool.stop()
 
 
 def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint):
@@ -162,7 +218,7 @@ def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint):
         '{"items":[4],"label":"ok","mode":true}',
         '{"items":[4],"label":"ok","flag":{"enabled":1}}',
     ]
-    tool.start(path)
+    record = tool.start(path)
     try:
         assert invoke("report").returncode != 0
         for payload in invalid:
@@ -175,6 +231,7 @@ def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint):
         assert Json.loads(completed.stdout) == {"accepted": True, "label": "ok"}
     finally:
         result = tool.stop()
+    assert result is record
     assert result.calls == len(invalid) + 1
     assert result.status is Status.SUCCEEDED
     assert result.answers == [{"items": [4], "label": "bad"}, {"items": [4], "label": "ok"}]
@@ -232,10 +289,10 @@ def test_stop_drains_or_interrupts_a_partially_read_request(endpoint, monkeypatc
 def test_cleanup_failure_preserves_the_record_and_socket_for_retry(endpoint, monkeypatch, cancel, clear_errors):
     path, invoke = endpoint
     tool = ReportTool()
-    tool.start(path)
+    running = tool.start(path)
     assert invoke("report", '{"items":[1],"label":"ok"}').returncode == 0
     assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
-    business_errors = tool._result.errors.copy()
+    business_errors = running.errors.copy()
     assert len(business_errors) == 1
 
     def fail_unlink(resource, *args, **kwargs):
@@ -247,6 +304,7 @@ def test_cleanup_failure_preserves_the_record_and_socket_for_retry(endpoint, mon
         if cancel:
             tool.stop(cancel=True)
         failed = tool.stop()
+        assert failed is running
         assert failed.status is Status.FAILED
         assert failed.answers == [{"items": [1], "label": "ok"}]
         assert len(failed.errors) == 2
@@ -267,10 +325,10 @@ def test_cleanup_failure_preserves_the_record_and_socket_for_retry(endpoint, mon
 def test_first_stop_reports_an_exited_service_failure_then_next_stop_confirms_release(endpoint, monkeypatch):
     path, invoke = endpoint
     tool = ReportTool()
-    tool.start(path)
+    running = tool.start(path)
     service = tool._thread
     assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
-    business_errors = tool._result.errors.copy()
+    business_errors = running.errors.copy()
 
     def fail_accept(listener):
         raise OSError
@@ -328,7 +386,7 @@ def test_cancel_returns_while_callback_is_running(endpoint, monkeypatch, during_
 
     path, invoke = endpoint
     tool = Blocking()
-    tool.start(path)
+    running = tool.start(path)
     service = tool._thread
     data = {"items": [1], "label": "ok"}
     client = Thread(target=lambda: invoke("report", json.dumps(data)), daemon=True)
@@ -341,12 +399,11 @@ def test_cancel_returns_while_callback_is_running(endpoint, monkeypatch, during_
         if during_validator:
             stopper.start()
             assert listener_stopped.wait(2)
-            tool._result.status = Status.PENDING
         canceller.start()
         canceller.join(2)
         assert not canceller.is_alive()
         [record] = cancelled
-        assert record.status is (Status.PENDING if during_validator else Status.RUNNING)
+        assert record is running and record.status is Status.RUNNING
         assert tool.stop(cancel=True) is record
         if during_validator:
             assert stopper.is_alive()

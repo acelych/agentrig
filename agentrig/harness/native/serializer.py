@@ -7,7 +7,8 @@ from pathlib import Path
 
 from ..serializer import HarnessContext, HarnessSerializer
 from ...utils.context import (
-    Answer, BashToolCall, Compaction, CustomToolCall, Prompt, Reasoning, ReasoningState,
+    AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, CustomToolDesc,
+    PersistContext, Prompt, Reasoning, ReasoningState, ToolDesc,
 )
 from ...utils.misc import Json, Status
 
@@ -147,28 +148,55 @@ class NativeSerializer(HarnessSerializer):
         if any(isinstance(turn, Compaction) for turn in context.turns):
             raise NotImplementedError("Native cannot represent Compaction")
         workspace = Path(workspace)
-        system = context.persist.system
-        project = context.persist.project
-        files = [
-            {"path": str(path if path.is_absolute() else workspace / path),
-             "content": self._readFile(path, workspace)}
-            for path in project.files
-        ]
-        skills = self._resolveSkills(system.skills, workspace)
-        persistent = {"meta": system.meta, "tools": system.tools, "skills": skills,
-                      "project_texts": project.texts, "project_files": files}
-        messages = [{"role": "system", "content": json.dumps(persistent, ensure_ascii=False)}]
+        persist = context.persist
+        if any(isinstance(tool, CustomToolDesc) for tool in persist.tools):
+            raise NotImplementedError("Native cannot represent product-specific tool declarations")
+
+        def fileMaterial(path):
+            resolved = path if path.is_absolute() else workspace / path
+            material = {"path": str(resolved), "content": self._readFile(path, workspace)}
+            if resolved != path:
+                material["source"] = str(path)
+            return material
+
+        def skillsMaterial(names=None):
+            resolved = self._resolveSkills(persist.skills, workspace, names)
+            for skill in resolved:
+                _, body = persist.skills[skill["name"]]
+                if isinstance(body, Path) and str(body) != skill["path"]:
+                    skill["source"] = str(body)
+            return resolved
+
+        def needsEnvelope(text):
+            if not text.lstrip().startswith("{"):
+                return False
+            try:
+                value = Json.loads(text)
+            except ValueError:
+                return False
+            return isinstance(value, dict) and set(value) == {"agentrig"}
+
+        messages = []
+        if persist.instructions or persist.tools or persist.skills or (
+            persist.system is not None and needsEnvelope(persist.system)
+        ):
+            document = {"system": persist.system, "instructions": [
+                fileMaterial(entry) if isinstance(entry, Path) else entry
+                for entry in persist.instructions
+            ], "tools": [tool.toJson() for tool in persist.tools], "skills": skillsMaterial()}
+            messages.append({"role": "system", "content": json.dumps({"agentrig": document}, ensure_ascii=False)})
+        elif persist.system is not None:
+            messages.append({"role": "system", "content": persist.system})
+
         last = "system"
         for turn in context.turns:
             if isinstance(turn, Prompt):
-                attachments = [
-                    {"path": str(path if path.is_absolute() else workspace / path),
-                     "content": self._readFile(path, workspace)}
-                    for path in turn.files
-                ]
-                references = self._resolveSkills(system.skills, workspace, turn.skills)
-                content = turn.content if not attachments and not references else json.dumps({"content": turn.content, "files": attachments, "skills": references}, ensure_ascii=False)
-                messages.append({"role": "user", "content": content})
+                content = turn.content
+                if turn.files or turn.skills or needsEnvelope(content):
+                    document = {"content": content, "files": [fileMaterial(path) for path in turn.files],
+                                "skills": skillsMaterial(turn.skills)}
+                    content = json.dumps({"agentrig": document}, ensure_ascii=False)
+                messages.append({"role": "user", "content": content, "_turn_ids": [turn.id]})
                 last = "user"
             elif isinstance(turn, Answer):
                 if (
@@ -177,8 +205,9 @@ class NativeSerializer(HarnessSerializer):
                     and "reasoning_content" in messages[-1]
                 ):
                     messages[-1]["content"] = turn.content
-                elif last in ("user", "tool"):
-                    messages.append({"role": "assistant", "content": turn.content})
+                    messages[-1]["_turn_ids"].append(turn.id)
+                elif last in ("system", "user", "tool"):
+                    messages.append({"role": "assistant", "content": turn.content, "_turn_ids": [turn.id]})
                 else:
                     raise NotImplementedError("Native cannot represent this Answer order")
                 last = "assistant"
@@ -186,7 +215,7 @@ class NativeSerializer(HarnessSerializer):
                 if (
                     turn.state != ReasoningState.FULL
                     or turn.content is None
-                    or last not in ("user", "tool")
+                    or last not in ("system", "user", "tool")
                 ):
                     raise NotImplementedError(
                         "Native cannot represent this Reasoning order"
@@ -195,6 +224,7 @@ class NativeSerializer(HarnessSerializer):
                     "role": "assistant",
                     "content": None,
                     "reasoning_content": turn.content,
+                    "_turn_ids": [turn.id],
                 })
                 last = "assistant"
             elif isinstance(turn, BashToolCall):
@@ -202,27 +232,27 @@ class NativeSerializer(HarnessSerializer):
                     raise NotImplementedError("Native cannot replay this tool workdir")
                 try:
                     argv = shlex.split(turn.command)
-                    payload = {"argv": argv, "input": turn.input} if turn.input else {"argv": argv}
-                    request = self.validateRunCommand(json.dumps(payload, ensure_ascii=False))
+                    payload = {"argv": argv, "input": turn.input} if turn.input is not None else {"argv": argv}
+                    self.validateRunCommand(json.dumps(payload, ensure_ascii=False))
                 except ValueError as error:
                     raise NotImplementedError("Native cannot replay this command") from error
                 if shlex.join(argv) != turn.command:
                     raise NotImplementedError("Native cannot replay this command losslessly")
-                arguments_payload = {"argv": request["argv"], "input": request["input"]} if request["input"] else {"argv": request["argv"]}
                 response = {"returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr}
-                if turn.status is not Status.SUCCEEDED:
+                if turn.status is not Status.SUCCEEDED or turn.error is not None:
                     response.update(status=turn.status.name.lower(), error=turn.error)
-                call = {"id": turn.call_id, "type": "function", "function": {"name": "run_command", "arguments": json.dumps(arguments_payload, ensure_ascii=False)}}
+                call = {"id": turn.call_id, "type": "function", "function": {"name": "run_command", "arguments": json.dumps(payload, ensure_ascii=False)}}
                 if last == "assistant" and "tool_calls" not in messages[-1]:
                     messages[-1]["tool_calls"] = [call]
-                elif last in ("user", "assistant", "tool"):
+                elif last in ("system", "user", "assistant", "tool"):
                     messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
                 else:
                     raise NotImplementedError("Native cannot replay this tool order")
-                messages.append({"role": "tool", "tool_call_id": turn.call_id, "content": json.dumps(response, ensure_ascii=False)})
+                messages.append({"role": "tool", "tool_call_id": turn.call_id,
+                                 "content": json.dumps(response, ensure_ascii=False), "_turn_ids": [turn.id]})
                 last = "tool"
             elif isinstance(turn, CustomToolCall):
-                if turn.harness_name != "native" or last not in ("user", "assistant", "tool"):
+                if turn.harness_name != "native":
                     raise NotImplementedError("Native cannot replay this tool call")
                 if not isinstance(turn.request, Mapping) or not isinstance(turn.response, Mapping):
                     raise NotImplementedError("Native cannot replay this tool payload")
@@ -234,18 +264,15 @@ class NativeSerializer(HarnessSerializer):
                     except ValueError:
                         arguments = raw
                 call = {"id": turn.call_id, "type": "function", "function": {"name": turn.name, "arguments": arguments}}
-                reply = {"role": "tool", "tool_call_id": turn.call_id,
+                reply = {"role": "tool", "tool_call_id": turn.call_id, "_turn_ids": [turn.id],
                          "content": json.dumps(dict(turn.response), ensure_ascii=False, allow_nan=False)}
                 try:
-                    replayed, = self.deserialize(NativeContext([
+                    _, (replayed,) = self.deserialize(AgentContext(), NativeContext([
                         {"role": "assistant", "tool_calls": [call]}, reply,
                     ]))
                 except (TypeError, ValueError) as error:
                     raise NotImplementedError("Native cannot replay this tool response") from error
-                expected = turn.toJson()
-                actual = replayed.toJson()
-                actual["id"] = expected["id"]
-                if actual != expected:
+                if replayed.toJson() != turn.toJson():
                     raise NotImplementedError("Native cannot replay this custom tool call losslessly")
                 if last == "assistant" and "tool_calls" not in messages[-1]:
                     messages[-1]["tool_calls"] = [call]
@@ -257,17 +284,14 @@ class NativeSerializer(HarnessSerializer):
                 raise NotImplementedError(f"Native cannot represent {type(turn).__name__}")
         return NativeContext(messages)
 
-    def deserialize(self, source):
-        if not isinstance(source, NativeContext):
-            raise TypeError("source must be NativeContext")
+    def deserialize(self, actx, hctx):
+        if not isinstance(actx, AgentContext) or not isinstance(hctx, NativeContext):
+            raise TypeError("Native deserialization requires AgentContext and NativeContext")
+        actx.validate()
+        if not isinstance(hctx.messages, list):
+            raise ValueError("Native messages must be a list")
 
-        def toolTurn(previous, message):
-            matches = [call for item in previous if item.get("role") == "assistant"
-                       for call in item.get("tool_calls", [])
-                       if call.get("id") == message.get("tool_call_id")]
-            if not matches:
-                raise ValueError("Native tool result has no request")
-            call = matches[-1]
+        def toolTurn(call, message):
             function = call["function"]
             content = message.get("content")
             if not isinstance(content, str):
@@ -281,7 +305,7 @@ class NativeSerializer(HarnessSerializer):
                 request = {"_native_raw_arguments": function["arguments"]}
             wire_status = response.get("status", "succeeded")
             status = next((item for item in Status if item.name.lower() == wire_status), None)
-            if status is None or status in (Status.PENDING, Status.RUNNING):
+            if status is None or status in (Status.PENDING, Status.RUNNING, Status.UPDATED):
                 raise ValueError("Invalid native tool result status")
             error = response.get("error")
             if function["name"] == "run_command":
@@ -290,39 +314,180 @@ class NativeSerializer(HarnessSerializer):
                 except ValueError:
                     pass
                 else:
-                    allowed = {"status", "error", "returncode", "stdout", "stderr"}
-                    if set(response) - allowed:
-                        raise ValueError("Unsupported native command result")
-                    if status is Status.SUCCEEDED and set(response) != {"returncode", "stdout", "stderr"}:
+                    output = {"returncode", "stdout", "stderr"}
+                    if output <= response.keys() and not response.keys() - output - {"status", "error"}:
+                        return BashToolCall(call["id"], status, shlex.join(values["argv"]),
+                                            response["stdout"], response["stderr"],
+                                            input=request.get("input"),
+                                            exit_code=response["returncode"], error=error)
+                    if status is Status.SUCCEEDED or output & response.keys():
                         raise ValueError("Incomplete native command result")
-                    return BashToolCall(call["id"], status, shlex.join(values["argv"]),
-                                        response.get("stdout", ""), response.get("stderr", ""),
-                                        input=values["input"] or None,
-                                        exit_code=response.get("returncode"), error=error)
             return CustomToolCall(call["id"], status, "native", function["name"],
                                   request, response, error)
 
+        def envelope(content):
+            if not isinstance(content, str):
+                raise NotImplementedError("Native system and user content must be text")
+            if content.lstrip().startswith("{"):
+                try:
+                    value = Json.loads(content)
+                except ValueError:
+                    return None
+                if isinstance(value, dict) and set(value) == {"agentrig"}:
+                    if not isinstance(value["agentrig"], dict):
+                        raise ValueError("Invalid Native context envelope")
+                    return value["agentrig"]
+            return None
+
+        def materialPath(material):
+            path, source = material.get("path"), material.get("source", material.get("path"))
+            if not isinstance(path, str) or not isinstance(source, str):
+                raise ValueError("Invalid Native material path")
+            result = Path(source)
+            if source != path and (result.is_absolute() or (
+                result.parts and Path(path).parts[-len(result.parts):] != result.parts
+            )):
+                raise ValueError("Native material source does not match its resolved path")
+            return result
+
+        def filePath(material):
+            if (not isinstance(material, dict) or set(material) - {"path", "content", "source"}
+                    or not isinstance(material.get("content"), str)):
+                raise ValueError("Invalid Native file material")
+            return materialPath(material)
+
+        def skillMaterial(material):
+            if not isinstance(material, dict) or not isinstance(material.get("name"), str) or not material["name"]:
+                raise ValueError("Invalid Native skill name")
+            cue = material.get("cue")
+            if not isinstance(cue, str):
+                raise ValueError("Invalid Native skill cue")
+            fields = set(material) - {"name", "cue"}
+            if fields == {"content"} and isinstance(material["content"], str):
+                return material["name"], (cue, material["content"])
+            if fields in ({"path"}, {"path", "source"}):
+                return material["name"], (cue, materialPath(material))
+            raise ValueError("Invalid Native skill source")
+
+        persist = None
         turns = []
-        for cursor, message in enumerate(source.messages):
-            if message.get("role") == "assistant":
+        pending = []
+        started = False
+        previous = actx.turns[-1] if actx.turns else None
+        seen = {turn.id for turn in actx.turns}
+        for message in hctx.messages:
+            if not isinstance(message, dict):
+                raise ValueError("Invalid Native message")
+            role = message.get("role")
+            if message.get("name") is not None:
+                raise NotImplementedError("Native cannot represent named message participants")
+            if pending and role != "tool":
+                raise ValueError("Native tool requests are missing results")
+            translated = []
+            if role == "system":
+                if started:
+                    raise NotImplementedError("Native cannot move system guidance before an interaction")
+                content = message.get("content")
+                document = envelope(content)
+                if document is None:
+                    fragment = PersistContext(system=content)
+                else:
+                    PersistContext.validateKeys(document, ("system", "instructions", "tools", "skills"))
+                    if not all(isinstance(document[key], list) for key in ("instructions", "tools", "skills")):
+                        raise ValueError("Invalid Native system material")
+                    skills = {}
+                    for material in document["skills"]:
+                        name, skill = skillMaterial(material)
+                        if name in skills:
+                            raise ValueError("Duplicate Native skill declaration")
+                        skills[name] = skill
+                    tools = [ToolDesc.fromJson(tool) for tool in document["tools"]]
+                    if any(isinstance(tool, CustomToolDesc) for tool in tools):
+                        raise NotImplementedError("Native cannot represent product-specific tool declarations")
+                    fragment = PersistContext(document["system"], [
+                        entry if isinstance(entry, str) else filePath(entry)
+                        for entry in document["instructions"]
+                    ], tools, skills)
+                if persist is None:
+                    persist = fragment
+                else:
+                    if persist.system is not None and fragment.system is not None:
+                        raise NotImplementedError("Native cannot preserve multiple base system messages")
+                    persist.merge(fragment)
+            elif role == "user":
+                content = message.get("content")
+                document = envelope(content)
+                if document is None:
+                    translated.append(Prompt(content))
+                else:
+                    PersistContext.validateKeys(document, ("content", "files", "skills"))
+                    if not isinstance(document["files"], list) or not isinstance(document["skills"], list):
+                        raise ValueError("Invalid Native prompt material")
+                    names = []
+                    for material in document["skills"]:
+                        name, skill = skillMaterial(material)
+                        if persist is not None and name in persist.skills:
+                            registered = persist.skills[name]
+                        else:
+                            registered = actx.persist.skills.get(name)
+                        if skill != registered:
+                            raise ValueError("Native prompt skill does not match its declaration")
+                        names.append(name)
+                    translated.append(Prompt(document["content"], [filePath(entry) for entry in document["files"]], names))
+            elif role == "assistant":
+                if message.get("function_call") is not None or message.get("refusal"):
+                    raise NotImplementedError("Unsupported Native assistant message")
                 reasoning = message.get("reasoning_content")
+                alias = message.get("reasoning")
+                if alias is not None and not isinstance(alias, str):
+                    raise ValueError("Invalid native reasoning")
+                if reasoning in (None, "") and alias is not None:
+                    reasoning = alias
                 content = message.get("content")
                 if reasoning is not None:
                     if not isinstance(reasoning, str):
                         raise ValueError("Invalid native reasoning")
-                    turns.append(Reasoning(ReasoningState.FULL, reasoning))
+                    translated.append(Reasoning(ReasoningState.FULL, reasoning))
                 if content is not None:
                     if not isinstance(content, str):
                         raise ValueError("Invalid native answer")
-                    if content:
-                        turns.append(Answer(content))
-            elif message.get("role") == "tool":
-                turns.append(toolTurn(source.messages[:cursor], message))
-            elif message.get("role") in ("system", "user"):
-                continue
+                    translated.append(Answer(content))
+                calls = message.get("tool_calls")
+                if calls is not None:
+                    # Reuse the completion protocol to validate call identities and shapes.
+                    if calls or not isinstance(calls, list):
+                        self.parseCompletion({"choices": [{"finish_reason": "tool_calls", "message": message}]})
+                        pending = list(reversed(calls))
+            elif role == "tool":
+                if not pending or message.get("tool_call_id") != pending[-1]["id"]:
+                    raise ValueError("Native tool result has no matching next request")
+                translated.append(toolTurn(pending.pop(), message))
             else:
-                raise ValueError("Unsupported native message")
-        return turns
+                raise NotImplementedError("Unsupported native message role")
+            if role != "system":
+                started = True
+            if "_turn_ids" in message:
+                ids = message["_turn_ids"]
+                if not isinstance(ids, list) or len(ids) != len(translated):
+                    raise ValueError("Invalid Native turn identities")
+                for turn, identifier in zip(translated, ids):
+                    turn.id = identifier
+            for turn in translated:
+                turn.validate()
+                if turn.id in seen:
+                    raise ValueError("Duplicate Native turn identity")
+                if (isinstance(turn, Reasoning) and isinstance(previous, (Reasoning, Answer))
+                        or isinstance(turn, Answer) and isinstance(previous, Answer)):
+                    raise NotImplementedError("Native cannot replay this assistant message order")
+                seen.add(turn.id)
+                previous = turn
+            turns.extend(translated)
+        if pending:
+            raise ValueError("Native tool requests are missing results")
+        if persist is not None:
+            actx.persist.merge(persist)
+        actx.turns.extend(turns)
+        return persist, turns or None
 
     def tokenUsage(self, context, unit):
         return None

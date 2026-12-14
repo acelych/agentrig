@@ -51,10 +51,10 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
     execution = Execution(cfg)
     try:
         context = AgentContext(turns=[Prompt("work")])
-        result = harness.run(
+        status = harness.run(
             execution, context, AgentResult(), on_turn=context.turns.append,
         )
-        assert result.status is Status.SUCCEEDED and result.text == "done"
+        assert status is Status.SUCCEEDED
         assert requests[0][0:3] == ("/v1/chat/completions", "Bearer secret", "agentrig/0.1.0")
         assert requests[0][3]["stream"] is False
         assert requests[0][3]["reasoning_effort"] == "high"
@@ -97,10 +97,10 @@ def test_real_worker_does_not_follow_redirects(tmp_path):
     harness = NativeHarnessFactory.createHarness(cfg)
     execution = Execution(cfg)
     try:
-        result = harness.run(
+        status = harness.run(
             execution, AgentContext(turns=[Prompt("work")]), AgentResult(),
         )
-        assert result.status is Status.FAILED and result.error
+        assert status is Status.FAILED
         assert requests == [("POST", "/v1/chat/completions", "Bearer secret")]
     finally:
         harness.close()
@@ -148,8 +148,9 @@ def test_real_worker_forwards_provider_custom_headers(tmp_path):
     harness = NativeHarnessFactory.createHarness(cfg)
     execution = Execution(cfg)
     try:
-        result = harness.run(execution, AgentContext(turns=[Prompt("work")]), AgentResult())
-        assert result.status is Status.SUCCEEDED and result.text == "ok"
+        turns = []
+        status = harness.run(execution, AgentContext(turns=[Prompt("work")]), AgentResult(), on_turn=turns.append)
+        assert status is Status.SUCCEEDED and [turn.content for turn in turns] == ["ok"]
         assert requests == [("/v1/chat/completions", "Bearer jwt-secret", "vk-secret", "team-a")]
     finally:
         harness.close()

@@ -140,7 +140,8 @@ class Harness(ABC):
         self.state = HarnessState.READY
 
     def run(self, execution: Execution, context: AgentContext, result: AgentResult,
-            on_turn: Callable[[TurnContext], None] | None = None) -> AgentResult:
+            on_turn: Callable[[TurnContext], None] | None = None) -> Status:
+        """Return the product outcome for the Agent to publish after round cleanup."""
         if not isinstance(execution, Execution):
             raise TypeError("execution must be an Execution")
         if not isinstance(context, AgentContext):
@@ -159,22 +160,19 @@ class Harness(ABC):
                     product = self.serializer.serialize(context, self.cfg.env.workspace)
                     if not isinstance(product, HarnessContext):
                         raise TypeError("serialize must return a HarnessContext")
-                except NotImplementedError as error:
-                    result.markUnsupported(str(error) or type(error).__name__)
-                else:
-                    result.markRunning()
-                    self._run(execution, product, result, on_turn=on_turn)
-                    if not isinstance(result.status, Status) or result.status not in {
-                        Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.UNSUPPORTED,
-                    }:
-                        result.markFailed("Harness execution did not set a terminal status")
+                except NotImplementedError:
+                    return Status.UNSUPPORTED
+                status = self._run(execution, product, result, on_turn=on_turn)
+                if not isinstance(status, Status) or status.base() not in {
+                    Status.SUCCEEDED, Status.FAILED, Status.CANCELLED,
+                    Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED,
+                }:
+                    return Status.FAILED
+                return status
             except KeyboardInterrupt:
-                result.markCancelled()
-            except BaseException as error:
-                result.markFailed(f"{type(error).__name__}: {error}")
-                if not isinstance(error, Exception):
-                    raise
-            return result
+                return Status.CANCELLED
+            except Exception:
+                return Status.FAILED
         finally:
             if self.state is HarnessState.RUNNING:
                 self.state = HarnessState.READY
@@ -209,5 +207,10 @@ class Harness(ABC):
 
     @abstractmethod
     def _run(self, execution: Execution, context: HarnessContext, result: AgentResult,
-             on_turn: Callable[[TurnContext], None] | None = None) -> AgentResult:
+             on_turn: Callable[[TurnContext], None] | None = None) -> Status:
+        """Deliver verified turns through on_turn and return the main terminal status.
+
+        Products may update child records on result. The Agent owns the main
+        status, turn list and events for the main session.
+        """
         raise NotImplementedError

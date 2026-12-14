@@ -11,13 +11,19 @@ from typing import TypeAlias
 
 class Status(IntEnum):
     SUCCEEDED = 0
-    FAILED = 1
-    CANCELLED = 2
-    TIMEOUT = 3
-    REJECTED = 4
-    UNSUPPORTED = 5
     PENDING = 6
     RUNNING = 7
+    UPDATED = 8
+    FAILED = 100
+    CANCELLED = 200
+    TIMEOUT = 300
+    UNSUPPORTED = 400
+    REJECTED = 500
+
+    def base(self) -> "Status":
+        if self < 100:
+            return self
+        return Status._value2member_map_.get(self // 100 * 100, self)
 
 
 JsonValue: TypeAlias = (

@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..utils.context import AgentContext, TurnContext
+from ..utils.context import AgentContext, PersistContext, TurnContext
 
 
 class HarnessContext(ABC):
@@ -23,7 +23,10 @@ class HarnessSerializer(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def deserialize(self, source: HarnessContext) -> list[TurnContext]:
+    def deserialize(self, actx: AgentContext, hctx: HarnessContext) -> tuple[
+        PersistContext | None, list[TurnContext] | None
+    ]:
+        """Merge the supplied fragment and return the newly translated records."""
         raise NotImplementedError
 
     @abstractmethod
@@ -49,7 +52,13 @@ class HarnessSerializer(ABC):
         for name in selected:
             if name not in skills:
                 raise ValueError(f"Unregistered skill: {name}")
-            cue, path = skills[name]
+            cue, body = skills[name]
+            if isinstance(body, str):
+                resolved.append({"name": name, "cue": cue, "content": body})
+                continue
+            if not isinstance(body, Path):
+                raise ValueError("Skill body must be text or a Path")
+            path = body
             source = path if path.is_absolute() else workspace / path
             if not source.exists() or not (source.is_file() or source.is_dir()):
                 raise ValueError(f"Skill path is missing or invalid: {path}")

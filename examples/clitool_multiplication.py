@@ -67,7 +67,7 @@ if __name__ == "__main__":
         result = agent.run(context, prompt)
 
     if result.status is not Status.SUCCEEDED:
-        raise RuntimeError(result.error or result.status.name)
+        raise RuntimeError(f"Agent 执行失败（{result.status.name}）。")
     record = MultiplicationTool.fetch(result)
     if len(record.answers) != 3:
         raise RuntimeError(f"应完成三道题，实际收到 {len(record.answers)} 道正确答案。")

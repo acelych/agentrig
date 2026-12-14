@@ -86,10 +86,10 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`HarnessState(str, Enum)`**：`READY = "ready"`、`RUNNING = "running"`、`CLOSING = "closing"`、`CLOSED = "closed"`、`FAULTED = "faulted"`。
 - **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
   - 字段：`cfg: AgentConfig`、`state: HarnessState`、`serializer: HarnessSerializer`。
-  - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> AgentResult`**  
+  - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> Status`**
     拒绝重入，检查参数、状态和上下文。投影不支持时返回 `UNSUPPORTED`。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
-  - **抽象保护方法 `_run(execution: Execution, context: HarnessContext, result: AgentResult, on_turn=None) -> AgentResult`**  
-    注意第二个参数是已经过 `serialize()` 得到的 `HarnessContext`，而非原始 `AgentContext`。具体产品只需在这里完成协议交互、通过 `on_turn` 推送新轮次并设置 `result` 终态。
+  - **抽象保护方法 `_run(execution: Execution, context: HarnessContext, result: AgentResult, on_turn=None) -> Status`**
+    第二个参数是投影后的 `HarnessContext`。产品完成协议交互，通过 `on_turn` 交付记录并返回产品状态。即使模型已答完，CLI 服务也可能还有一笔提交在校验。等服务收尾、运行锁释放后，Agent 才向调用方发布主终态。
   - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
     在持锁且 `READY` 状态下校验上下文，先调 `self.serializer.serialize(context, self.cfg.env.workspace)`，再把得到的 `HarnessContext` 传给 `self.serializer.tokenUsage(product, unit)`。
   - **`close() -> None`**  
@@ -118,7 +118,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `deserialize(actx, hctx)`：合入给定产品片段，不探测消费进度。
   - `tokenUsage(context: HarnessContext, unit: str) -> int | None`（抽象）：基于已投影的原生上下文计算指定单位的用量；无法准确计算时返回 `None`。
   - `_readFile(path: Path, workspace: Path) -> str`（受保护静态方法）：按 `workspace` 解释相对路径，校验为普通文件并以 UTF-8 读取正文，缺失或不可读直接报 `ValueError`。
-  - `_resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]`（受保护静态方法）：`names=None` 时校验 `system.skills` 中全部路径存在且为文件或目录并解析返回元数据列表；提供 `names`（`Prompt.skills`）时校验每个名称均已注册并解析返回对应元数据列表。
+  - `_resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]`（受保护静态方法）：默认处理 `persist.skills` 全部声明，提供 `names` 时只处理已登记的指定技能。内联正文使用 `content`，路径使用 `path`，后者必须指向存在的文件或目录。
 
 #### 为什么这样设计
 

@@ -7,6 +7,7 @@ classDiagram
         -_harness : Harness
         -_cli_tools : Dict~String,CliTool~
         -_cli_socket_dir : Optional~Path~
+        -_pending_cleanup : Dict~String,CliToolResult~
         -_run_lock : Lock
         -_cancel_lock : Lock
         -_closed : bool
@@ -16,6 +17,7 @@ classDiagram
         +run(context, prompt) AgentResult
         +arun(context, prompt) AgentResult
         -_start(context, prompt, background) AgentResult
+        -_candidate(context, turns) AgentContext
         +copyWorkspace(destination) Optional~Path~
         +tokenUsage(context, unit) Optional~int~
         +cancel()
@@ -163,6 +165,7 @@ classDiagram
             +parameters : Optional&lt;Mapping&lt;String, JsonValue&gt;&gt;
             +strict : Optional~bool~
             +defer_loading : Optional~bool~
+            -_copyJson(value) JsonValue$
             +validate()
             +toJson() Mapping
             +fromJson(value) ToolDesc$
@@ -358,10 +361,10 @@ classDiagram
             +serializer : HarnessSerializer
 
             +Harness(cfg, serializer)
-            +run(execution : Execution, context, result, on_turn=None) AgentResult
+            +run(execution : Execution, context, result, on_turn=None) Status
             +tokenUsage(context, unit) Optional~int~
             +close()
-            #_run(execution : Execution, context : HarnessContext, result, on_turn=None) AgentResult*
+            #_run(execution : Execution, context : HarnessContext, result, on_turn=None) Status*
         }
         class HarnessSerializer {
             <<abstract product>>
@@ -555,7 +558,8 @@ classDiagram
     SkillToolCall --|> ToolCall
     CustomToolCall --|> ToolCall
     Harness ..> AgentContext : run参数
-    Harness ..> AgentResult : 更新并返回
+    Harness ..> AgentResult : 登记子会话
+    Harness ..> Status : 返回产品执行状态
     Harness ..> TurnContext : on_turn 增量推送
     Harness ..> Execution : run参数
     Harness ..> ExecutionResult : 消费命令结果

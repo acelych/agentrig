@@ -2,16 +2,18 @@
 from .config import (AgentConfig,
                      ApiFormat, EnvConfig, HarnessConfig, ModelSpec,
                      ProviderConfig, ProviderSpec)
-from .context import (AgentContext, PersistContext, SystemContext, ProjectContext,
+from .context import (AgentContext, PersistContext, ToolDesc, CustomToolDesc,
                       TurnContext, Prompt, Reasoning, ReasoningState, Answer, Compaction,
                       ToolCall, ReadToolCall, WriteToolCall, EditToolCall,
-                      GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall, SubagentToolCall, CustomToolCall)
+                      GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall,
+                      SubagentToolCall, SkillToolCall, CustomToolCall)
 from .misc import JsonValue, Status
 from .result import AgentResult
 
 __all__ = ["AgentConfig",
            "ApiFormat", "EnvConfig", "HarnessConfig", "ModelSpec", "ProviderConfig",
-           "ProviderSpec", "AgentContext", "PersistContext", "SystemContext",
-           "ProjectContext", "TurnContext", "Prompt", "Reasoning", "ReasoningState",
+           "ProviderSpec", "AgentContext", "PersistContext", "ToolDesc",
+           "CustomToolDesc", "TurnContext", "Prompt", "Reasoning", "ReasoningState",
            "Answer", "Compaction", "ToolCall", "ReadToolCall", "EditToolCall",
-           "WriteToolCall", "GrepToolCall", "GlobToolCall", "BashToolCall", "WebFetchToolCall", "SubagentToolCall", "CustomToolCall", "AgentResult", "Status", "JsonValue"]
+           "WriteToolCall", "GrepToolCall", "GlobToolCall", "BashToolCall", "WebFetchToolCall",
+           "SubagentToolCall", "SkillToolCall", "CustomToolCall", "AgentResult", "Status", "JsonValue"]

@@ -1,4 +1,33 @@
-# 设计思考：直接交付记录与子代理上下文
+# 迭代交接：上下文双向转换与运行结果观测
+
+## 2026-12-14 暂停点
+
+**当前是开发快照，尚未通过结构门禁。** 从 `9985390` 的文档基线继续施工，接口见 [设计契约](AGENT.md) 与[类图](mmds/agent-class-model.mmd)。下次先处理 CLI 工具的跨轮回收，再做联调验收。下方历史讨论中的递归上下文提案已经放弃。
+
+### 已完成的改动
+
+- `run` 等待收尾，`arun` 立即交付同轮结果。移除 `stream`、`astream`。`Harness.run/_run` 改为返回产品 `Status`，Agent 在收尾及释放运行锁后发布主终态；自定义 Harness 也需要迁移。
+- `AgentResult` 保留 `status`、`turns`、`subagent_ctxs`、`clits`、`events`。三个迭代器独立计数，读取不会删除记录。`events` 是 `(Status, session_id)` 列表，`getEventIter()` 不随终态退出。`Status.base()` 支持错误分段。CLI 服务从 `start()` 到 `stop()` 共享一份可观察的结果。
+- 常驻区改为 `system`、`instructions`、`tools`、`skills`。新增通用与产品专用工具声明、技能调用记录。Native 和 OpenCode 迁移到 `deserialize(actx, hctx)`。Harness 选择增量，Serializer 负责合入；移除了原来的消费游标。
+- 委派记录改用 `session_id`，父会话只保存启动请求和实际回执。OpenCode 从能核验父子关系的导出中提取各层独立子会话。看不到子历史不能推断子代理没有工作，也不能保证实时进度。
+- 迁移测试和乘法示例。Guide 恢复原教程案例、参考手册逐类说明和使用边界，按新接口重写执行观测、取消及并发示例。
+
+### 尚未完成，按优先级接手
+
+1. **修复 CLI 跨 Agent 回收。** 静态审查发现：A 用完工具后，B 可以借用同一实例启动下一轮。此时 `agentrig/agent.py` 的 `Agent.close()` 仍遍历挂载工具调用 `stop()`，可能误停 B。先写交错使用的回归，再让 A 只重试自己尚未完成清理的轮次，覆盖启动回滚和清理重试。修复任务已取消，尚未落地。
+2. **恢复结构门禁。** 类图为上述责任预留了 `Agent._pending_cleanup`，实现尚缺。最后实测 `python -m pytest -q tests/test_class_model_parity.py::test_class_fields_and_methods_match_class_models` 失败，唯一报告项为 `Agent: nonpub_fields_missing_in_code=['_pending_cleanup']`。不要仅补空字段或豁免检查，须验证实际清理行为。
+3. **核对跨产品计量。** `agentrig/harness/base.py` 的 `tokenUsage()` 可能直接传播产品投影的 `NotImplementedError`。用含 `Compaction` 的历史交给 Native 检验；不能准确计量应返回 `None`，与非法输入区分。此项来自静态审查，未修复。
+4. **补齐联调证据。** 确认默认装配与显式工具声明在真实请求中的区别，尤其是指导文本与正式工具定义；核对旧持久化格式及下游扩展迁移。检查临时译出目标到正式历史的引用交付，避免重复追加。共享记录不是不可变审计快照，文件路径也不保存当时正文；有复现需求时需另行归档材料。
+
+### 已有验证及其边界
+
+各批次定向验证发生在不同工作树状态，不能相加当作最终回归。上下文与持久化 34 项通过；结果与 CLI 85 项通过、1 项跳过；OpenCode 入口 169 项通过。Native 批次有一项超时夹具修正后单独通过。Agent、取消和 CLI 测试按范围分批执行，部分环境用例跳过。结构检查、配置入口和 CLI 联调一批为 18 通过、1 失败；最终成员检查结果见上文。
+
+OpenCode 1.19.5 CLI 配合本地假模型验证了第一层子会话、权限和压缩，多层及异常关联使用替身。真实模型套件只收集了 2 个用例，未运行；缺 `bwrap` 的沙箱路径未实测。未做最终全量回归，也未逐段运行 Guide 示例。
+
+---
+
+## 历史讨论：直接交付记录与子代理上下文
 
 > **历史讨论稿**。以下提案已由[正式契约](AGENT.md)取代。最终采用 `AgentResult.subagent_ctxs` 扁平索引独立子会话；父 `SubagentToolCall` 仅保留委派请求、响应及可选 `session_id`。下文的递归引用和代码示例不是现行接口。
 

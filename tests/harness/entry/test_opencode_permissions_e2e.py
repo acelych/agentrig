@@ -12,7 +12,8 @@ import pytest
 
 from agentrig import Json
 from agentrig import (
-    Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, Compaction, CustomToolCall, EnvConfigBuilder, ModelSpec, Prompt, ProviderSpec, Status,
+    Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, Compaction, CustomToolCall,
+    EnvConfigBuilder, ModelSpec, Prompt, ProviderSpec, Status, SubagentToolCall,
 )
 
 
@@ -34,8 +35,8 @@ def localOpenCode(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "opencode.db"))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("SHELL", "/bin/sh")
-    if subprocess.check_output(["opencode", "--version"], text=True, timeout=10).strip() != "1.19.4":
-        pytest.skip("This behavior is verified against OpenCode 1.19.4")
+    if subprocess.check_output(["opencode", "--version"], text=True, timeout=10).strip() not in {"1.19.4", "1.19.5"}:
+        pytest.skip("This behavior is verified against OpenCode 1.19.4 and 1.19.5")
     rig_home = tmp_path / "rig-home"
     monkeypatch.setattr(EnvConfigBuilder, "HOME", rig_home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
@@ -155,7 +156,8 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
         with Agent(builder) as agent:
             result = agent.run(context, "Run the main and child permission probes.")
 
-    assert result.status is Status.SUCCEEDED, result.error
+    assert result.status is Status.SUCCEEDED, result.events
+    assert all(turn is stored for turn, stored in zip(result.turns, context.turns, strict=True))
     if policy != "auto":
         assert requests
         tool_lists = [{item["function"]["name"] for item in request.get("tools", [])}
@@ -177,6 +179,16 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
     assert feedback.keys() == {"allowed", "blocked", "read", "child-task", "child-read"}
     assert all("workspace read succeeded" in feedback[key] for key in ("read", "child-read"))
     assert "Child finished" in feedback["child-task"]
+    task, = [turn for turn in result.turns if isinstance(turn, SubagentToolCall)]
+    child = result.subagent_ctxs[task.session_id]
+    assert not hasattr(task, "context") and child.id != task.session_id
+    assert [turn.content for turn in child.turns if isinstance(turn, Prompt)] == [child_prompt]
+    assert [turn.content for turn in child.turns if isinstance(turn, Answer)] == ["Child finished"]
+    assert list(result.getTurnsIter(task.session_id)) == child.turns
+    assert [status for status, source in result.events if source == task.session_id] == [
+        Status.RUNNING, Status.UPDATED, Status.SUCCEEDED,
+    ]
+    assert result.events[-1] == (Status.SUCCEEDED, None)
 
 
 def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
@@ -217,8 +229,8 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
         ))
         with Agent(builder) as agent:
             first = agent.run(context, first_prompt)
-            assert first.status is Status.SUCCEEDED, (first.error, requests)
-            assert first.text == first_answer, requests
+            assert first.status is Status.SUCCEEDED, (first.events, requests)
+            assert [turn.content for turn in first.turns if isinstance(turn, Answer)] == [first_answer], requests
             compaction, = [turn for turn in context.turns if isinstance(turn, Compaction)]
             assert compaction.content == summary_text
             assert compaction.replaces_through == old_answer.id and compaction.continuation
@@ -227,8 +239,8 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
             context.turns.insert(1, old_tool)
             first_history = [turn.toJson() for turn in context.turns]
             second = agent.run(context, second_prompt)
-            assert second.status is Status.SUCCEEDED, second.error
-            assert second.text == second_answer
+            assert second.status is Status.SUCCEEDED, second.events
+            assert [turn.content for turn in second.turns if isinstance(turn, Answer)] == [second_answer]
             compacted = [turn for turn in context.turns if isinstance(turn, Compaction)]
             assert len(compacted) == 2 and compacted[1].content == second_summary
             assert compacted[1].replaces_through == first_history[-1]["id"]
@@ -238,8 +250,8 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
             context = AgentContext.load(context.id, storage)
             assert [turn.toJson() for turn in context.turns] == saved_turns
             third = agent.run(context, third_prompt)
-            assert third.status is Status.SUCCEEDED, third.error
-            assert third.text == third_answer
+            assert third.status is Status.SUCCEEDED, third.events
+            assert [turn.content for turn in third.turns if isinstance(turn, Answer)] == [third_answer]
 
     assert [turn.toJson() for turn in context.turns[:3]] == [turn.toJson() for turn in (old_prompt, old_tool, old_answer)]
     assert [turn.toJson() for turn in context.turns[:len(first_history)]] == first_history

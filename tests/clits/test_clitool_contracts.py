@@ -1,55 +1,10 @@
-from types import MappingProxyType
-
 import pytest
 
-from agentrig import AgentConfigBuilder, AgentResult, CliToolResult
+from agentrig import AgentConfigBuilder
 from agentrig.harness import HarnessFactory, NativeHarnessFactory, OpenCodeHarnessFactory
 
 
 pytestmark = pytest.mark.unit
-
-
-@pytest.fixture
-def cli_result():
-    return CliToolResult("report")
-
-
-def test_set_cli_tools_copies_mapping_and_replaces_results(cli_result):
-    result = AgentResult()
-    assert result.cli_tools == {}
-    source = {cli_result.name: cli_result}
-
-    assert result.setCliTools(MappingProxyType(source)) is result
-    source.clear()
-    assert result.cli_tools[cli_result.name] is cli_result
-
-    result.setCliTools({})
-    assert result.cli_tools == {}
-
-
-@pytest.mark.parametrize(
-    ("invalid_input", "key", "error"),
-    [
-        ("non-mapping", None, TypeError),
-        ("key", 1, TypeError),
-        ("key", "", ValueError),
-        ("key", "wrong_name", ValueError),
-        ("value", "invalid", TypeError),
-    ],
-)
-def test_invalid_cli_tool_results_preserve_previous_mapping(cli_result, invalid_input, key, error):
-    result = AgentResult().setCliTools({cli_result.name: cli_result})
-    previous = result.cli_tools.copy()
-    new_result = CliToolResult("new")
-    candidate = {new_result.name: new_result}
-    if invalid_input == "non-mapping":
-        candidate = list(candidate.items())
-    else:
-        candidate[key] = cli_result if invalid_input == "key" else {}
-
-    with pytest.raises(error):
-        result.setCliTools(candidate)
-    assert result.cli_tools == previous
 
 
 def test_base_factory_does_not_grant_command_execution():

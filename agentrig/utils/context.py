@@ -13,24 +13,28 @@ from threading import Lock
 from time import time_ns
 from uuid import uuid4
 
-from .misc import Json, Status
+from .misc import Json, JsonValue, Status
 
 
-class SystemContext:
-    def __init__(self, meta="", tools="", skills=None):
-        self.meta = meta
-        self.tools = tools
+class PersistContext:
+    def __init__(self, system: str | None = None,
+                 instructions: list[str | Path] | None = None,
+                 tools: list[ToolDesc] | None = None,
+                 skills: Mapping[str, tuple[str, str | Path]] | None = None):
+        if instructions is not None and not isinstance(instructions, list):
+            raise ValueError("instructions must be a list")
+        if tools is not None and not isinstance(tools, list):
+            raise ValueError("tools must be a list")
         if skills is not None and not isinstance(skills, Mapping):
             raise ValueError("skills must be a mapping")
-        self.skills = {}
-        for name, pair in (skills or {}).items():
-            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-                raise ValueError("skill must contain cue and path")
-            self.skills[name] = (pair[0], self.path(pair[1]))
+        self.system = system
+        self.instructions = [] if instructions is None else list(instructions)
+        self.tools = [] if tools is None else list(tools)
+        self.skills = {} if skills is None else dict(skills)
         self.validate()
 
     @staticmethod
-    def path(value):
+    def path(value: str | Path) -> Path:
         if not isinstance(value, (str, Path)):
             raise TypeError("path must be str or Path")
         return Path(value)
@@ -41,80 +45,146 @@ class SystemContext:
             raise ValueError("invalid document fields")
 
     def validate(self):
-        if not isinstance(self.meta, str) or not isinstance(self.tools, str):
-            raise ValueError("meta and tools must be strings")
-        if not isinstance(self.skills, Mapping):
-            raise ValueError("skills must be a mapping")
+        if self.system is not None and not isinstance(self.system, str):
+            raise ValueError("system must be a string or None")
+        if not isinstance(self.instructions, list) or any(
+                not isinstance(entry, (str, Path)) for entry in self.instructions):
+            raise ValueError("instructions must contain strings or paths")
+        if not isinstance(self.tools, list) or any(not isinstance(tool, ToolDesc) for tool in self.tools):
+            raise ValueError("tools must be a list of ToolDesc")
+        for tool in self.tools:
+            tool.validate()
+        if not isinstance(self.skills, dict):
+            raise ValueError("skills must be a dictionary")
         for name, pair in self.skills.items():
             if (not isinstance(name, str) or not name or
-                not isinstance(pair, tuple) or len(pair) != 2 or
-                not isinstance(pair[0], str) or not isinstance(pair[1], Path)):
+                    not isinstance(pair, tuple) or len(pair) != 2 or
+                    not isinstance(pair[0], str) or not isinstance(pair[1], (str, Path))):
                 raise ValueError("invalid skill")
 
+    def merge(self, source: PersistContext) -> None:
+        """Apply a supplied fragment to this context in place."""
+        if not isinstance(source, PersistContext):
+            raise TypeError("source must be a PersistContext")
+        self.validate()
+        source.validate()
+        if source.system is not None:
+            self.system = source.system
+        self.instructions.extend(source.instructions)
+        self.tools.extend(source.tools)
+        self.skills.update(source.skills)
+
     def toJson(self):
         self.validate()
-        return {"meta": self.meta, "tools": self.tools,
-                "skills": {name: [cue, str(path)] for name, (cue, path) in self.skills.items()}}
+
+        def encodeMaterial(value):
+            return {"path": str(value)} if isinstance(value, Path) else value
+
+        return {
+            "system": self.system,
+            "instructions": [encodeMaterial(entry) for entry in self.instructions],
+            "tools": [tool.toJson() for tool in self.tools],
+            "skills": {name: [cue, encodeMaterial(body)] for name, (cue, body) in self.skills.items()},
+        }
 
     @classmethod
     def fromJson(cls, value):
-        cls.validateKeys(value, ("meta", "tools", "skills"))
+        cls.validateKeys(value, ("system", "instructions", "tools", "skills"))
+        if not isinstance(value["instructions"], list) or not isinstance(value["tools"], list):
+            raise ValueError("instructions and tools must be arrays")
         if not isinstance(value["skills"], dict):
             raise ValueError("skills must be an object")
-        for pair in value["skills"].values():
-            if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str):
+
+        def decodeMaterial(entry):
+            if isinstance(entry, str):
+                return entry
+            cls.validateKeys(entry, ("path",))
+            if not isinstance(entry["path"], str):
+                raise ValueError("path must be a string in JSON")
+            return cls.path(entry["path"])
+
+        skills = {}
+        for name, pair in value["skills"].items():
+            if not isinstance(pair, list) or len(pair) != 2:
                 raise ValueError("invalid skill document")
-        return cls(value["meta"], value["tools"], value["skills"])
+            skills[name] = (pair[0], decodeMaterial(pair[1]))
+        return cls(value["system"], [decodeMaterial(entry) for entry in value["instructions"]],
+                   [ToolDesc.fromJson(tool) for tool in value["tools"]], skills)
 
 
-class ProjectContext:
-    def __init__(self, texts=None, files=None):
-        if texts is not None and not isinstance(texts, list):
-            raise ValueError("texts must be a list")
-        if files is not None and not isinstance(files, list):
-            raise ValueError("files must be a list")
-        self.texts = list(texts) if texts is not None else []
-        self.files = [SystemContext.path(p) for p in (files or [])]
+class ToolDesc:
+    def __init__(self, name: str | None = None, description: str | None = None,
+                 parameters: Mapping[str, JsonValue] | None = None,
+                 strict: bool | None = None, defer_loading: bool | None = None):
+        self.name = name
+        self.description = description
+        self.parameters = self._copyJson(parameters)
+        self.strict = strict
+        self.defer_loading = defer_loading
         self.validate()
 
+    @staticmethod
+    def _copyJson(value):
+        ToolCall.validateJsonValue(value)
+
+        def copyValue(item):
+            if isinstance(item, Mapping):
+                return {key: copyValue(child) for key, child in item.items()}
+            if isinstance(item, list):
+                return [copyValue(child) for child in item]
+            return item
+
+        return copyValue(value)
+
     def validate(self):
-        if not isinstance(self.texts, list) or any(not isinstance(t, str) for t in self.texts):
-            raise ValueError("texts must be a list of strings")
-        if not isinstance(self.files, list) or any(not isinstance(p, Path) for p in self.files):
-            raise ValueError("files must be a list of paths")
+        if any(value is not None and not isinstance(value, str) for value in (self.name, self.description)):
+            raise ValueError("name and description must be strings or None")
+        if self.parameters is not None:
+            if not isinstance(self.parameters, Mapping):
+                raise ValueError("parameters must be an object or None")
+            ToolCall.validateJsonValue(self.parameters)
+        if any(value is not None and type(value) is not bool for value in (self.strict, self.defer_loading)):
+            raise ValueError("strict and defer_loading must be booleans or None")
 
     def toJson(self):
         self.validate()
-        return {"texts": list(self.texts), "files": [str(p) for p in self.files]}
+        return {"name": self.name, "description": self.description, "parameters": self._copyJson(self.parameters),
+                "strict": self.strict, "defer_loading": self.defer_loading}
 
     @classmethod
     def fromJson(cls, value):
-        SystemContext.validateKeys(value, ("texts", "files"))
-        if not isinstance(value["files"], list) or any(not isinstance(p, str) for p in value["files"]):
-            raise ValueError("files must be a list of strings")
-        return cls(value["texts"], value["files"])
+        if isinstance(value, Mapping) and ("harness" in value or "custom" in value):
+            return CustomToolDesc.fromJson(value)
+        PersistContext.validateKeys(value, ("name", "description", "parameters", "strict", "defer_loading"))
+        return cls(**value)
 
 
-class PersistContext:
-    def __init__(self, system=None, project=None):
-        self.system = SystemContext() if system is None else system
-        self.project = ProjectContext() if project is None else project
-        self.validate()
+class CustomToolDesc(ToolDesc):
+    def __init__(self, harness: str, custom: dict[str, JsonValue], *, name: str | None = None,
+                 description: str | None = None, parameters: Mapping[str, JsonValue] | None = None,
+                 strict: bool | None = None, defer_loading: bool | None = None):
+        if not isinstance(custom, dict):
+            raise ValueError("custom must be a dictionary")
+        self.harness = harness
+        self.custom = self._copyJson(custom)
+        super().__init__(name, description, parameters, strict, defer_loading)
 
     def validate(self):
-        if not isinstance(self.system, SystemContext) or not isinstance(self.project, ProjectContext):
-            raise ValueError("persist requires system and project contexts")
-        self.system.validate()
-        self.project.validate()
+        super().validate()
+        if not isinstance(self.harness, str) or not self.harness:
+            raise ValueError("harness must be a nonempty string")
+        if not isinstance(self.custom, dict):
+            raise ValueError("custom must be a dictionary")
+        ToolCall.validateJsonValue(self.custom)
 
     def toJson(self):
-        self.validate()
-        return {"system": self.system.toJson(), "project": self.project.toJson()}
+        return super().toJson() | {"harness": self.harness, "custom": self._copyJson(self.custom)}
 
     @classmethod
     def fromJson(cls, value):
-        SystemContext.validateKeys(value, ("system", "project"))
-        return cls(SystemContext.fromJson(value["system"]), ProjectContext.fromJson(value["project"]))
+        PersistContext.validateKeys(value, ("name", "description", "parameters", "strict", "defer_loading",
+                                            "harness", "custom"))
+        return cls(**value)
 
 
 class ReasoningState(str, Enum):
@@ -145,7 +215,7 @@ class TurnContext(ABC):
         types = {"prompt": Prompt, "reasoning": Reasoning, "answer": Answer, "compaction": Compaction,
                  "read": ReadToolCall, "write": WriteToolCall, "edit": EditToolCall, "grep": GrepToolCall,
                  "glob": GlobToolCall, "bash": BashToolCall, "webfetch": WebFetchToolCall,
-                 "subagent": SubagentToolCall, "custom": CustomToolCall}
+                 "subagent": SubagentToolCall, "skill": SkillToolCall, "custom": CustomToolCall}
         kind = value["type"]
         if kind not in types:
             raise ValueError("unknown turn type")
@@ -155,10 +225,7 @@ class TurnContext(ABC):
         arguments = dict(value)
         del arguments["type"]
         if issubclass(target, ToolCall):
-            statuses = {status.name.lower(): status for status in (
-                Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.TIMEOUT,
-                Status.REJECTED, Status.UNSUPPORTED,
-            )}
+            statuses = {status.name.lower(): status for status in Status}
             status = arguments.get("status")
             if not isinstance(status, str) or status not in statuses:
                 raise ValueError("invalid tool status document")
@@ -178,7 +245,7 @@ class Prompt(TurnContext):
         self.content = content
         if files is not None and not isinstance(files, (list, tuple)):
             raise ValueError("files must be a sequence")
-        self.files = [SystemContext.path(p) for p in (files or [])]
+        self.files = [PersistContext.path(p) for p in (files or [])]
         if skills is not None and not isinstance(skills, list):
             raise ValueError("skills must be a list")
         self.skills = list(skills) if skills is not None else []
@@ -295,7 +362,8 @@ class ToolCall(TurnContext, ABC):
             raise ValueError("invalid tool identity")
         if not isinstance(self.status, Status):
             raise TypeError("tool status must be a Status member")
-        if self.status in (Status.PENDING, Status.RUNNING):
+        if self.status.base() not in (Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.TIMEOUT,
+                                      Status.UNSUPPORTED, Status.REJECTED):
             raise ValueError("tool status must be terminal")
         if self.error is not None and (not isinstance(self.error, str) or not self.error):
             raise ValueError("invalid tool error")
@@ -310,7 +378,7 @@ class ToolCall(TurnContext, ABC):
 class ReadToolCall(ToolCall):
     def __init__(self, call_id, status, path, content, truncated, offset=None, limit=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.path, self.offset, self.limit = SystemContext.path(path), offset, limit
+        self.path, self.offset, self.limit = PersistContext.path(path), offset, limit
         self.content, self.truncated = content, truncated
         self.validate()
 
@@ -328,7 +396,7 @@ class ReadToolCall(ToolCall):
 class WriteToolCall(ToolCall):
     def __init__(self, call_id, status, path, content, existed=None, output="", error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.path, self.content, self.existed, self.output = SystemContext.path(path), content, existed, output
+        self.path, self.content, self.existed, self.output = PersistContext.path(path), content, existed, output
         self.validate()
 
     def validate(self):
@@ -343,7 +411,7 @@ class WriteToolCall(ToolCall):
 class EditToolCall(ToolCall):
     def __init__(self, call_id, status, path, line, before, after, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.path, self.line, self.before, self.after = SystemContext.path(path), line, before, after
+        self.path, self.line, self.before, self.after = PersistContext.path(path), line, before, after
         self.validate()
 
     def validate(self):
@@ -358,7 +426,7 @@ class EditToolCall(ToolCall):
 class GrepToolCall(ToolCall):
     def __init__(self, call_id, status, pattern, matches, truncated, path=None, include=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.pattern, self.path, self.include = pattern, None if path is None else SystemContext.path(path), include
+        self.pattern, self.path, self.include = pattern, None if path is None else PersistContext.path(path), include
         if not isinstance(matches, (tuple, list)):
             raise ValueError("matches must be a sequence")
         self.matches, self.truncated = tuple(deepcopy(matches)), truncated
@@ -381,8 +449,8 @@ class GlobToolCall(ToolCall):
         super().__init__(call_id, status, error, id=id)
         if not isinstance(matches, (tuple, list)):
             raise ValueError("matches must be a sequence")
-        self.pattern, self.path = pattern, None if path is None else SystemContext.path(path)
-        self.matches, self.truncated = tuple(SystemContext.path(p) for p in matches), truncated
+        self.pattern, self.path = pattern, None if path is None else PersistContext.path(path)
+        self.matches, self.truncated = tuple(PersistContext.path(p) for p in matches), truncated
         self.validate()
 
     def validate(self):
@@ -412,24 +480,46 @@ class WebFetchToolCall(ToolCall):
                                   "content_type": self.content_type, "truncated": self.truncated}
 
 class SubagentToolCall(ToolCall):
-    def __init__(self, call_id, status, agent_type, description, prompt, output="", task_id=None, error=None, *, id=None):
+    def __init__(self, call_id, status, agent_type, description, prompt, output="", session_id=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.agent_type, self.description, self.prompt, self.output, self.task_id = agent_type, description, prompt, output, task_id
+        self.agent_type, self.description, self.prompt = agent_type, description, prompt
+        self.output, self.session_id = output, session_id
         self.validate()
 
     def validate(self):
         super().validate()
-        if not all(isinstance(v, str) for v in (self.agent_type, self.description, self.prompt, self.output)) or (self.task_id is not None and not isinstance(self.task_id, str)):
+        if (not all(isinstance(v, str) for v in (self.agent_type, self.description, self.prompt, self.output))
+                or (self.session_id is not None and not isinstance(self.session_id, str))):
             raise ValueError("invalid subagent result")
 
     def toJson(self):
         return super().toJson() | {"type": "subagent", "agent_type": self.agent_type, "description": self.description,
-                                  "prompt": self.prompt, "output": self.output, "task_id": self.task_id}
+                                  "prompt": self.prompt, "output": self.output, "session_id": self.session_id}
+
+
+class SkillToolCall(ToolCall):
+    def __init__(self, call_id: str, status: Status, name: str, output: str,
+                 directory: str | Path | None = None, error: str | None = None, *, id: str | None = None):
+        super().__init__(call_id, status, error, id=id)
+        self.name = name
+        self.output = output
+        self.directory = None if directory is None else PersistContext.path(directory)
+        self.validate()
+
+    def validate(self):
+        super().validate()
+        if (not isinstance(self.name, str) or not self.name.strip() or not isinstance(self.output, str)
+                or (self.directory is not None and not isinstance(self.directory, Path))):
+            raise ValueError("invalid skill result")
+
+    def toJson(self):
+        return super().toJson() | {"type": "skill", "name": self.name, "output": self.output,
+                                  "directory": None if self.directory is None else str(self.directory)}
 
 class BashToolCall(ToolCall):
     def __init__(self, call_id, status, command, stdout, stderr, workdir=None, input=None, exit_code=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.command, self.workdir, self.input = command, None if workdir is None else SystemContext.path(workdir), input
+        self.command, self.workdir, self.input = command, None if workdir is None else PersistContext.path(workdir), input
         self.exit_code, self.stdout, self.stderr = exit_code, stdout, stderr
         self.validate()
 
@@ -515,7 +605,7 @@ class AgentContext:
 
     @classmethod
     def fromJson(cls, value):
-        SystemContext.validateKeys(value, ("id", "revision", "persist", "turns"))
+        PersistContext.validateKeys(value, ("id", "revision", "persist", "turns"))
         if not isinstance(value["id"], str) or not value["id"]:
             raise ValueError("context document requires id")
         if type(value["revision"]) is not int or value["revision"] < 0:

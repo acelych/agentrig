@@ -1,7 +1,8 @@
-"""Background cancellation and resource cleanup with real subprocesses."""
+"""Background launch, cancellation, and process cleanup."""
 
 from contextlib import closing
 import os
+from queue import Queue
 import signal
 import sys
 from threading import Event, Thread
@@ -12,6 +13,9 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt, St
 import agentrig.agent as agent_module
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer
 import agentrig.harness as products
+
+
+pytestmark = pytest.mark.integration
 
 
 class ProcessContext(HarnessContext):
@@ -88,29 +92,18 @@ class ProcessFactory(HarnessFactory):
 
 
 @pytest.fixture
-def process_product(monkeypatch):
+def process_builder(monkeypatch):
     monkeypatch.setattr(products, "ProcessFactory", ProcessFactory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "ProcessFactory"])
-    instances = []
-    create = ProcessFactory.createHarness
-
-    def create_product(config):
-        harness = create(config)
-        instances.append(harness)
-        return harness
-
-    monkeypatch.setattr(ProcessFactory, "createHarness", create_product)
-    return AgentConfigBuilder().harness.name(ProcessFactory.name), instances
+    return AgentConfigBuilder().harness.name(ProcessFactory.name)
 
 
-@pytest.mark.integration
-def test_cancellation_before_worker_runs_allows_retrying_same_prompt(process_product, monkeypatch):
-    builder, _ = process_product
-    context, prompt = AgentContext(), Prompt("retry")
-    with Agent(builder) as agent:
+def test_cancellation_before_worker_runs_allows_retrying_same_prompt(process_builder, monkeypatch):
+    prior, prompt = Prompt("old"), Prompt("retry")
+    context = AgentContext(turns=[prior])
+    with Agent(process_builder) as agent:
         class CancelBeforeStart(Thread):
             def start(self):
-                assert context.turns[-1] is prompt
                 agent.cancel()
                 super().start()
 
@@ -118,54 +111,57 @@ def test_cancellation_before_worker_runs_allows_retrying_same_prompt(process_pro
             fault.setattr(agent_module, "Thread", CancelBeforeStart)
             result = agent.arun(context, prompt)
             assert list(result.getTurnsIter()) == []
-        assert not context.turns
+        assert context.turns == [prior]
         assert result.status is Status.CANCELLED
         assert result.events == [(Status.CANCELLED, None)]
         retry = agent.run(context, prompt)
         assert retry.status is Status.SUCCEEDED
-        assert retry.turns[0] is context.turns[0] is prompt
+        assert retry.turns[0] is context.turns[1] is prompt
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("interrupted", [False, True], ids=["start-fails", "start-interrupted"])
-def test_failed_thread_start_discards_temporary_prompt_and_releases_locks(process_product, monkeypatch, interrupted):
-    builder, instances = process_product
+def test_failed_thread_start_discards_temporary_prompt_and_releases_locks(process_builder, monkeypatch, interrupted):
     prior, prompt = Prompt("old"), Prompt("retry")
     context = AgentContext(turns=[prior])
-    attempted = []
+    attempted = Queue()
+    commands = Queue()
 
     class FailedStart(Thread):
         def start(self):
-            attempted.append(self)
+            attempted.put(self)
             if interrupted:
                 super().start()
                 raise KeyboardInterrupt
-            raise RuntimeError("cannot start thread")
+            raise RuntimeError
 
-    with Agent(builder) as agent:
+    def unexpected_execution(*args, **kwargs):
+        commands.put(args)
+        raise AssertionError("a rejected launch reached execution")
+
+    with Agent(process_builder) as agent:
         with monkeypatch.context() as fault:
             fault.setattr(agent_module, "Thread", FailedStart)
+            fault.setattr(agent.exe, "execute", unexpected_execution)
             if interrupted:
                 with pytest.raises(KeyboardInterrupt):
                     agent.arun(context, prompt)
-                attempted[0].join(5)
-                assert not attempted[0].is_alive()
+                worker = attempted.get_nowait()
+                worker.join(5)
+                assert not worker.is_alive()
             else:
                 result = agent.arun(context, prompt)
                 assert result.status is Status.FAILED
                 assert result.events == [(Status.FAILED, None)]
                 assert list(result.getTurnsIter()) == []
         assert context.turns == [prior]
-        assert instances[0].outcome is None
+        assert commands.empty()
         retry = agent.run(context, prompt)
         assert retry.status is Status.SUCCEEDED
         assert retry.turns[0] is context.turns[1] is prompt
 
 
-@pytest.mark.integration
-def test_execution_callback_cannot_deadlock_concurrent_agent_close(process_product):
-    builder, _ = process_product
-    agent = Agent(builder)
+def test_execution_callback_cannot_deadlock_concurrent_agent_close(process_builder):
+    agent = Agent(process_builder)
     execution, workspace = agent.exe, agent.cfg.env.workspace
     callback_entered, allow_callback_close = Event(), Event()
     callback_errors, close_errors, outcomes = [], [], []
@@ -213,14 +209,20 @@ def test_execution_callback_cannot_deadlock_concurrent_agent_close(process_produ
     assert outcome.status is Status.CANCELLED
 
 
-@pytest.mark.integration
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
 @pytest.mark.parametrize("scenario, expected", [("cancel", Status.CANCELLED), ("duplicate", Status.FAILED)])
-def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_product, scenario, expected):
-    builder, instances = process_product
+def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_builder, monkeypatch, scenario, expected):
+    harnesses = Queue()
+
+    def create_harness(config):
+        harness = ProcessHarness(config, ProcessSerializer())
+        harnesses.put(harness)
+        return harness
+
+    monkeypatch.setattr(ProcessFactory, "createHarness", create_harness)
     context = AgentContext()
-    with Agent(builder) as agent:
-        harness, = instances
+    with Agent(process_builder) as agent:
+        harness = harnesses.get_nowait()
         result = agent.arun(context, scenario)
         try:
             assert harness.ready.wait(5)

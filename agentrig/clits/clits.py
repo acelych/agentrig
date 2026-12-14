@@ -156,11 +156,9 @@ class CliTool(ABC):
             return result.clits[cls.name]
 
     def start(self, socket_path: Path) -> CliToolResult:
-        if self._socket is not None or (self._thread is not None and self._thread.is_alive()):
+        if self._socket is not None or self._thread is not None:
             raise RuntimeError("CLI tool already started")
-        path = Path(socket_path).absolute()
         result = self._result = CliToolResult(self.name)
-        self._thread = None
         self._cancel_requested.clear()
         payload_limit = 1024 * 1024
         frame_limit = 8 * payload_limit
@@ -252,6 +250,10 @@ class CliTool(ABC):
             return frame
 
         def serve():
+            with result._condition:
+                # If Thread.start() raised after launching us, startup owns rollback.
+                if result.status is not Status.RUNNING:
+                    return
             failed = False
             try:
                 readiness = poll()
@@ -347,43 +349,44 @@ class CliTool(ABC):
                     listener.shutdown(socket.SHUT_RDWR)
                     Path(listener.getsockname()).unlink(missing_ok=True)
                     listener.close()
-                except OSError as exc:
+                except BaseException as exc:
                     result.errors.append(f"CLI tool cleanup failed: {exc}")
                 else:
                     self._socket = None
                 finally:
                     with result._condition:
-                        if failed or self._socket is not None:
+                        if failed:
                             result.status = Status.FAILED
+                        elif self._socket is not None:
+                            result.status = Status.FAILED_CLEANUP
                         else:
                             result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
                         result._condition.notify_all()
 
         # One UTF-8 JSON line each way. Keeping the reply payload as JSON text
         # lets the server count submissions even when their JSON cannot be parsed.
+        bound = False
         try:
-            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                listener.bind(str(path))
-            except BaseException:
-                listener.close()
-                raise
-            self._socket = listener
+            path = Path(socket_path).absolute()
+            listener = self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            bound = True
             listener.listen()
             listener.setblocking(False)
             thread = Thread(target=serve, daemon=True, name=f"agentrig-cli-{result.name}")
-            result.status = Status.RUNNING
-            self._thread = thread
-            thread.start()
+            with result._condition:
+                thread.start()
+                self._thread = thread
+                result.status = Status.RUNNING
         except BaseException as exc:
-            self._thread = None
             result.errors.append(f"CLI tool startup failed: {exc}")
             try:
                 if self._socket is not None:
                     try:
-                        Path(listener.getsockname()).unlink(missing_ok=True)
+                        if bound:
+                            path.unlink(missing_ok=True)
                         listener.close()
-                    except OSError as cleanup_error:
+                    except BaseException as cleanup_error:
                         result.errors.append(f"CLI tool cleanup failed: {cleanup_error}")
                     else:
                         self._socket = None
@@ -404,8 +407,7 @@ class CliTool(ABC):
                     self._cancel_requested.set()
             return result
 
-        # The first wait reports the worker's outcome even if it already exited.
-        # A subsequent stop acknowledges that outcome and settles any cleanup.
+        # The first wait reports the worker's outcome. A later stop can retry cleanup.
         if thread is current_thread():
             raise RuntimeError("Cannot wait for a CLI tool from its callback")
         if thread is not None:
@@ -418,24 +420,30 @@ class CliTool(ABC):
                             if result.status is Status.RUNNING:
                                 self._cancel_requested.set()
                         thread.join()
+                        self._thread = None
                         raise
             thread.join()
             self._thread = None
             return result
         if listener is not None:
-            # The retained listener's latest cleanup diagnostic was appended last.
-            if result.errors:
-                result.errors.pop()
+            cleanup_error = None
             try:
                 if listener.fileno() != -1:
-                    Path(listener.getsockname()).unlink(missing_ok=True)
+                    path = listener.getsockname()
+                    if path:
+                        Path(path).unlink(missing_ok=True)
                     listener.close()
             except OSError as exc:
-                result.errors.append(f"CLI tool cleanup failed: {exc}")
-                return result
-            self._socket = None
-        with result._condition:
-            if result.status is Status.FAILED:
-                result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
-                result._condition.notify_all()
+                cleanup_error = exc
+            with result._condition:
+                # Only the trailing diagnostic belongs to the outstanding cleanup.
+                if result.errors:
+                    result.errors.pop()
+                if cleanup_error is not None:
+                    result.errors.append(f"CLI tool cleanup failed: {cleanup_error}")
+                else:
+                    self._socket = None
+                    if result.status is Status.FAILED_CLEANUP:
+                        result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
+                        result._condition.notify_all()
         return result

@@ -214,7 +214,8 @@ class NativeHarness(Harness):
                     assistant["reasoning_content"] = reply["reasoning"]
                 hctx.messages.append(assistant)
                 # Text is independently verifiable. Deliver each tool request only with its reply.
-                emit([{key: value for key, value in assistant.items() if key != "tool_calls"}])
+                if assistant["content"] is not None or "reasoning_content" in assistant:
+                    emit([{key: value for key, value in assistant.items() if key != "tool_calls"}])
                 if not calls:
                     return Status.SUCCEEDED
                 for call, wire_call in zip(calls, assistant["tool_calls"]):

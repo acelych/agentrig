@@ -141,7 +141,7 @@ class Harness(ABC):
 
     def run(self, execution: Execution, context: AgentContext, result: AgentResult,
             on_turn: Callable[[TurnContext], None] | None = None) -> Status:
-        """Return the product outcome for the Agent to publish after round cleanup."""
+        """Run a validated context and return the product outcome for the Agent."""
         if not isinstance(execution, Execution):
             raise TypeError("execution must be an Execution")
         if not isinstance(context, AgentContext):
@@ -153,7 +153,6 @@ class Harness(ABC):
         try:
             if self.state is not HarnessState.READY:
                 raise RuntimeError(f"Harness is {self.state.value}")
-            context.validate()
             self.state = HarnessState.RUNNING
             try:
                 try:
@@ -163,7 +162,7 @@ class Harness(ABC):
                 except NotImplementedError:
                     return Status.UNSUPPORTED
                 status = self._run(execution, context, product, result, on_turn=on_turn)
-                if not isinstance(status, Status) or status.base() not in {
+                if not isinstance(status, Status) or status not in {
                     Status.SUCCEEDED, Status.FAILED, Status.CANCELLED,
                     Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED,
                 }:

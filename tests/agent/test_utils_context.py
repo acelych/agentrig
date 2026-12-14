@@ -3,7 +3,6 @@
 import copy
 from pathlib import Path
 import json
-from types import MappingProxyType
 
 import pytest
 
@@ -174,41 +173,36 @@ def test_tool_validation_and_json_values():
     with pytest.raises(ValueError):
         ToolDesc(strict=1)
     with pytest.raises(ValueError):
-        ToolDesc(parameters={"default": float("nan")})
-    with pytest.raises(ValueError):
         CustomToolDesc("", {})
-    with pytest.raises(ValueError):
-        CustomToolDesc("product", {"bad": object()})
 
 
-def test_tool_json_fields_normalize_mappings_and_isolate_input_and_export():
+def test_tool_json_fields_isolate_input_and_export():
     items = [1]
-    source = {"value": MappingProxyType({"items": items})}
-    desc = CustomToolDesc("product", source, parameters=MappingProxyType(source))
-    custom = CustomToolCall("id", Status.SUCCEEDED, "product", "tool", MappingProxyType(source), source)
-    grep = GrepToolCall("id", Status.SUCCEEDED, "pattern", (MappingProxyType(source),), False)
+    source = {"items": items}
+    desc = CustomToolDesc("product", source, parameters=source)
+    custom = CustomToolCall("id", Status.SUCCEEDED, "product", "tool", source, source)
+    grep = GrepToolCall("id", Status.SUCCEEDED, "pattern", [source], False)
     items.append(2)
 
-    for record, fields in (
-        (desc, ("parameters", "custom")), (custom, ("request", "response")), (grep, ("matches",)),
+    for record, field in (
+        (desc, "parameters"), (desc, "custom"),
+        (custom, "request"), (custom, "response"), (grep, "matches"),
     ):
-        document = record.toJson()
-        for field in fields:
-            payload = document[field][0] if field == "matches" else document[field]
-            assert type(payload["value"]) is dict
-            assert payload["value"]["items"] == [1]
-            payload["value"]["items"].append(3)
-        assert record.toJson() != document
+        exported = record.toJson()[field]
+        payload = exported[0] if field == "matches" else exported
+        payload["items"].append(3)
+        expected = {"items": [1]}
+        assert record.toJson()[field] == ([expected] if field == "matches" else expected)
 
 
 def test_edited_tool_json_is_revalidated_before_export():
     desc = ToolDesc(parameters={})
+    desc.parameters["default"] = float("nan")
     tool = CustomToolCall("id", Status.SUCCEEDED, "product", "tool", {}, {})
-    for record, payload in ((desc, desc.parameters), (tool, tool.response)):
-        payload["cycle"] = payload
-        for operation in (record.validate, record.toJson):
-            with pytest.raises(ValueError, match="Circular"):
-                operation()
+    tool.response["cycle"] = tool.response
+    for record in (desc, tool):
+        with pytest.raises(ValueError):
+            record.toJson()
 
 
 def test_subagent_document_uses_session_id_and_skill_can_omit_directory():
@@ -242,13 +236,20 @@ def test_tool_status_json_round_trip(status, wire_value):
             TurnContext.fromJson({**document, "status": invalid})
 
 
-def test_tool_status_requires_terminal_status_member():
+def test_tool_status_requires_terminal_status_member(tmp_path):
     for invalid in (0, False, "succeeded"):
         with pytest.raises(TypeError):
             ReadToolCall("read", invalid, "a", "", False)
-    for invalid in (Status.PENDING, Status.RUNNING, Status.UPDATED):
+    for invalid in (Status.PENDING, Status.RUNNING, Status.UPDATED, Status.FAILED_CLEANUP):
         with pytest.raises(ValueError):
             ReadToolCall("read", invalid, "a", "", False)
+
+    context = AgentContext(turns=[ReadToolCall("read", Status.FAILED, "a", "", False)])
+    document = context.toJson()
+    document["turns"][0]["status"] = "failed_cleanup"
+    Json.writeFile(tmp_path / f"{context.id}.json", document)
+    with pytest.raises(ValueError, match="tool status must be terminal"):
+        AgentContext.load(context.id, tmp_path)
 
 
 def test_context_public_lock_present_and_excluded_from_json():

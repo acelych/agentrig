@@ -2,7 +2,6 @@
 
 import json
 import shlex
-from collections.abc import Mapping
 from pathlib import Path
 
 from ..serializer import HarnessContext, HarnessSerializer
@@ -142,7 +141,8 @@ class NativeSerializer(HarnessSerializer):
         return {"content": content or "", "tool_calls": tuple(calls), "reasoning": reasoning}
 
     def serialize(self, context, workspace):
-        context.validate()
+        if not isinstance(context, AgentContext):
+            raise TypeError("Native serialization requires AgentContext")
         if not isinstance(workspace, (str, Path)):
             raise TypeError("workspace must be str or Path")
         if any(isinstance(turn, Compaction) for turn in context.turns):
@@ -174,7 +174,7 @@ class NativeSerializer(HarnessSerializer):
                 value = Json.loads(text)
             except ValueError:
                 return False
-            return isinstance(value, dict) and set(value) == {"agentrig"}
+            return isinstance(value, dict) and value.keys() == {"agentrig"}
 
         messages = []
         if persist.instructions or persist.tools or persist.skills or (
@@ -227,58 +227,60 @@ class NativeSerializer(HarnessSerializer):
                     "_turn_ids": [turn.id],
                 })
                 last = "assistant"
-            elif isinstance(turn, BashToolCall):
-                if turn.workdir is not None:
-                    raise NotImplementedError("Native cannot replay this tool workdir")
-                try:
-                    argv = shlex.split(turn.command)
-                    payload = {"argv": argv, "input": turn.input} if turn.input is not None else {"argv": argv}
-                    self.validateRunCommand(json.dumps(payload, ensure_ascii=False))
-                except ValueError as error:
-                    raise NotImplementedError("Native cannot replay this command") from error
-                if shlex.join(argv) != turn.command:
-                    raise NotImplementedError("Native cannot replay this command losslessly")
-                response = {"returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr}
-                if turn.status is not Status.SUCCEEDED or turn.error is not None:
-                    response.update(status=turn.status.name.lower(), error=turn.error)
-                call = {"id": turn.call_id, "type": "function", "function": {"name": "run_command", "arguments": json.dumps(payload, ensure_ascii=False)}}
-                if last == "assistant" and "tool_calls" not in messages[-1]:
-                    messages[-1]["tool_calls"] = [call]
-                elif last in ("system", "user", "assistant", "tool"):
-                    messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
-                else:
-                    raise NotImplementedError("Native cannot replay this tool order")
-                messages.append({"role": "tool", "tool_call_id": turn.call_id,
-                                 "content": json.dumps(response, ensure_ascii=False), "_turn_ids": [turn.id]})
-                last = "tool"
-            elif isinstance(turn, CustomToolCall):
-                if turn.harness_name != "native":
-                    raise NotImplementedError("Native cannot replay this tool call")
-                if not isinstance(turn.request, Mapping) or not isinstance(turn.response, Mapping):
-                    raise NotImplementedError("Native cannot replay this tool payload")
-                arguments = json.dumps(dict(turn.request), ensure_ascii=False, allow_nan=False)
-                if set(turn.request) == {"_native_raw_arguments"} and isinstance(turn.request["_native_raw_arguments"], str):
-                    raw = turn.request["_native_raw_arguments"]
+            elif isinstance(turn, (BashToolCall, CustomToolCall)):
+                if isinstance(turn, BashToolCall):
+                    if turn.workdir is not None:
+                        raise NotImplementedError("Native cannot replay this tool workdir")
+                    name = "run_command"
                     try:
-                        self.parseToolArguments(raw)
-                    except ValueError:
-                        arguments = raw
-                call = {"id": turn.call_id, "type": "function", "function": {"name": turn.name, "arguments": arguments}}
-                reply = {"role": "tool", "tool_call_id": turn.call_id, "_turn_ids": [turn.id],
-                         "content": json.dumps(dict(turn.response), ensure_ascii=False, allow_nan=False)}
-                try:
-                    _, (replayed,) = self.deserialize(AgentContext(), NativeContext([
-                        {"role": "assistant", "tool_calls": [call]}, reply,
-                    ]))
-                except (TypeError, ValueError) as error:
-                    raise NotImplementedError("Native cannot replay this tool response") from error
-                if replayed.toJson() != turn.toJson():
-                    raise NotImplementedError("Native cannot replay this custom tool call losslessly")
+                        argv = shlex.split(turn.command)
+                        payload = {"argv": argv}
+                        if turn.input is not None:
+                            payload["input"] = turn.input
+                        arguments = json.dumps(payload, ensure_ascii=False)
+                        self.validateRunCommand(arguments)
+                    except ValueError as error:
+                        raise NotImplementedError("Native cannot replay this command") from error
+                    if shlex.join(argv) != turn.command:
+                        raise NotImplementedError("Native cannot replay this command losslessly")
+                    response = {"returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr}
+                    if turn.status is not Status.SUCCEEDED:
+                        response.update(status=turn.status.name.lower(), error=turn.error)
+                else:
+                    if turn.harness_name != "native":
+                        raise NotImplementedError("Native cannot replay this tool call")
+                    name, request, response = turn.name, turn.request, dict(turn.response)
+                    if (response.get("status", "succeeded") != turn.status.name.lower()
+                            or response.get("error") != turn.error):
+                        raise NotImplementedError("Native cannot replay this tool status or error losslessly")
+
+                    arguments = None
+                    if request.keys() == {"_native_raw_arguments"}:
+                        raw = request["_native_raw_arguments"]
+                        if isinstance(raw, str):
+                            try:
+                                self.parseToolArguments(raw)
+                            except ValueError:
+                                arguments = raw
+                    if arguments is None:
+                        arguments = json.dumps(dict(request), ensure_ascii=False, allow_nan=False)
+                        if name == "run_command":
+                            try:
+                                self.validateRunCommand(arguments)
+                            except ValueError:
+                                pass
+                            else:
+                                # A valid command with output becomes BashToolCall or is rejected.
+                                if (turn.status is Status.SUCCEEDED
+                                        or {"returncode", "stdout", "stderr"} & response.keys()):
+                                    raise NotImplementedError("Native cannot replay this custom command losslessly")
+                call = {"id": turn.call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
                 if last == "assistant" and "tool_calls" not in messages[-1]:
                     messages[-1]["tool_calls"] = [call]
                 else:
                     messages.append({"role": "assistant", "content": None, "tool_calls": [call]})
-                messages.append(reply)
+                messages.append({"role": "tool", "tool_call_id": turn.call_id, "_turn_ids": [turn.id],
+                                 "content": json.dumps(response, ensure_ascii=False, allow_nan=False)})
                 last = "tool"
             else:
                 raise NotImplementedError(f"Native cannot represent {type(turn).__name__}")
@@ -287,7 +289,6 @@ class NativeSerializer(HarnessSerializer):
     def deserialize(self, actx, hctx):
         if not isinstance(actx, AgentContext) or not isinstance(hctx, NativeContext):
             raise TypeError("Native deserialization requires AgentContext and NativeContext")
-        actx.validate()
         if not isinstance(hctx.messages, list):
             raise ValueError("Native messages must be a list")
 
@@ -333,7 +334,7 @@ class NativeSerializer(HarnessSerializer):
                     value = Json.loads(content)
                 except ValueError:
                     return None
-                if isinstance(value, dict) and set(value) == {"agentrig"}:
+                if isinstance(value, dict) and value.keys() == {"agentrig"}:
                     if not isinstance(value["agentrig"], dict):
                         raise ValueError("Invalid Native context envelope")
                     return value["agentrig"]
@@ -374,7 +375,8 @@ class NativeSerializer(HarnessSerializer):
         pending = []
         started = False
         previous = actx.turns[-1] if actx.turns else None
-        seen = {turn.id for turn in actx.turns}
+        seen = set()
+        explicit_ids = set()
         for message in hctx.messages:
             if not isinstance(message, dict):
                 raise ValueError("Invalid Native message")
@@ -466,7 +468,8 @@ class NativeSerializer(HarnessSerializer):
                 raise NotImplementedError("Unsupported native message role")
             if role != "system":
                 started = True
-            if "_turn_ids" in message:
+            has_explicit_ids = "_turn_ids" in message
+            if has_explicit_ids:
                 ids = message["_turn_ids"]
                 if not isinstance(ids, list) or len(ids) != len(translated):
                     raise ValueError("Invalid Native turn identities")
@@ -480,10 +483,14 @@ class NativeSerializer(HarnessSerializer):
                         or isinstance(turn, Answer) and isinstance(previous, Answer)):
                     raise NotImplementedError("Native cannot replay this assistant message order")
                 seen.add(turn.id)
+                if has_explicit_ids:
+                    explicit_ids.add(turn.id)
                 previous = turn
             turns.extend(translated)
         if pending:
             raise ValueError("Native tool requests are missing results")
+        if explicit_ids and any(turn.id in explicit_ids for turn in actx.turns):
+            raise ValueError("Duplicate Native turn identity")
         if persist is not None:
             actx.persist.merge(persist)
         actx.turns.extend(turns)

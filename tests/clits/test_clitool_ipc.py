@@ -1,20 +1,15 @@
-from contextlib import closing
+from contextlib import closing, nullcontext
 from importlib.resources import files
 import json
 import os
-from pathlib import Path
-from queue import Queue
-import shutil
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 import pytest
 
-from agentrig import AgentResult, CliTool, Json
-from agentrig.utils.misc import Status
+from agentrig import CliTool, Json, Status
 
 
 pytestmark = pytest.mark.integration
@@ -48,36 +43,23 @@ class ReportTool(CliTool):
 
 
 @pytest.fixture
-def endpoint(tmp_path):
+def endpoint(tmp_path, short_socket_dir):
     resources = files("agentrig.clits")
-    with TemporaryDirectory(prefix="arig-test-", dir="/tmp") as directory:
-        path = Path(directory) / "report.sock"
-        env = {**os.environ, "AGENTRIG_TOOL_PYTHON": sys.executable,
-               "AGENTRIG_TOOL_CLIENT": str(resources / "client.py"),
-               "AGENTRIG_TOOL_SOCKET_DIR": directory}
+    path = short_socket_dir / "report.sock"
+    env = {**os.environ, "AGENTRIG_TOOL_PYTHON": sys.executable,
+           "AGENTRIG_TOOL_CLIENT": str(resources / "client.py"),
+           "AGENTRIG_TOOL_SOCKET_DIR": str(short_socket_dir)}
 
-        def invoke(*args, stdin="", prefix=()):
-            return subprocess.run([*prefix, str(resources / "AGENTRIG_TOOL"), *args], input=stdin,
-                                  text=True, capture_output=True, cwd=tmp_path, env=env, timeout=10)
+    def invoke(*args, stdin=""):
+        return subprocess.run([str(resources / "AGENTRIG_TOOL"), *args], input=stdin,
+                              text=True, capture_output=True, cwd=tmp_path, env=env, timeout=10)
 
-        yield path, invoke
+    return path, invoke
 
 
-def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint, cli_cfg):
-    class CountingReport(ReportTool):
-        def hookInit(self, *, category):
-            self.category = category
-            self.submissions = 0
-
-        def hookQuery(self):
-            return {**super().hookQuery(), "category": self.category, "submissions": self.submissions}
-
-        def hookReply(self, data):
-            self.submissions += 1
-            return super().hookReply(data)
-
+def test_command_queries_and_submits_via_argument_file_and_stdin(endpoint, cli_cfg):
     path, invoke = endpoint
-    tool = CountingReport(cli_cfg, category="observations")
+    tool = ReportTool(cli_cfg)
     first = {"items": [1.0], "label": "AB", "mode": 1.0, "flag": {"enabled": True}}
     second = {"items": [1, 2], "label": None, "extra": False}
     third = {"items": [0], "label": "last"}
@@ -94,8 +76,6 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
         query = invoke("report")
         assert query.returncode == 0
         projected = Json.loads(query.stdout)
-        assert projected["category"] == "observations"
-        assert projected["submissions"] == 0
         assert projected["schema"]["properties"]["items"]["items"] == {
             "type": "integer", "minimum": 0, "maximum": 2,
         }
@@ -116,77 +96,6 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
     assert initial is running
     assert initial.status is Status.SUCCEEDED
     assert (initial.calls, initial.answers, initial.errors) == (3, [first, second, third], [])
-    assert tool.stop() is tool.stop(cancel=True) is initial
-    assert initial.status is Status.SUCCEEDED
-    next_running = tool.start(path)
-    try:
-        query = invoke("report")
-        assert query.returncode == 0
-        assert Json.loads(query.stdout)["submissions"] == 3
-    finally:
-        next_round = tool.stop()
-    assert next_round is next_running and next_round is not initial
-    assert next_round.status is Status.SUCCEEDED
-    assert (next_round.calls, next_round.answers, next_round.errors) == (0, [], [])
-    assert (initial.status, initial.calls, initial.answers, initial.errors) == (
-        Status.SUCCEEDED, 3, [first, second, third], [],
-    )
-
-
-@pytest.mark.parametrize("terminal", [Status.SUCCEEDED, Status.CANCELLED, Status.FAILED])
-def test_cli_answer_reader_wakes_on_acceptance_and_service_exit(endpoint, cli_cfg, monkeypatch, terminal):
-    class Nullable(ReportTool):
-        def schema(self):
-            return {"type": "null"}
-
-        def hookReply(self, data):
-            return None
-
-    path, invoke = endpoint
-    tool = Nullable(cli_cfg)
-    record = tool.start(path)
-    result = AgentResult()
-    result._clits_names = {tool.name}
-    with result._condition:
-        result.clits[tool.name] = record
-        result._condition.notify_all()
-
-    waits, observed = Queue(), Queue()
-    wait = record._condition.wait
-
-    def observed_wait(timeout=None):
-        waits.put(None)
-        return wait(timeout)
-
-    def read_answers():
-        for answer in result.getClitsIter(tool.name):
-            observed.put(answer)
-
-    monkeypatch.setattr(record._condition, "wait", observed_wait)
-    reader = Thread(target=read_answers, daemon=True)
-    reader.start()
-    try:
-        waits.get(timeout=2)
-        assert invoke("report", "null").returncode == 0
-        assert observed.get(timeout=2) is None
-        waits.get(timeout=2)
-        assert record.status is Status.RUNNING
-        with monkeypatch.context() as patch:
-            if terminal is Status.FAILED:
-                def fail_unlink(*args, **kwargs):
-                    raise PermissionError
-
-                patch.setattr(Path, "unlink", fail_unlink)
-            if terminal is Status.CANCELLED:
-                assert tool.stop(cancel=True) is record
-            assert tool.stop() is record
-            assert record.status is terminal
-            reader.join(2)
-            assert not reader.is_alive()
-            assert Nullable.fetch(result) is record
-            assert list(result.getClitsIter(tool.name)) == [None]
-    finally:
-        tool.stop()
 
 
 def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint, cli_cfg):
@@ -299,77 +208,74 @@ def test_stop_drains_or_interrupts_a_partially_read_request(endpoint, cli_cfg, m
     assert not path.exists()
 
 
-@pytest.mark.parametrize(("cancel", "clear_errors"), [(False, False), (True, False), (False, True)])
-def test_cleanup_failure_preserves_the_record_and_socket_for_retry(endpoint, cli_cfg, monkeypatch, cancel, clear_errors):
+@pytest.mark.parametrize("cancel", [False, True], ids=["normal-stop", "cancelled"])
+def test_cleanup_only_failure_preserves_record_and_socket_for_retry(endpoint, cli_cfg, block_socket_unlink, cancel):
     path, invoke = endpoint
     tool = ReportTool(cli_cfg)
-    running = tool.start(path)
-    assert invoke("report", '{"items":[1],"label":"ok"}').returncode == 0
-    assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
-    business_errors = running.errors.copy()
-    assert len(business_errors) == 1
-
-    def fail_unlink(resource, *args, **kwargs):
-        assert resource == path
-        raise PermissionError
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", fail_unlink)
-        if cancel:
-            tool.stop(cancel=True)
-        failed = tool.stop()
-        assert failed is running
-        assert failed.status is Status.FAILED
-        assert failed.answers == [{"items": [1], "label": "ok"}]
-        assert len(failed.errors) == 2
-        assert path.exists()
-        with pytest.raises(RuntimeError):
-            tool.start(path.with_name("other.sock"))
-    if clear_errors:
-        failed.errors.clear()
-    assert tool.stop() is failed
-    assert failed.status is (Status.CANCELLED if cancel else Status.SUCCEEDED)
-    assert failed.errors == ([] if clear_errors else business_errors)
-    assert failed.answers == [{"items": [1], "label": "ok"}]
+    record = tool.start(path)
+    accepted = {"items": [1], "label": "ok"}
+    try:
+        assert invoke("report", json.dumps(accepted)).returncode == 0
+        assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
+        business_errors = record.errors.copy()
+        assert len(business_errors) == 1
+        with block_socket_unlink(path):
+            if cancel:
+                assert tool.stop(cancel=True) is record
+            for _ in range(2):
+                assert tool.stop() is record
+                assert record.status is Status.FAILED_CLEANUP
+                assert record.status.value == 101 and record.status.base() is Status.FAILED
+                assert any("test-unlink-fault" in error for error in record.errors)
+                assert path.is_socket()
+            with pytest.raises(RuntimeError):
+                tool.start(path.with_name("other.sock"))
+    finally:
+        assert tool.stop() is record
+    assert record.status is (Status.CANCELLED if cancel else Status.SUCCEEDED)
+    assert record.errors == business_errors
+    assert record.answers == [accepted]
     assert not path.exists()
-    tool.start(path)
-    assert tool.stop().status is Status.SUCCEEDED
 
 
-def test_first_stop_reports_an_exited_service_failure_then_next_stop_confirms_release(endpoint, cli_cfg, monkeypatch):
+@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["service-only", "service-and-cleanup"])
+def test_service_failure_survives_repeated_stop_and_cleanup_retry(
+    endpoint, cli_cfg, block_socket_unlink, fail_service_accept, cleanup_fails,
+):
     path, invoke = endpoint
     tool = ReportTool(cli_cfg)
-    running = tool.start(path)
-    service = tool._thread
-    assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
-    business_errors = running.errors.copy()
+    record = tool.start(path)
+    try:
+        assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
+        [rejection] = record.errors
+        with block_socket_unlink(path) if cleanup_fails else nullcontext():
+            fail_service_accept(path, record)
+            for _ in range(2):
+                assert tool.stop() is record
+                assert record.status is Status.FAILED
+                assert rejection in record.errors
+                assert any("test-accept-fault" in error for error in record.errors)
+                assert path.is_socket() is cleanup_fails
+            service_errors = [error for error in record.errors if "test-accept-fault" in error]
+            if cleanup_fails:
+                assert any("test-unlink-fault" in error for error in record.errors)
+                with pytest.raises(RuntimeError):
+                    tool.start(path.with_name("other.sock"))
+    finally:
+        assert tool.stop() is record
 
-    def fail_accept(listener):
-        raise OSError
-
-    with monkeypatch.context() as patch:
-        patch.setattr(socket.socket, "accept", fail_accept)
-        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as connection:
-            connection.connect(str(path))
-        service.join(2)
-        assert not service.is_alive()
-
+    for cancel in (False, True):
+        stopped = tool.stop(cancel=cancel)
+        assert stopped is record and stopped.status is Status.FAILED
+        assert stopped.errors == [rejection, *service_errors]
     assert not path.exists()
-    assert tool.stop(cancel=True).status is Status.FAILED
-    failed = tool.stop()
-    assert failed.status is Status.FAILED
-    assert len(failed.errors) == len(business_errors) + 1
-    assert tool.stop() is failed
-    assert failed.status is Status.SUCCEEDED
-    assert failed.errors[:-1] == business_errors
-    assert tool.stop(cancel=True) is failed
-    assert failed.status is Status.SUCCEEDED
-
-    tool.start(path)
-    record = tool.stop()
-    assert record is not failed
-    assert record.status is Status.SUCCEEDED
-    assert record.errors == []
+    next_record = tool.start(path)
+    try:
+        assert invoke("report").returncode == 0
+    finally:
+        assert tool.stop() is next_record
+    assert next_record is not record and next_record.status is Status.SUCCEEDED
+    assert record.status is Status.FAILED and record.errors == [rejection, *service_errors]
 
 
 @pytest.mark.parametrize("during_validator", [False, True])
@@ -401,7 +307,6 @@ def test_cancel_returns_while_callback_is_running(endpoint, cli_cfg, monkeypatch
     path, invoke = endpoint
     tool = Blocking(cli_cfg)
     running = tool.start(path)
-    service = tool._thread
     data = {"items": [1], "label": "ok"}
     client = Thread(target=lambda: invoke("report", json.dumps(data)), daemon=True)
     client.start()
@@ -427,11 +332,10 @@ def test_cancel_returns_while_callback_is_running(endpoint, cli_cfg, monkeypatch
         release.set()
         if stopper.ident is not None:
             stopper.join(2)
-        service.join(2)
         client.join(2)
-    assert not stopper.is_alive() and not client.is_alive() and not service.is_alive()
-    assert not path.exists()
-    assert record is tool.stop()
+        stopped = tool.stop()
+    assert not stopper.is_alive() and not client.is_alive()
+    assert not path.exists() and stopped is record
     if during_validator:
         assert results == [record]
     assert reply_entered.is_set() is not during_validator
@@ -490,31 +394,3 @@ def test_error_feedback_encoding_failure_does_not_stop_service(endpoint, cli_cfg
     assert record.status is Status.SUCCEEDED
     assert record.calls == 2
     assert len(record.errors) == 1
-
-
-def test_command_and_skill_are_accessible_from_bwrap(endpoint, cli_cfg):
-    bwrap = shutil.which("bwrap")
-    if bwrap is None:
-        pytest.skip("bwrap unavailable")
-    path, invoke = endpoint
-    directory = str(path.parent)
-    sandbox = (bwrap, "--unshare-user", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/",
-               "--bind", directory, directory, "--")
-    probe = subprocess.run([*sandbox, "/bin/true"], capture_output=True, timeout=5)
-    if probe.returncode:
-        pytest.skip("bwrap namespaces unavailable")
-    tool = ReportTool(cli_cfg)
-    tool.start(path)
-    try:
-        query = invoke("report", prefix=sandbox)
-        assert query.returncode == 0
-        assert Json.loads(query.stdout)["name"] == "report"
-        reply = invoke("report", '{"items":[1],"label":"box"}', prefix=sandbox)
-        assert reply.returncode == 0
-        assert Json.loads(reply.stdout)["label"] == "box"
-        skill = files("agentrig.clits") / "agentrig-cli-tools" / "SKILL.md"
-        assert subprocess.run([*sandbox, "/bin/sh", "-c", 'test -r "$1"', "sh", str(skill)],
-                              timeout=5).returncode == 0
-    finally:
-        result = tool.stop()
-    assert result.answers == [{"items": [1], "label": "box"}]

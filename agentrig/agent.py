@@ -12,7 +12,7 @@ import warnings
 
 from .clits import CliTool, CliToolResult
 from .utils.configbuilder import AgentConfigBuilder
-from .utils.context import AgentContext, Prompt, TurnContext
+from .utils.context import AgentContext, PersistContext, Prompt, TurnContext
 from .utils.result import AgentResult
 from .utils.misc import Status
 from .exec.execution import Execution
@@ -44,8 +44,9 @@ class Agent:
             if declarations:
                 if not factory.canExecuteCommands(builder):
                     raise ValueError("CLI tools require explicit Harness command execution permission")
-                blueprint = AgentConfigBuilder(builder)
-                runtime_builder = AgentConfigBuilder(blueprint)
+                runtime_builder = AgentConfigBuilder(builder)
+                declared_paths = runtime_builder.env.paths()
+                declared_env = runtime_builder.env.env_vals()
                 socket_root = Path(runtime_builder.env.HOME_CACHE).absolute() / "clits"
                 socket_root.mkdir(mode=0o700, parents=True, exist_ok=True)
                 self._cli_socket_dir = Path(tempfile.mkdtemp(prefix="", dir=socket_root))
@@ -58,7 +59,7 @@ class Agent:
                         raise ValueError(
                             f"CLI tool socket path is too long ({socket_path_limit} bytes maximum): {socket_path}"
                         )
-                env = dict(runtime_builder.env.env_vals())
+                env = declared_env.copy()
                 path = env.get("PATH", os.environ.get("PATH", ""))
                 env.update(
                     PATH=os.pathsep.join((str(_CLITS_DIR), path)) if path else str(_CLITS_DIR),
@@ -82,12 +83,14 @@ class Agent:
                     if workspace in read_only:
                         raise ValueError(f"Conflicting path permissions: {workspace}")
                     runtime_builder.env.paths((
-                        *runtime_builder.env.paths(),
+                        *declared_paths,
                         *((path, False) for path in dict.fromkeys(read_only)),
                         (self._cli_socket_dir, True),
                     ))
                 self.cfg = runtime_builder.build()
-                self.cfg.builder = blueprint
+                # Keep CLI overlays in cfg.env and out of the derivation blueprint.
+                self.cfg.builder.env.paths(declared_paths)
+                self.cfg.builder.env.env_vals(declared_env)
             else:
                 self.cfg = builder.build()
             self._harness = factory.createHarness(self.cfg)
@@ -226,7 +229,7 @@ class Agent:
                 invalid_notification = True
             self.exe.cancel()
 
-        def finish(status, cleanup_failed=False):
+        def finish(status):
             with self._cancel_lock, result._condition:
                 try:
                     if (not result.turns and round_start < len(context.turns)
@@ -234,9 +237,11 @@ class Agent:
                         del context.turns[round_start]
                     if cli_skill is not None and skills.get(_CLI_SKILL) is cli_skill:
                         del skills[_CLI_SKILL]
-                    if cleanup_failed:
-                        self._closing = True
-                    if cleanup_failed or invalid_notification:
+                    self._closing = any(
+                        tool._socket is not None or tool._thread is not None
+                        for tool in self._cli_tools.values()
+                    )
+                    if self._closing or invalid_notification:
                         status = Status.FAILED
                     elif status is Status.SUCCEEDED and self.exe.cancellationRequested():
                         status = Status.CANCELLED
@@ -258,7 +263,6 @@ class Agent:
             cleanup_done = Event()
             cancel_errors = []
             cancel_worker = None
-            cleanup_failed = False
             status = Status.FAILED
 
             def broadcastCancel():
@@ -284,22 +288,7 @@ class Agent:
                 for name, tool in self._cli_tools.items():
                     if self.exe.cancellationRequested():
                         break
-                    socket_path = self._cli_socket_dir / f"{name}.sock"
-                    path_existed = socket_path.exists()
-                    try:
-                        record = tool.start(socket_path)
-                    except BaseException:
-                        # A new socket at our path identifies a failed bind-and-start
-                        # rollback. A rejected start may still refer to another round.
-                        if not path_existed and socket_path.is_socket():
-                            try:
-                                record = tool.stop()
-                                cleanup_failed = record.status.base() not in (Status.SUCCEEDED, Status.CANCELLED)
-                            except BaseException as error:
-                                cleanup_failed = True
-                                if not isinstance(error, Exception):
-                                    fatal = error
-                        raise
+                    record = tool.start(self._cli_socket_dir / f"{name}.sock")
                     started.append((name, tool))
                     if not isinstance(record, CliToolResult) or record.name != name:
                         raise ValueError(f"CLI tool {name} returned an invalid round record")
@@ -332,26 +321,27 @@ class Agent:
                             try:
                                 record = tool.stop()
                                 if (record is not result.clits.get(name)
-                                        or record.status.base() not in (Status.SUCCEEDED, Status.CANCELLED)):
-                                    cleanup_failed = True
+                                        or record.status not in (Status.SUCCEEDED, Status.CANCELLED)):
+                                    status = Status.FAILED
                             except BaseException as error:
-                                cleanup_failed = True
+                                status = Status.FAILED
                                 if not isinstance(error, Exception) and fatal is None:
                                     fatal = error
                     finally:
                         cleanup_done.set()
                         if cancel_worker is not None:
                             cancel_worker.join()
-                    cleanup_failed = cleanup_failed or bool(cancel_errors)
+                    if cancel_errors:
+                        status = Status.FAILED
                     for error in cancel_errors:
                         if not isinstance(error, Exception) and fatal is None:
                             fatal = error
                 except BaseException as error:
-                    cleanup_failed = True
+                    status = Status.FAILED
                     if not isinstance(error, Exception) and fatal is None:
                         fatal = error
                 finally:
-                    finish(status, cleanup_failed)
+                    finish(status)
             if fatal is not None and background:
                 raise fatal
 
@@ -413,8 +403,10 @@ class Agent:
                 raise RuntimeError("AgentContext is already in use")
             skills = cli_skill = None
             try:
-                if self._cli_tools:
-                    context.validate()
+                # Let Harness.tokenUsage reject malformed contexts, even when
+                # their skill storage cannot accept the temporary entry.
+                if (self._cli_tools and isinstance(context.persist, PersistContext)
+                        and isinstance(context.persist.skills, dict)):
                     skills = context.persist.skills
                     if _CLI_SKILL in skills:
                         raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
@@ -450,17 +442,15 @@ class Agent:
                 return
             self._closing = True
         try:
-            if self._cli_socket_dir is not None:
-                failed = []
-                for name, tool in reversed(self._cli_tools.items()):
-                    # A tool with no round record has never acquired an IPC service.
-                    if tool._result is None:
-                        continue
-                    record = tool.stop()
-                    if record.status not in (Status.SUCCEEDED, Status.CANCELLED):
-                        failed.append(name)
-                if failed:
-                    raise RuntimeError(f"CLI tools could not be closed: {', '.join(failed)}")
+            failed = []
+            for name, tool in reversed(self._cli_tools.items()):
+                if tool._socket is None and tool._thread is None:
+                    continue
+                tool.stop()
+                if tool._socket is not None or tool._thread is not None:
+                    failed.append(name)
+            if failed:
+                raise RuntimeError(f"CLI tools could not be closed: {', '.join(failed)}")
             if self._harness is not None:
                 self._harness.close()
                 self._harness = None
@@ -469,11 +459,9 @@ class Agent:
                 self.exe = None
             if self._cli_socket_dir is not None:
                 try:
-                    self._cli_socket_dir.lstat()
+                    self._cli_socket_dir.rmdir()
                 except FileNotFoundError:
                     pass
-                else:
-                    shutil.rmtree(self._cli_socket_dir)
                 self._cli_socket_dir = None
             if self.cfg is not None:
                 self.cfg.close()

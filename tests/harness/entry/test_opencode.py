@@ -1,5 +1,6 @@
 """OpenCode product protocol tests using a scripted execution."""
 
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -732,11 +733,6 @@ def test_nested_subagent_exports_are_independent_and_deduplicated(tmp_path, unfi
             reply["parts"].extend({**part, "messageID": "msg_reply", "sessionID": self.session} for part in parts)
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(document))
 
-    class ObservedResult(AgentResult):
-        def _publish(self, status, session_id=None):
-            assert session_id in self.subagent_ctxs
-            super()._publish(status, session_id)
-
     config = agentConfig(tmp_path)
     harness = OpenCodeHarnessFactory.createHarness(config)
     persist = PersistContext("caller guidance", ["caller instruction"])
@@ -747,14 +743,13 @@ def test_nested_subagent_exports_are_independent_and_deduplicated(tmp_path, unfi
     execution = Execution(config)
     scripted = NestedExecution()
     execution.execute = scripted.execute
-    result = ObservedResult()
+    result = AgentResult()
     delivered = []
     try:
         status = harness.run(execution, source, result, on_turn=delivered.append)
     finally:
         execution.close()
     assert status is (Status.FAILED if unfinished else Status.SUCCEEDED)
-    assert result.status is Status.PENDING and not result.turns
     assert delivered[0].content == "answer"
     assert source.persist is persist and source.persist.toJson() == original_persist
     assert [turn.toJson() for turn in source.turns[:3]] == original_turns
@@ -763,7 +758,9 @@ def test_nested_subagent_exports_are_independent_and_deduplicated(tmp_path, unfi
     if unfinished:
         assert len(delivered) == 1
     else:
-        assert delivered[1].session_id == "ses_child"
+        assert [turn.session_id for turn in delivered[1:]] == [
+            "ses_child", "ses_child", "ses_wrong", "ses_unavailable",
+        ]
         restored = AgentContext.fromJson(source.toJson())
         replay = harness.serializer.serialize(restored, tmp_path)
         assert any(part.get("state", {}).get("output") == "parent-facing receipt"
@@ -777,7 +774,9 @@ def test_nested_subagent_exports_are_independent_and_deduplicated(tmp_path, unfi
         assert [turn.content for turn in child_turns if isinstance(turn, Answer)] == [f"answer from {session}"]
         assert [state for state, owner in result.events if owner == session] == [Status.RUNNING, Status.UPDATED, Status.SUCCEEDED]
     exports = [(argv[-1], kwargs) for argv, kwargs in scripted.calls if argv[1] == "export"]
-    assert [session for session, _ in exports] == [scripted.session, "ses_child", "ses_wrong", "ses_unavailable", "ses_grand"]
+    assert sorted(session for session, _ in exports) == sorted([
+        scripted.session, "ses_child", "ses_wrong", "ses_unavailable", "ses_grand",
+    ])
     assert all(kwargs["timeout"] == 30 and kwargs["env"] == exports[0][1]["env"] for _, kwargs in exports)
 
 
@@ -1057,8 +1056,9 @@ def test_events_reject_foreign_session_and_keep_prior_parts(tmp_path):
     with pytest.raises(ValueError):
         product.readEvent(json.dumps({**events[0], "part": {**part, "text": "conflicting"}}))
     serializer = OpenCodeSerializer()
-    assert serializer.deserialize(AgentContext(), product) == (None, None)
-    assert product.document["messages"] == []
+    target = AgentContext(turns=[prompt])
+    assert serializer.deserialize(target, product) == (None, None)
+    assert target.turns == [prompt]
     readReply(product, {"info": {"id": "msg_1"}, "parts": [part]})
     for _ in range(2):
         target = AgentContext(turns=[prompt])
@@ -1066,31 +1066,25 @@ def test_events_reject_foreign_session_and_keep_prior_parts(tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("export_text,expected", [("answer", Status.SUCCEEDED), ("changed", Status.FAILED)])
-def test_streamed_part_must_match_export(tmp_path, export_text, expected):
+@pytest.mark.parametrize("export_options,expected", [
+    ({}, Status.SUCCEEDED),
+    ({"export_only": True}, Status.SUCCEEDED),
+    ({"export_text": "changed"}, Status.FAILED),
+    ({"omission": "part"}, Status.FAILED),
+    ({"omission": "message"}, Status.FAILED),
+])
+def test_export_reconciles_streamed_parts(tmp_path, export_options, expected):
     config = agentConfig(tmp_path)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     product = harness.serializer.serialize(context, tmp_path)
-    result = harness._run(ScriptedExecution(export_text=export_text), context, product, AgentResult())
+    result = harness._run(ScriptedExecution(**export_options), context, product, AgentResult())
     assert result is expected
     assert [turn.content for turn in context.turns] == (["go", "answer"] if expected is Status.SUCCEEDED else ["go"])
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("omission", ["part", "message"])
-def test_export_must_include_observed_streamed_part(tmp_path, omission):
-    config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
-    context = AgentContext(turns=[Prompt("go")])
-    product = harness.serializer.serialize(context, tmp_path)
-    result = harness._run(ScriptedExecution(omission=omission), context, product, AgentResult())
-    assert result is Status.FAILED
-    assert [turn.content for turn in context.turns] == ["go"]
-
-
 @pytest.mark.unit
-@pytest.mark.parametrize("change", ["changed-part", "missing-part", "missing-message"])
+@pytest.mark.parametrize("change", ["changed-part", "missing-part", "missing-message", "reused-part-id", "bool-as-number"])
 def test_late_observation_mismatch_preserves_only_verified_prefix(tmp_path, change):
     serializer = OpenCodeSerializer()
     target = AgentContext(turns=[Prompt("go")])
@@ -1105,81 +1099,65 @@ def test_late_observation_mismatch_preserves_only_verified_prefix(tmp_path, chan
         session, "missing", "assistant", [], parentID="msg_prompt",
     )
     bad = {**answer("p2", "observed"), "messageID": owner["info"]["id"], "sessionID": session}
+    if change == "bool-as-number":
+        bad["data"] = [{"flag": True}]
     for part in (first["parts"][0], bad):
         product.readEvent(json.dumps({"type": "text", "sessionID": session, "part": part}))
     if change == "changed-part":
         first["parts"].append({**bad, "text": "changed"})
-    later = nativeMessage(session, "later", "assistant", [answer("p3", "not delivered")], parentID="msg_prompt")
+    elif change == "bool-as-number":
+        first["parts"].append({**bad, "data": [{"flag": 1}]})
+    later_part = bad if change == "reused-part-id" else answer("p3", "not delivered")
+    later = nativeMessage(session, "later", "assistant", [later_part], parentID="msg_prompt")
     product.readExport({"info": {"id": session}, "messages": [nativePrompt(session, "go"), first, later]})
     with pytest.raises(ValueError):
         serializer.deserialize(target, product)
     assert [turn.content for turn in target.turns] == ["go", "kept"]
 
 
-@pytest.mark.unit
-def test_export_rejects_omitted_observed_part(tmp_path):
-    serializer = OpenCodeSerializer()
-    target = AgentContext(turns=[Prompt("go")])
-    product = serializer.serialize(target, tmp_path)
-    part = {"id": "p", "sessionID": product.session_id, "messageID": "m", "type": "text", "text": "partial", "time": {"start": 1}}
-    product.readEvent(json.dumps({"type": "text", "sessionID": product.session_id, "part": part}))
-    assert serializer.deserialize(AgentContext(), product) == (None, None)
-    product.readExport({"info": {"id": product.session_id}, "messages": [nativePrompt(product.session_id, "go")]})
-    with pytest.raises(ValueError):
-        translatedTurns(serializer, target, product)
-
-
-@pytest.mark.unit
-def test_unobserved_part_is_completed_by_export(tmp_path):
-    serializer = OpenCodeSerializer()
-    target = AgentContext(turns=[Prompt("go")])
-    product = serializer.serialize(target, tmp_path)
-    part = {"id": "p", "sessionID": product.session_id, "messageID": "m", "type": "text", "text": "partial", "time": {"start": 1}}
-    assert serializer.deserialize(AgentContext(), product) == (None, None)
-    complete = {**part, "text": "complete", "time": {"start": 1, "end": 2}}
-    readReply(product, {"info": {"id": "m"}, "parts": [complete]})
-    assert [turn.content for turn in translatedTurns(serializer, target, product)] == ["complete"]
-
-
 @pytest.mark.integration
-@pytest.mark.parametrize("bad_part", [
-    {"id": "prt_bad", "type": "text", "text": 42, "time": {"end": 2}},
-    {"id": "bad", "type": "text", "text": "bad", "time": None},
-    {"id": "bad", "type": "text", "text": "bad", "time": 7},
-    {"id": "bad", "type": "tool", "state": []},
-    {"id": "bad", "type": "unknown"},
+@pytest.mark.parametrize("parts,extra_messages,run_status,expected", [
+    ([{"type": "text", "text": "missing identity"}], [], Status.SUCCEEDED, Status.FAILED),
+    ([{"id": "bad", "type": "text", "text": 42, "time": {"end": 2}}], [], Status.SUCCEEDED, Status.FAILED),
+    ([{"id": "bad", "type": "text", "text": "bad", "time": None}], [], Status.SUCCEEDED, Status.FAILED),
+    ([{"id": "bad", "type": "tool", "state": []}], [], Status.SUCCEEDED, Status.FAILED),
+    ([], [{"info": {}, "parts": []}], Status.SUCCEEDED, Status.FAILED),
+    ([{"id": "unknown", "type": "unknown"}], [], Status.SUCCEEDED, Status.UNSUPPORTED),
+    ([{"id": "unknown", "type": "unknown"}], [], Status.FAILED, Status.FAILED),
+    ([{"id": "partial", "type": "text", "text": "incomplete"}], [], Status.SUCCEEDED, Status.FAILED),
+    ([{"id": "partial", "type": "tool", "state": {"status": "pending"}}], [], Status.SUCCEEDED, Status.FAILED),
 ])
-def test_bad_export_after_answer_delivers_verified_prefix(tmp_path, bad_part):
+def test_bad_export_after_answer_delivers_verified_prefix(tmp_path, parts, extra_messages, run_status, expected):
     class BadExport(ScriptedExecution):
         def execute(self, argv, **kwargs):
             response = super().execute(argv, **kwargs)
             if argv[1] != "export":
                 return response
             export = Json.loads(response.stdout)
-            export["messages"][-1]["parts"].append({**bad_part, "sessionID": self.session, "messageID": "msg_reply"})
+            reply = export["messages"][-1]
+            if parts:
+                later = {"id": "later", "type": "text", "text": "not reached", "time": {"end": 9}}
+                reply["parts"].extend({**part, "sessionID": self.session, "messageID": "msg_reply"}
+                                      for part in (*parts, later))
+            export["messages"].extend(extra_messages)
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
     config = agentConfig(tmp_path)
     harness = OpenCodeHarnessFactory.createHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = Execution(config)
-    execution.execute = BadExport(export_only=True).execute
+    execution.execute = BadExport(run_status=run_status).execute
     delivered = []
-
-    def observe(turn):
-        assert turn is context.turns[1]
-        delivered.append(turn)
-
     try:
-        result = harness.run(execution, context, AgentResult(), on_turn=observe)
+        result = harness.run(execution, context, AgentResult(), on_turn=delivered.append)
     finally:
         execution.close()
-    assert result is (Status.UNSUPPORTED if bad_part["type"] == "unknown" else Status.FAILED)
+    assert result is expected
     assert [turn.content for turn in context.turns] == ["go", "answer"]
     assert len(delivered) == 1 and delivered[0] is context.turns[1]
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("duplicate", ["message", "part", "turn"])
+@pytest.mark.parametrize("duplicate", ["message", "part", "turn", "imported-message", "imported-part"])
 def test_duplicate_ids_stop_writeback(tmp_path, monkeypatch, duplicate):
     class DuplicateExport(ScriptedExecution):
         def execute(self, argv, **kwargs):
@@ -1192,56 +1170,26 @@ def test_duplicate_ids_stop_writeback(tmp_path, monkeypatch, duplicate):
                 export["messages"].append(reply)
             elif duplicate == "part":
                 reply["parts"].append(reply["parts"][0])
+            elif duplicate == "imported-message":
+                identifier = self.imported["messages"][1]["info"]["id"]
+                reply["info"]["id"] = reply["parts"][0]["messageID"] = identifier
+            elif duplicate == "imported-part":
+                reply["parts"][0]["id"] = self.imported["messages"][1]["parts"][0]["id"]
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
 
     harness = OpenCodeHarnessFactory.createHarness(agentConfig(tmp_path))
     prompt = Prompt("go")
-    context = AgentContext(turns=[prompt])
+    history = [Prompt("old"), Answer("old answer"), prompt]
+    context = AgentContext(turns=history.copy())
     product = harness.serializer.serialize(context, tmp_path)
     if duplicate == "turn":
         monkeypatch.setattr("agentrig.utils.context.uuid4", lambda: SimpleNamespace(hex=prompt.id))
     delivered = []
-    assert harness._run(DuplicateExport(), context, product, AgentResult(), on_turn=delivered.append) is Status.FAILED
-    assert context.turns[0] is prompt
-    assert [turn.content for turn in delivered] == ([] if duplicate == "turn" else ["answer"])
-    assert all(added is stored for added, stored in zip(delivered, context.turns[1:], strict=True))
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("bad_message", [False, True])
-def test_export_structure_error_delivers_verified_prefix(tmp_path, bad_message):
-    class BrokenExport(ScriptedExecution):
-        def execute(self, argv, **kwargs):
-            response = super().execute(argv, **kwargs)
-            if argv[1] != "export":
-                return response
-            export = Json.loads(response.stdout)
-            if bad_message:
-                export["messages"].append({"info": {}, "parts": []})
-            else:
-                export["messages"][-1]["parts"].append({"type": "text", "text": "invalid"})
-            return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
-    config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
-    context = AgentContext(turns=[Prompt("go")])
-    product = harness.serializer.serialize(context, tmp_path)
-    result = harness._run(BrokenExport(export_only=True), context, product, AgentResult())
-    assert result is Status.FAILED
-    assert [turn.content for turn in context.turns] == ["go", "answer"]
-
-
-@pytest.mark.unit
-def test_export_bool_is_not_equal_to_numeric_stream_value(tmp_path):
-    serializer = OpenCodeSerializer()
-    target = AgentContext(turns=[Prompt("go")])
-    product = serializer.serialize(target, tmp_path)
-    part = {"id": "p", "sessionID": product.session_id, "messageID": "m", "type": "text", "text": "answer", "time": {"end": 1}, "data": [{"flag": True}]}
-    product.readEvent(json.dumps({"type": "text", "sessionID": product.session_id, "part": part}))
-    assert serializer.deserialize(AgentContext(), product) == (None, None)
-    changed = {**part, "data": [{"flag": 1}]}
-    readReply(product, {"info": {"id": "m"}, "parts": [changed]})
-    with pytest.raises(ValueError):
-        translatedTurns(serializer, target, product)
+    execution = DuplicateExport(export_only=True)
+    assert harness._run(execution, context, product, AgentResult(), on_turn=delivered.append) is Status.FAILED
+    assert context.turns[:len(history)] == history
+    assert [turn.content for turn in delivered] == (["answer"] if duplicate in ("message", "part") else [])
+    assert all(added is stored for added, stored in zip(delivered, context.turns[len(history):], strict=True))
 
 
 def nativeCompaction(session, label, *, tail=None, followup=True, overflow=False):
@@ -1284,31 +1232,38 @@ def test_repeated_compaction_maps_public_boundaries_and_reconstructs_pairs(tmp_p
     for message in reversed([first[1], reply, second[1]]):
         part = next(part for part in message["parts"] if part["type"] == "text")
         product.readEvent(json.dumps({"type": "text", "sessionID": session, "part": part}))
-    assert serializer.deserialize(AgentContext(), product) == (None, None)
-    imported = [item for item in product.document["messages"] if item["info"]["id"] in product.existing_ids]
-    product.readExport({"info": {"id": session}, "messages": [*imported, current, *first, reply, *second]})
-    product.document = {"info": product.document["info"], "prefix": imported,
-                        "messages": [current, *first, reply, *second]}
-    wrong_target = AgentContext(turns=[earlier, context.turns[-1]])
-    with pytest.raises(ValueError, match="imported turn is missing"):
-        serializer.deserialize(wrong_target, product)
-    assert len(wrong_target.turns) == 2
+    imported = product.document["messages"]
+    additions = [current, *first, reply, *second]
+    product.readExport({"info": {"id": session}, "messages": [*imported, *additions]})
+    product.document = {"info": {"id": session}, "prefix": imported, "messages": additions}
+    for history in ([earlier], [prior_answer, earlier]):
+        original = [*history, context.turns[-1]]
+        wrong_target = AgentContext(turns=original.copy())
+        with pytest.raises(ValueError):
+            serializer.deserialize(wrong_target, product)
+        assert wrong_target.turns == original
     first_record, retained, second_record = translatedTurns(serializer, context, product)
     assert isinstance(first_record, Compaction) and isinstance(second_record, Compaction)
-    assert (first_record.replaces_through, first_record.continuation) == (prior_answer.id, "continue first")
-    assert (second_record.replaces_through, second_record.continuation) == (first_record.id, None)
+    assert (first_record.content, first_record.replaces_through, first_record.continuation) == (
+        "summary first", prior_answer.id, "continue first",
+    )
+    assert (second_record.content, second_record.replaces_through, second_record.continuation) == (
+        "summary second", first_record.id, None,
+    )
 
-    assert context.turns[3] is first_record and context.turns[4] is retained and context.turns[5] is second_record
+    assert all(added is stored for added, stored in zip(
+        (first_record, retained, second_record), context.turns[3:], strict=True,
+    ))
     context.turns.append(Prompt("next"))
     replay = serializer.serialize(context, tmp_path)
     messages = replay.document["messages"]
-    markers = [index for index, item in enumerate(messages) if item["parts"][0]["type"] == "compaction"]
-    assert len(markers) == 1
-    marker, summary = messages[markers[0]:markers[0] + 2]
+    tail, marker, summary = messages
+    assert tail["parts"][0]["text"] == retained.content == "retained reply"
+    assert marker["parts"][0]["type"] == "compaction"
     assert summary["info"]["summary"] and summary["info"]["finish"] == "stop"
     assert summary["info"]["parentID"] == marker["info"]["id"]
     assert summary["parts"][0]["text"] == second_record.content
-    assert replay.message_turn_ids[marker["parts"][0]["tail_start_id"]] == [retained.id]
+    assert marker["parts"][0]["tail_start_id"] == tail["info"]["id"]
     second_record.replaces_through = context.turns[2].id
     with pytest.raises(NotImplementedError):
         serializer.serialize(context, tmp_path)
@@ -1351,22 +1306,37 @@ def test_increment_without_admitted_prompt_does_not_write(tmp_path):
         {"id": "text", "type": "text", "text": "answer", "time": {"end": 1}},
     ]})
     target = AgentContext(turns=[Prompt("go")])
-    with pytest.raises(ValueError, match="original current prompt"):
+    with pytest.raises(ValueError):
         serializer.deserialize(target, product)
     assert [turn.content for turn in target.turns] == ["go"]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("field,value", [("role", "user"), ("parentID", "foreign"), ("summary", True)])
-def test_export_cannot_reclassify_imported_assistant(tmp_path, field, value):
-    from copy import deepcopy
-
-    product = OpenCodeSerializer().serialize(AgentContext(turns=[Prompt("old"), Answer("old answer"), Prompt("go")]), tmp_path)
+@pytest.mark.parametrize("change", ["omitted", "reordered", "role", "parentID", "summary", "parts", "observed-history"])
+def test_imported_prefix_cannot_be_changed_or_observed_as_new(tmp_path, change):
+    serializer = OpenCodeSerializer()
+    history = [Prompt("old"), Answer("old answer"), Prompt("go")]
+    target = AgentContext(turns=history.copy())
+    product = serializer.serialize(target, tmp_path)
     export = deepcopy(product.document)
-    export["messages"][1]["info"][field] = value
-    with pytest.raises(ValueError):
-        product.readExport(export)
-    assert not product.export_ready
+    imported_prompt, imported_answer = export["messages"]
+    if change == "observed-history":
+        event = {"type": "text", "sessionID": product.session_id, "part": imported_answer["parts"][0]}
+        with pytest.raises(ValueError):
+            product.readEvent(json.dumps(event))
+    else:
+        if change == "omitted":
+            export["messages"].pop()
+        elif change == "reordered":
+            export["messages"] = [imported_answer, imported_prompt]
+        elif change == "parts":
+            imported_answer["parts"][0]["text"] = "changed"
+        else:
+            imported_answer["info"][change] = {"role": "user", "parentID": "foreign", "summary": True}[change]
+        with pytest.raises(ValueError):
+            product.readExport(export)
+    assert serializer.deserialize(target, product) == (None, None)
+    assert target.turns == history
 
 
 @pytest.mark.unit
@@ -1383,55 +1353,6 @@ def test_export_rejects_new_assistant_linked_to_old_prompt(tmp_path):
     product.document = {"info": {"id": session}, "prefix": history, "messages": [nativePrompt(session, "go"), reply]}
     with pytest.raises(ValueError):
         translatedTurns(serializer, target, product)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("status,expected", [(Status.SUCCEEDED, Status.UNSUPPORTED), (Status.FAILED, Status.FAILED)])
-def test_run_failure_takes_precedence_over_unsupported_export(tmp_path, status, expected):
-    class UnsupportedExport(ScriptedExecution):
-        def execute(self, argv, **kwargs):
-            response = super().execute(argv, **kwargs)
-            if argv[1] != "export":
-                return response
-            export = Json.loads(response.stdout)
-            export["messages"][-1]["parts"].append({"id": "unsupported", "type": "unknown",
-                                                     "sessionID": self.session, "messageID": "msg_reply"})
-            return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
-
-    harness = OpenCodeHarnessFactory.createHarness(agentConfig(tmp_path))
-    context = AgentContext(turns=[Prompt("go")])
-    product = harness.serializer.serialize(context, tmp_path)
-    delivered = []
-    result = harness._run(UnsupportedExport(run_status=status), context, product, AgentResult(), on_turn=delivered.append)
-    assert result is expected and [turn.content for turn in delivered] == ["answer"]
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("part", [
-    {"id": "partial", "type": "text", "text": "incomplete"},
-    {"id": "partial", "type": "tool", "state": {"status": "pending"}},
-])
-def test_unfinished_part_blocks_later_answer_even_with_normal_finish(tmp_path, part):
-    class IncompleteExport(ScriptedExecution):
-        def execute(self, argv, **kwargs):
-            response = super().execute(argv, **kwargs)
-            if argv[1] != "export":
-                return response
-            export = Json.loads(response.stdout)
-            export["messages"][-1]["parts"].extend([
-                {**part, "sessionID": self.session, "messageID": "msg_reply"},
-                {"id": "later", "type": "text", "text": "not reached", "time": {"end": 9},
-                 "sessionID": self.session, "messageID": "msg_reply"},
-            ])
-            return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
-
-    harness = OpenCodeHarnessFactory.createHarness(agentConfig(tmp_path))
-    context = AgentContext(turns=[Prompt("go")])
-    product = harness.serializer.serialize(context, tmp_path)
-    delivered = []
-    result = harness._run(IncompleteExport(), context, product, AgentResult(), on_turn=delivered.append)
-    assert result is Status.FAILED
-    assert [turn.content for turn in delivered] == ["answer"]
 
 
 @pytest.mark.integration

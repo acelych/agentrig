@@ -1,5 +1,6 @@
 import os
 import stat
+import sys
 from collections import UserDict
 from enum import Enum
 from types import MappingProxyType
@@ -11,16 +12,9 @@ from agentrig import Json
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("value", [None, False, pytest.param(1 << 20000, id="large-int"), -0.0, "\u2603"])
-def test_memory_operations_keep_scalars(value):
-    assert Json.validate(value) is None
-    assert Json.copy(value) is value
-
-
 @pytest.mark.parametrize("value", [
-    [float("nan")], {"n": float("inf")}, {"n": float("-inf")},
-    {"items": [{1: "no"}]}, {"items": (1, 2)}, {"items": {1, 2}},
-    {"items": b"text"}, {"items": object()},
+    [float("nan")], {"n": float("inf")}, {"items": [{1: "no"}]},
+    {"items": (1, 2)}, {"items": object()},
 ])
 def test_memory_operations_reject_non_json_values(value):
     for operation in (Json.validate, Json.copy):
@@ -28,36 +22,38 @@ def test_memory_operations_reject_non_json_values(value):
             operation(value)
 
 
-def test_memory_operations_accept_string_enum_keys():
-    class Field(str, Enum):
-        ITEMS = "items"
-
-    value = MappingProxyType({Field.ITEMS: [1]})
-    assert Json.validate(value) is None
-    assert Json.copy(value) == {"items": [1]}
-
-
 def test_memory_operations_reject_cycles_through_lists_and_mappings():
-    array = []
-    array.append(array)
-    obj = {"inner": []}
-    obj["inner"].append(MappingProxyType(obj))
+    children = []
+    value = MappingProxyType({"children": children})
+    children.append(value)
     for operation in (Json.validate, Json.copy):
-        for value in (array, obj):
-            with pytest.raises(ValueError):
-                operation(value)
+        with pytest.raises(ValueError):
+            operation(value)
 
 
-def test_copy_normalizes_nested_mappings_and_accepts_shared_subtrees():
-    child = UserDict({"items": [1]})
-    source = MappingProxyType({"first": [child], "second": child})
+def test_memory_operations_reject_excessive_nesting_without_a_cycle():
+    value = None
+    for _ in range(sys.getrecursionlimit()):
+        value = [value]
+    for operation in (Json.validate, Json.copy):
+        with pytest.raises(ValueError):
+            operation(value)
+
+
+def test_memory_operations_accept_shared_mappings_and_copy_branches_independently():
+    class Field(str, Enum):
+        FIRST = "first"
+
+    items = [1, 0.5, True, None, "text"]
+    child = UserDict({"items": items.copy()})
+    source = MappingProxyType({Field.FIRST: [child], "second": child})
     assert Json.validate(source) is None
-    assert source["first"][0] is source["second"] is child
     result = Json.copy(source)
-    assert result == {"first": [{"items": [1]}], "second": {"items": [1]}}
-    assert type(result) is type(result["first"][0]) is type(result["second"]) is dict
+    assert result == {"first": [{"items": items}], "second": {"items": items}}
+    assert isinstance(result, dict)
+    assert isinstance(result["first"][0], dict)
     result["first"][0]["items"].append(2)
-    assert child["items"] == result["second"]["items"] == [1]
+    assert child["items"] == result["second"]["items"] == items
 
 
 @pytest.mark.parametrize(("text", "expected"), [

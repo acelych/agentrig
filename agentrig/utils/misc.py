@@ -16,6 +16,7 @@ class Status(IntEnum):
     RUNNING = 7
     UPDATED = 8
     FAILED = 100
+    FAILED_CLEANUP = 101
     CANCELLED = 200
     TIMEOUT = 300
     UNSUPPORTED = 400
@@ -39,14 +40,6 @@ class Json:
     def validate(value: object) -> None:
         """Check an in-memory value without modifying or copying it."""
         active = set()
-        stack = []
-        exhausted = object()
-
-        def mappingValues(mapping):
-            for key, item in mapping.items():
-                if not isinstance(key, str):
-                    raise ValueError("JSON object keys must be strings")
-                yield item
 
         def visit(item):
             kind = type(item)
@@ -56,52 +49,50 @@ class Json:
                 if not math.isfinite(item):
                     raise ValueError("Non-finite JSON number")
                 return
-            if id(item) in active:
+            identity = id(item)
+            if identity in active:
                 raise ValueError("Circular reference in JSON value")
+            # Track only ancestors so that shared, acyclic subtrees are allowed.
+            active.add(identity)
             if isinstance(item, Mapping):
-                children = mappingValues(item)
+                for key, child in item.items():
+                    if not isinstance(key, str):
+                        raise ValueError("JSON object keys must be strings")
+                    visit(child)
             elif isinstance(item, list):
-                children = iter(item)
+                for child in item:
+                    visit(child)
             else:
                 raise ValueError("value must be JSON")
-            # Track only ancestors so that shared, acyclic subtrees are allowed.
-            active.add(id(item))
-            stack.append((item, children))
+            active.remove(identity)
 
-        visit(value)
-        while stack:
-            source, children = stack[-1]
-            item = next(children, exhausted)
-            if item is exhausted:
-                active.remove(id(source))
-                stack.pop()
-            else:
-                visit(item)
+        try:
+            visit(value)
+        except RecursionError as error:
+            raise ValueError("JSON value is nested too deeply") from error
 
     @staticmethod
     def copy(value: object) -> JsonValue:
         """Check and copy an in-memory value, normalizing mappings to dicts."""
         Json.validate(value)
-        pending = []
 
-        def newValue(item):
+        def clone(item):
             if isinstance(item, Mapping):
-                target = {}
-            elif isinstance(item, list):
-                target = []
-            else:
-                return item
-            pending.append((item, target))
-            return target
+                mapping = {}
+                for key, child in item.items():
+                    mapping[key] = clone(child)
+                return mapping
+            if isinstance(item, list):
+                array = []
+                for child in item:
+                    array.append(clone(child))
+                return array
+            return item
 
-        root = newValue(value)
-        while pending:
-            source, target = pending.pop()
-            if isinstance(target, dict):
-                target.update((key, newValue(item)) for key, item in source.items())
-            else:
-                target.extend(newValue(item) for item in source)
-        return root
+        try:
+            return clone(value)
+        except RecursionError as error:
+            raise ValueError("JSON value is nested too deeply") from error
 
     @staticmethod
     def decode(text: str, index: int = 0) -> tuple[JsonValue, int]:

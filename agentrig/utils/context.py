@@ -328,8 +328,8 @@ class ToolCall(TurnContext, ABC):
             raise ValueError("invalid tool identity")
         if not isinstance(self.status, Status):
             raise TypeError("tool status must be a Status member")
-        if self.status.base() not in (Status.SUCCEEDED, Status.FAILED, Status.CANCELLED, Status.TIMEOUT,
-                                      Status.UNSUPPORTED, Status.REJECTED):
+        if self.status not in (Status.SUCCEEDED, Status.FAILED, Status.CANCELLED,
+                               Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED):
             raise ValueError("tool status must be terminal")
         if self.error is not None and (not isinstance(self.error, str) or not self.error):
             raise ValueError("invalid tool error")

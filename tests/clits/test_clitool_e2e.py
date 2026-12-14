@@ -3,14 +3,13 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Thread
 
 import pytest
 
 from agentrig import (
     Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat,
-    CliTool, EnvConfigBuilder, Json, ModelSpec, Prompt, ProviderSpec, Status, ToolDesc,
+    CliTool, Json, ModelSpec, Prompt, ProviderSpec, Status, ToolDesc,
 )
 
 
@@ -97,16 +96,6 @@ class BookingModel:
         assert call_id in {"record", "confirm"}
         assert self.success(output)["accepted"] is True
         return {"role": "assistant", "content": "Done"}
-
-
-@pytest.fixture
-def cli_home(monkeypatch):
-    with TemporaryDirectory(prefix="arig-", dir="/tmp") as directory:
-        home = Path(directory)
-        monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
-        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
-        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
-        yield home
 
 
 def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_path, cli_home):

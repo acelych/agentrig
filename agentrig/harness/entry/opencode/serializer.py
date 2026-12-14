@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ...serializer import HarnessContext, HarnessSerializer
 from ....utils.context import (
-    Answer, BashToolCall, Compaction, CustomToolCall, EditToolCall, GrepToolCall, GlobToolCall, Prompt,
+    AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, EditToolCall, GrepToolCall, GlobToolCall, Prompt,
     PersistContext, ReadToolCall, Reasoning, ReasoningState, SkillToolCall, SubagentToolCall, ToolCall,
     WebFetchToolCall, WriteToolCall,
 )
@@ -27,7 +27,6 @@ class OpenCodeContext(HarnessContext):
         self.system = system
         self.workspace = workspace
         self.session_id = document["info"]["id"]
-        self.existing_ids = set() if message_turn_ids is None else set(message_turn_ids)
         self.event_error = False
         self.prompt_id = prompt_id
         self.message_turn_ids = {} if message_turn_ids is None else message_turn_ids
@@ -37,7 +36,7 @@ class OpenCodeContext(HarnessContext):
     def readExport(self, document):
         if not isinstance(document, dict) or not isinstance(document.get("info"), dict) or document["info"].get("id") != self.session_id or not isinstance(document.get("messages"), list):
             raise ValueError("Invalid OpenCode export session")
-        imported = [item for item in self.document["messages"] if item["info"]["id"] in self.existing_ids]
+        imported = [item for item in self.document["messages"] if item["info"]["id"] in self.message_turn_ids]
         messages = document["messages"]
         if len(messages) < len(imported):
             raise ValueError("OpenCode export omitted imported messages")
@@ -90,7 +89,7 @@ class OpenCodeContext(HarnessContext):
             raise ValueError("Invalid OpenCode event part")
         if part["type"] in ("text", "reasoning") and not isinstance(part.get("text"), str):
             raise ValueError("Invalid OpenCode event text")
-        if self.export_ready or part["messageID"] in self.existing_ids:
+        if self.export_ready or part["messageID"] in self.message_turn_ids:
             raise ValueError("OpenCode event is not for a new message")
         self.mergePart(part["messageID"], part)
 
@@ -478,7 +477,8 @@ class OpenCodeSerializer(HarnessSerializer):
         return turn if actual == expected else None
 
     def serialize(self, context, workspace):
-        context.validate()
+        if not isinstance(context, AgentContext):
+            raise TypeError("Expected AgentContext")
         workspace = Path(workspace)
         persist = context.persist
         current = context.turns[-1] if context.turns and isinstance(context.turns[-1], Prompt) else None
@@ -628,9 +628,10 @@ class OpenCodeSerializer(HarnessSerializer):
         source = hctx
         if not isinstance(source, OpenCodeContext):
             raise TypeError("Expected OpenCodeContext")
+        if not isinstance(actx, AgentContext):
+            raise TypeError("Expected AgentContext")
         if not source.export_ready:
             return None, None
-        actx.validate()
         start = len(actx.turns)
         turn_positions = {turn.id: index for index, turn in enumerate(actx.turns)}
 
@@ -776,7 +777,7 @@ class OpenCodeSerializer(HarnessSerializer):
             identifier = messageId(item)
             if identifier is not None:
                 positions.setdefault(identifier, offset)
-        imported_count = len(source.existing_ids)
+        imported_count = len(source.message_turn_ids)
         observed_part_ids = {part_id for _, part_id in source.observed_parts}
         part_offsets = {}
         exported_positions = {}
@@ -804,7 +805,7 @@ class OpenCodeSerializer(HarnessSerializer):
             if position >= missing_boundary:
                 raise ValueError("OpenCode export omitted an observed part")
         mapped = dict(source.message_turn_ids)
-        index = len(source.existing_ids)
+        index = imported_count
         part_ids = {part["id"] for message in messages[:index] for part in message["parts"]}
         previous_compaction_end = 0
         expected_parent = None

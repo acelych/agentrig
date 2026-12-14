@@ -108,7 +108,9 @@ def test_exception_preserves_new_turns(setup, error, status, propagates):
     assert harness.state is HarnessState.READY
 
 
-@pytest.mark.parametrize("invalid", [Status.PENDING, Status.RUNNING, Status.UPDATED, 0, AgentResult()])
+@pytest.mark.parametrize("invalid", [
+    Status.PENDING, Status.RUNNING, Status.UPDATED, Status.FAILED_CLEANUP, 0, AgentResult(),
+])
 def test_invalid_terminal_status_is_failure(setup, invalid):
     cfg, execution, context = setup
 

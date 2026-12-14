@@ -76,7 +76,7 @@ def test_stateless_translation_and_command_replay(tmp_path):
     assert [turn.toJson() for turn in other.turns] == [turn.toJson() for turn in target.turns]
 
 
-def test_persist_only_merge_and_plain_native_messages(tmp_path):
+def test_persist_only_fragments_merge_on_each_import(tmp_path):
     serializer = NativeSerializer()
     target = AgentContext(persist=PersistContext("old", ["prior"], [ToolDesc("prior")], {"s": ("old", "body")}))
     source = AgentContext(persist=PersistContext("new", ["extra"], [ToolDesc("extra")], {"s": ("new", "body")}))
@@ -87,21 +87,15 @@ def test_persist_only_merge_and_plain_native_messages(tmp_path):
         assert target.persist.tools[-1] is persist.tools[0]
     assert target.persist.instructions == ["prior", "extra", "extra"]
     assert target.persist.skills == {"s": ("new", "body")}
-    assert serializer.deserialize(target, NativeContext([])) == (None, None)
-    _, turns = serializer.deserialize(target, NativeContext([
-        {"role": "system", "content": "native system"}, {"role": "user", "content": "native user"},
-        {"role": "assistant", "reasoning": "plan", "content": "reply"},
-    ]))
-    assert target.persist.system == "native system"
-    assert [turn.content for turn in turns] == ["native user", "plan", "reply"]
 
 
 def test_json_prompt_and_unsupported_declaration(tmp_path):
     serializer = NativeSerializer()
     literal = '{"agentrig":{"content":"literal","files":[],"skills":[]}}'
-    original = AgentContext(turns=[Prompt(literal)])
+    original = AgentContext(persist=PersistContext('{"agentrig":null}'), turns=[Prompt(literal)])
     target = AgentContext()
     serializer.deserialize(target, serializer.serialize(original, tmp_path))
+    assert target.persist.system == original.persist.system
     assert target.turns[0].toJson() == original.turns[0].toJson()
     original.persist.tools.append(CustomToolDesc("other", {"namespace": "example"}, name="foreign"))
     with pytest.raises(NotImplementedError):
@@ -121,6 +115,27 @@ def test_unmatched_tool_reply_leaves_target_unchanged():
             {"role": "tool", "tool_call_id": "b", "content": '{"returncode":0,"stdout":"","stderr":""}'},
         ]))
     assert target.toJson() == expected
+
+
+@pytest.mark.parametrize("conflict", ["existing", "fragment", "invalid-id", "order"])
+def test_invalid_increment_leaves_history_unchanged(conflict):
+    prompt, answer = Prompt("previous"), Answer("reply")
+    target = AgentContext(persist=PersistContext("old"), turns=[prompt, answer])
+    messages = [{"role": "system", "content": "new system"}]
+    error = ValueError
+    if conflict == "order":
+        messages.append({"role": "assistant", "reasoning_content": "too late"})
+        error = NotImplementedError
+    else:
+        identifier = {"existing": prompt.id, "fragment": "new", "invalid-id": None}[conflict]
+        messages.extend([
+            {"role": "user", "content": "new", "_turn_ids": ["new"]},
+            {"role": "assistant", "content": "reply", "_turn_ids": [identifier]},
+        ])
+    with pytest.raises(error):
+        NativeSerializer().deserialize(target, NativeContext(messages))
+    assert target.persist.system == "old"
+    assert len(target.turns) == 2 and target.turns[0] is prompt and target.turns[1] is answer
 
 
 def test_unsupported_turn_and_missing_file_fail(tmp_path):
@@ -188,13 +203,13 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
     replayed_native = native.serialize(shared, tmp_path)
     assert Json.loads(replayed_native.messages[1]["tool_calls"][0]["function"]["arguments"]) == {"argv": ["ls", "-la"]}
 
-    # Empty string input="" is treated equivalently to no stdin by OpenCode, while non-empty input/stderr still fail-close.
-    empty_in = BashToolCall("c3", Status.SUCCEEDED, "pwd", "/tmp\n", "", input="", exit_code=0)
-    assert opencode.serialize(AgentContext(turns=[Prompt("go"), empty_in]), tmp_path) is not None
-    with pytest.raises(NotImplementedError):
-        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c4", Status.SUCCEEDED, "cat", "hi", "", input="hi", exit_code=0)]), tmp_path)
-    with pytest.raises(NotImplementedError):
-        opencode.serialize(AgentContext(turns=[Prompt("go"), BashToolCall("c5", Status.FAILED, "cmd", "", "err", input=None, exit_code=1)]), tmp_path)
+    # OpenCode cannot replay nonempty stdin or separate stderr without loss.
+    for tool in (
+        BashToolCall("c3", Status.SUCCEEDED, "cat", "hi", "", input="hi", exit_code=0),
+        BashToolCall("c4", Status.FAILED, "cmd", "", "err", exit_code=1),
+    ):
+        with pytest.raises(NotImplementedError):
+            opencode.serialize(AgentContext(turns=[Prompt("go"), tool]), tmp_path)
 
 
 @pytest.mark.parametrize("status", [
@@ -208,16 +223,35 @@ def test_native_terminal_status_roundtrip(tmp_path, status):
     assert restored.status is status
 
 
-def test_native_custom_response_roundtrip_preserves_original_payload(tmp_path):
+@pytest.mark.parametrize("request_payload,wire_arguments", [
+    ({"_native_raw_arguments": "{"}, "{"),
+    ({"_native_raw_arguments": "{}"}, '{"_native_raw_arguments": "{}"}'),
+    ({"argv": []}, '{"argv": []}'),
+    ({"argv": ["pwd"]}, '{"argv": ["pwd"]}'),
+])
+def test_native_custom_response_roundtrip_preserves_original_payload(tmp_path, request_payload, wire_arguments):
     serializer = NativeSerializer()
     turn = CustomToolCall(
-        "c", Status.FAILED, "native", "run_command", {"_native_raw_arguments": "{"},
-        {"status": "failed", "details": {"offset": 1}},
+        "c", Status.FAILED, "native", "run_command", request_payload,
+        {"status": "failed", "error": "rejected", "details": {"offset": 1}}, "rejected",
     )
     source = serializer.serialize(AgentContext(turns=[Prompt("go"), turn]), tmp_path)
     _, (_, restored) = serializer.deserialize(AgentContext(), source)
 
-    assert isinstance(restored, CustomToolCall)
-    assert (restored.call_id, restored.status, restored.error) == (turn.call_id, turn.status, turn.error)
-    assert restored.request == turn.request
-    assert restored.response == turn.response
+    arguments = source.messages[1]["tool_calls"][0]["function"]["arguments"]
+    if wire_arguments == "{":
+        assert arguments == wire_arguments
+    else:
+        assert Json.loads(arguments) == Json.loads(wire_arguments)
+    assert restored.toJson() == turn.toJson()
+
+
+@pytest.mark.parametrize("response", [
+    {"status": "rejected"},
+    {"status": "failed", "error": "different"},
+    {"status": "failed", "returncode": 1},
+])
+def test_native_rejects_lossy_custom_receipts(tmp_path, response):
+    turn = CustomToolCall("c", Status.FAILED, "native", "run_command", {"argv": ["pwd"]}, response)
+    with pytest.raises(NotImplementedError):
+        NativeSerializer().serialize(AgentContext(turns=[turn]), tmp_path)

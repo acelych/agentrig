@@ -109,7 +109,6 @@ class OpenCodeHarness(Harness):
                                     status = Status.UNSUPPORTED
                             except (ValueError, TypeError):
                                 status = Status.FAILED
-                            target.validate()
                         except (ValueError, TypeError):
                             continue
                         if target.turns:
@@ -298,7 +297,7 @@ class OpenCodeHarness(Harness):
                 return Status.FAILED
 
             # The imported messages are reference evidence, outside the supplied span.
-            prefix_size = len(hctx.existing_ids)
+            prefix_size = len(hctx.message_turn_ids)
             messages = hctx.document["messages"][prefix_size:]
             hctx.document = {"info": hctx.document["info"], "messages": messages,
                              "prefix": hctx.document["messages"][:prefix_size]}

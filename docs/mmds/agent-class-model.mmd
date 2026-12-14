@@ -39,6 +39,7 @@ classDiagram
             RUNNING = 7
             UPDATED = 8
             FAILED = 100
+            FAILED_CLEANUP = 101
             CANCELLED = 200
             TIMEOUT = 300
             UNSUPPORTED = 400
@@ -409,7 +410,6 @@ classDiagram
             +system : String
             +workspace : Path
             +session_id : String
-            +existing_ids : Set~String~
             +event_error : bool
             +prompt_id : Optional~String~
             +message_turn_ids : Mapping~String,List~

@@ -132,7 +132,7 @@ with Agent(builder) as agent:
 
 1. **包内固定目录，零代码生成**：`agentrig/clits/` 下固定分发 `clits.py`、`client.py`、`AGENTRIG_TOOL` 薄可执行入口与 `agentrig-cli-tools/SKILL.md`。运行时 `agentrig/clits/` 会被加到 `PATH` 头部，模型在 bash 中直接执行 `AGENTRIG_TOOL <name>`（触发 `hookQuery()`）或 `AGENTRIG_TOOL <name> '<json>'`（或 `--file <path>` / `stdin` 管道，严格拒绝重复键与 `NaN`/`Infinity`，触发 `hookReply(data)`）；在 Native `run_command` 中也可直接以 `argv: ["AGENTRIG_TOOL", "<name>", "<json>"]` 调用。
 2. **每个 Agent 独占连接**：用同一个 `builder` 构造两个 Agent，会得到两个 `FindingTool` 实例。它们可以向同一条 `inbox` 队列提交结果，各自的 `AGENTRIG_TOOL_SOCKET_DIR` 则指向 `HOME_CACHE/clits/` 下不同的短目录，客户端按 `<工具名>.sock` 连接。
-3. **每轮服务与记录**：服务线程直接累积本轮记录；默认 `stop()` 等待在途处理与清理，成功后重复调用返回同一对象。`stop(cancel=True)` 只发布取消请求并立即返回，可在默认停止等待期间调用；已进入的回调仍运行到返回，需要等待退出时调用默认 `stop()`。清理失败为 `FAILED`，重试成功移除已解决的清理错误并恢复相应终态，业务拒收记录保留。下一轮 `start()` 创建新记录，不清空调用方持有的旧结果。
+3. **每轮服务与记录**：服务线程直接累积本轮记录；默认 `stop()` 等待在途处理与清理，重复调用返回同一对象。`stop(cancel=True)` 只发布取消请求并立即返回，已进入的回调仍运行到返回。仅清理失败时为 `FAILED_CLEANUP`，重试成功后恢复成功或取消；服务本身失败则保持 `FAILED`。两者都可用 `record.status.base() is Status.FAILED` 判断。下一轮 `start()` 创建新记录，不清空调用方持有的旧结果。
 4. **`sandbox` 自动透传**：Agent 将客户端、入口、Skill、Python 运行依赖和本实例的 Socket 子目录合并进生效白名单，`agent.cfg.builder` 仍是调用方原始蓝图。隔离覆盖客户端子进程；`validator` 和钩子在宿主以应用权限运行，调用方负责限定它们的实际访问。
 
 ---

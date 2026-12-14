@@ -128,6 +128,7 @@ else:
 | `RUNNING` | `7` | 已开始执行，尚未裁定结果 |
 | `UPDATED` | `8` | 仅用于通知上下文更新，不是运行状态 |
 | `FAILED` | `100` | 准备、执行、协议核验或必要清理失败 |
+| `FAILED_CLEANUP` | `101` | CLI 服务仅清理失败，所属大类为 `FAILED` |
 | `CANCELLED` | `200` | 外部取消生效，操作未启动或中止 |
 | `TIMEOUT` | `300` | 有界操作由期限触发中止 |
 | `UNSUPPORTED` | `400` | 产品无法无损表达输入或执行所需能力 |
@@ -273,7 +274,7 @@ if res.status is Status.SUCCEEDED:
   - `fetch(cls, result: AgentResult) -> CliToolResult`：按 `cls.name` 从 `result.clits` 取出本轮记录，支持 `MyTool.fetch(result)` 与 `tool.fetch(result)`。
 - **按轮 IPC 生命周期方法**（由 `Agent` 在每次 `run` / `arun` 期间自动调用）
   - `start(socket_path: Path) -> CliToolResult`：创建本轮记录、启动服务并立即返回记录。启动失败回收已建资源并抛异常，未停止前再次启动抛 `RuntimeError`。服务由 Agent 管理，单轮 `stop()` 后工具实例仍可继续使用。
-  - `stop(cancel=False) -> CliToolResult`：幂等，默认停止受理并等待在途处理、回调及资源回收，返回本轮同一记录；成功后再次调用直接返回。清理失败为 `FAILED`；重试成功清除已解决的清理错误，可改为 `SUCCEEDED`，若本轮被取消则为 `CANCELLED`。提交拒收记录保留。
+  - `stop(cancel=False) -> CliToolResult`：幂等，默认停止受理并等待在途处理、回调及资源回收，返回本轮同一记录。仅清理失败时为 `FAILED_CLEANUP`，重试成功清除已解决的清理错误，恢复 `SUCCEEDED` 或 `CANCELLED`。若服务本身发生故障，重复停止或关闭后仍为 `FAILED`。服务故障与提交拒收的诊断保留。
   - `stop(cancel=True)`：设置内部取消事件并立即返回当前记录，不等待线程或回调；允许在正常 `stop()` 等待期间调用。服务仍在退出时记录保持 `RUNNING`，退出及清理完成后裁定终态；需要等待完成时再调用默认 `stop()`。取消不强杀已进入的回调。下一次 `start()` 必须等上轮真正退出且资源释放完成，并创建全新记录。
 
 ### 为什么这样设计
@@ -355,7 +356,7 @@ with Agent(builder) as agent:
 
 - **字段**
   - `name: str`：工具名（非空字符串）。
-  - `status: Status`：从 `PENDING` 开始，服务启动后 `RUNNING`；终态为 `SUCCEEDED`、`CANCELLED`、`FAILED`。零提交也可成功；提交拒绝只进 `errors`；服务或必要清理故障优先于取消。
+  - `status: Status`：从 `PENDING` 开始，服务启动后 `RUNNING`；终态为 `SUCCEEDED`、`CANCELLED`、`FAILED` 或 `FAILED_CLEANUP`。用 `status.base() is Status.FAILED` 统一判断失败。零提交也可成功；提交拒绝只进 `errors`；服务或必要清理故障优先于取消。
   - `calls: int = 0`：服务已受理的提交次数。无参查询和客户端本地拒绝不计入。
   - `answers: list[JsonValue]`：被 `hookReply` 接受的原始提交，按序累积，初始为空。
   - `errors: list[str]`：请求、服务和当前未解决的清理诊断，初始为空。重试成功移除已解决的清理诊断，不删除业务提交拒收历史。

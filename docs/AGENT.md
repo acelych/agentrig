@@ -79,6 +79,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 | `PENDING = 6`、`RUNNING = 7` | 待启动、运行中 |
 | `UPDATED = 8` | 仅用于更新通知，不赋给记录状态 |
 | `FAILED = 100` | 失败（100 段） |
+| `FAILED_CLEANUP = 101` | 仅 `CliToolResult` 使用：服务本身未失败，但清理失败。`base()` 返回 `FAILED`。 |
 | `CANCELLED = 200` | 被取消（200 段） |
 | `TIMEOUT = 300` | 明确超时（300 段） |
 | `UNSUPPORTED = 400` | 能力或表达不支持（400 段） |
@@ -91,11 +92,13 @@ with Agent(AgentConfigBuilder.default()) as agent:
 主会话只有一个写入目标，即调用方传入的 `AgentContext`。每条记录只追加一次：
 
 1. **准备输入。** `Agent` 取得占用并校验上下文、Prompt 与 ID。受理前拒绝不写历史。受理后在独占的原会话末尾临时放入本轮 `Prompt`，供产品投影和压缩边界引用。此时 `result.turns` 仍为空。
-2. **投影与写回。** `Harness.run` 校验输入，通过 `serialize` 得到产品上下文。`_run(execution, actx, hctx, result, on_turn=None)` 同时接收原会话和产品投影。具体 Harness 装配产品默认指导、工具与技能，核验并选取本轮新增片段，交给 `deserialize(actx, fragment)` 直接合入原会话。不得回写导入的历史或重复追加本轮输入。
+2. **投影与写回。** `Harness.run` 检查调用参数和设施状态，通过 `serialize` 得到产品上下文。`_run(execution, actx, hctx, result, on_turn=None)` 同时接收原会话和产品投影。具体 Harness 装配产品默认指导、工具与技能，核验并选取本轮新增片段，交给 `deserialize(actx, fragment)` 直接合入原会话。不得回写导入的历史或重复追加本轮输入。
 3. **交付首条输出。** 产品按写入顺序将已合入的 turn 引用交给 `on_turn`。第一条有效主会话输出使本轮 Prompt 留在历史中。Agent 将同一个 Prompt 和首条输出依次加入 `result.turns` 后再通知读者，随后只交付新增引用。推理、完整工具交互、压缩等均算输出，不要求已有 `Answer`。独立子会话、CLI 提交和状态事件不计作主会话 turn。
 4. **结束本轮。** 没有主会话输出时，Agent 在释放占用前移除本轮临时 Prompt，原历史不变。已有输出时，即使后段损坏、失败或取消，也保留输入和已核验的前缀。`_run` 返回产品 `Status`，`Harness.run` 核验终态；Agent 回收工具并释放占用后发布主终态。持久化仍由调用方显式发起。
 
-`serialize(context, workspace)` 只读输入。`deserialize(actx, hctx) -> tuple[PersistContext | None, list[TurnContext] | None]` 合入给定片段，返回本次提供的常驻内容与新增 turn 引用，缺项为 `None`。没有 persist 不改变原值；提供基础提示词时整体替换，追加指导和声明按序合入，技能按名合入。独立导入完整会话时用空目标。两个方向都不注入默认值，不记消费游标，不对重复提交做历史去重；仍校验身份、顺序及引用。
+`serialize(context, workspace)` 只读输入。`deserialize(actx, hctx) -> tuple[PersistContext | None, list[TurnContext] | None]` 合入给定片段，返回本次提供的常驻内容与新增 turn 引用，缺项为 `None`。没有 persist 不改变原值；提供基础提示词时整体替换，追加指导和声明按序合入，技能按名合入。独立导入完整会话时用空目标。两个方向都不注入默认值，不记消费游标，不对重复提交做历史去重。
+
+**校验边界。** Agent 在运行入口检查调用方的上下文。直接使用 Serializer 时由调用方保证已有上下文合法，需要时可显式调用 `ctx.validate()`。Serializer 负责产品表达能力、新片段自身及其与目标的衔接，不重复校验旧历史。导入时核对片段携带的 ID 是否冲突、消息顺序和压缩引用是否有效。Native 的普通模型回执不携带公共 turn ID，按新增记录生成身份，无需为每条回执重建历史 ID 集合。
 
 `tokenUsage` 使用相同的输入投影，不追加记录。合法输入无法投影到该产品或无法准确计量时返回 `None`；输入本身非法仍报错。
 
@@ -124,6 +127,8 @@ with Agent(AgentConfigBuilder.default()) as agent:
 **临时技能只服务于本次投影。** Agent 在独占上下文时为执行与计量提供相同的 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记这一项，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
 
 **记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
+
+**服务故障与清理重试。** `CliTool` 负责启动回滚和资源回收。只有 `FAILED_CLEANUP` 可在清理重试成功后恢复为 `SUCCEEDED` 或 `CANCELLED`。服务故障即使同时遇到清理失败，也保持 `FAILED`；关闭后保留故障与业务拒收诊断。已回收的服务故障不阻止关闭。主会话的失败终态不随工具清理重试改变。
 
 ## 4. 上下文
 

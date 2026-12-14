@@ -87,7 +87,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
   - 字段：`cfg: AgentConfig`、`state: HarnessState`、`serializer: HarnessSerializer`。
   - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> Status`**
-    拒绝重入，检查参数、状态和原上下文。由 Agent 调用时，`context` 暂含本轮 Prompt。投影不支持时返回 `UNSUPPORTED`，由 Agent 移除未产生输出的本轮输入。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
+    拒绝重入，检查参数和设施状态。由 Agent 调用时，`context` 已在运行入口校验，暂含本轮 Prompt。投影不支持时返回 `UNSUPPORTED`，由 Agent 移除未产生输出的本轮输入。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
   - **抽象保护方法 `_run(execution: Execution, actx: AgentContext, hctx: HarnessContext, result: AgentResult, on_turn=None) -> Status`**
     `actx` 是传给 `run` 的原会话，`hctx` 是投影。产品核验响应并选择增量，用 `deserialize(actx, fragment)` 写回。按顺序对已写入的记录调用 `on_turn`，包括失败前的可信前缀。回调只将引用交给本轮结果。没有回调时仍须写回。产品返回状态，Agent 在服务收尾、运行锁释放后发布主终态。
   - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
@@ -115,7 +115,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`HarnessContext(ABC)`**：产品私有上下文标记基类，仅在 `Harness` 与 `HarnessSerializer` 内部传递。
 - **`HarnessSerializer(ABC)`**
   - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。Serializer 在宿主侧代表调用方读取显式写入 `AgentContext` 的材料，不受沙箱子进程白名单限制。
-  - `deserialize(actx, hctx)`：合入给定产品片段，不探测消费进度。
+  - `deserialize(actx, hctx)`：调用方提供合法的目标上下文。只检查并合入新片段，按需核对它与已有记录的身份、顺序和引用关系，不重新验证整段历史，也不探测消费进度。
   - `tokenUsage(context: HarnessContext, unit: str) -> int | None`（抽象）：基于已投影的原生上下文计算指定单位的用量；无法准确计算时返回 `None`。
   - `_readFile(path: Path, workspace: Path) -> str`（受保护静态方法）：按 `workspace` 解释相对路径，校验为普通文件并以 UTF-8 读取正文，缺失或不可读直接报 `ValueError`。
   - `_resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]`（受保护静态方法）：默认处理 `persist.skills` 全部声明，提供 `names` 时只处理已登记的指定技能。内联正文使用 `content`，路径使用 `path`，后者必须指向存在的文件或目录。
@@ -244,10 +244,9 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `system: str`：整理后的系统提示词；
   - `workspace: Path`：工作区路径；
   - `session_id: str`：会话 ID；
-  - `existing_ids: set[str]`：运行前已存在的历史消息 ID，避免重复反序列化；
   - `event_error: bool`：流式输出中是否收到 `"type": "error"` 事件。
   - `prompt_id`：本轮调用方 Prompt 的身份，用于权威导出绑定。
-  - `message_turn_ids`：本轮原生消息到公共 turn 身份的映射，只存于产品上下文。
+  - `message_turn_ids`：本轮原生消息到公共 turn 身份的映射，键按导入顺序标识历史消息，用于核对导出前缀。
   - `export_ready: bool`：是否已取得并核验权威导出。
 - **状态与辅助方法**
   - `readEvent(line: str) -> None`：校验并合并单行 NDJSON 事件（`text`、`reasoning`、`tool_use`、`step_start`、`step_finish`、`error`）；

@@ -4,7 +4,7 @@
 
 写 Agent 程序时，配置很容易变成一团乱麻：环境变量里写了一个密钥，本地配置文件里写了一个默认模型，代码里又改了一半参数。等到线上出问题，往往连“这一次到底连向哪个网关”都要翻半天日志。
 
-AgentRig 把所有静态配置收归同一个对象 `AgentConfigBuilder`，并约定了一条简单的规则：**后写入的值覆盖先写入的值**。
+`AgentConfigBuilder` 提供四个入口：`env`、`provider`、`harness` 配置可保存的值，`clits` 登记本进程内使用的 CLI 工具。普通配置项后写覆盖先写；工具按名称登记，重名时报错。
 
 ## 同一个方法，读写两用
 
@@ -19,7 +19,7 @@ builder.env.mode("sandbox")         # 写：设为 "sandbox"
 current_mode = builder.env.mode()   # 再读：得到 "sandbox"
 ```
 
-这套读写方式适用于三个子 Builder 的全部实例配置项：
+这套读写方式适用于下列三个子 Builder 的配置项：
 
 | 子 Builder | 配置项 |
 | --- | --- |
@@ -39,6 +39,8 @@ builder = (
 
 workspace = builder.env.workspace()  # 读取时拿到的是路径值
 ```
+
+第四个入口 `builder.clits` 管理一组工具声明。用 `builder.clits.add(FindingTool, inbox, project="AgentRig")` 登记工具类型和业务参数，`builder.clits.tools()` 查看声明。`add()` 也返回根 Builder。完整示例见[自定义 CLI 工具](06-clitool.md)。
 
 记住返回值就容易读懂这种链式写法：**读取拿到值，设置拿回根 Builder。** 同理，连续配置供应商与模型写作 `builder.provider.providers([spec]).provider.model(model)`，中间的第二个 `.provider` 正是在重新进入供应商配置。
 
@@ -165,7 +167,7 @@ custom_oc = (
 
 全局配置文件 `~/.agents/agentrig/config.json` 之所以只存供应商列表、默认 Harness、默认模型和默认 Harness 选项（`default_options`），是因为这四项属于跨任务共用的模型与后端基线，统一维护后就能让下游任务拿到就跑；而 `workspace`、`paths`、`env_vals` 和 `mode` 随具体任务变化，放在全局文件里反而容易互相干扰，因此刻意不写入其中。
 
-如果你需要把某个具体角色（比如只读代码审查员）的完整配置存下来反复使用，应该用 `save(path)` 和 `load(path)`：
+如果你需要把某个具体角色（比如只读代码审查员）的环境、产品和模型配置存下来反复使用，可以用 `save(path)` 和 `load(path)`：
 
 ```python
 from pathlib import Path
@@ -183,7 +185,7 @@ reviewer.save("./presets/reviewer.json")
 restored = AgentConfigBuilder.load("./presets/reviewer.json")
 ```
 
-保存时以原子方式写入，权限设为 `0600`。文件里只记录四部分：`env`、`harness`、`provider_config`、`model`，不包含本机的数据根目录路径，换一台机器也能直接加载。
+保存时以原子方式写入，权限设为 `0600`。文件里只记录四部分：`env`、`harness`、`provider_config`、`model`，不包含本机的数据根目录常量和 `clits`。保存不会清空原 Builder 的工具声明。
 
 ---
 
@@ -213,8 +215,10 @@ assert EnvConfigBuilder.HOME_CACHE == EnvConfigBuilder.HOME / "cache"
 
 经常会遇到这种情况：刚用一套配置跑完分析，接下来想换个模型或者切到沙箱再跑一遍，但不想把原来的配置对象改坏。有两种安全的派生方式：
 
-1. **从草稿派生**：`AgentConfigBuilder(base)` 会深拷贝静态字段，后续修改不影响原 `base`。
-2. **从活着的 `Agent` 派生**：`agent.cfg.builder` 保存着构建该 `Agent` 时克隆的原始静态蓝图快照（不含运行期临时工作区、沙箱自动补充的系统路径和运行中动态改过的环境变量），直接用 `AgentConfigBuilder(agent.cfg.builder)` 拷贝一份再改即可。
+1. **从草稿派生**：`AgentConfigBuilder(base)` 独立复制配置和工具声明表，增删工具不影响原 `base`。
+2. **从活着的 `Agent` 派生**：`AgentConfigBuilder(agent.cfg.builder)` 从构造时的蓝图快照派生，保留原始配置和工具声明，不带入运行期临时工作区、沙箱自动补充的系统路径和动态环境变量。
+
+两种内存派生都保留工具类型和业务参数引用。例如，传入的队列仍是同一条队列，新 Agent 则会创建自己的工具实例。文件保存完全忽略 `clits`，从 `load()` 或 `default()` 开始时需要重新登记工具。
 
 ```python
 next_builder = (

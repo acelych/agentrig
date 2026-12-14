@@ -14,6 +14,9 @@ flowchart LR
     Harness --> Execution
     Agent --> Execution
     Agent --> AgentResult
+    Agent -->|构造并持有| CliTool
+    AgentConfigBuilder --> CliToolConfigBuilder
+    CliTool -->|共享 cfg| AgentConfig
     Harness --> AgentResult
     Harness --> HarnessSerializer
     HarnessSerializer --> AgentContext
@@ -28,7 +31,7 @@ flowchart LR
 
 ### 2.1 生命周期与所有权
 
-`Agent(builder, cli_tools=None)` 构造时取得一次运行配置、配套 Harness 和常驻 `exe`，失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，依次关闭服务、Harness、Execution 与自有资源，完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。`CliTool` 在挂载期间由一个 Agent 独占，可跨轮复用。用户的工作区、上下文和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
+`Agent(builder)` 只接收 `AgentConfigBuilder`。构造时取得一次运行配置、配套 Harness 和常驻 `exe`，按 `builder.clits` 的声明创建本 Agent 独占的工具实例。构造失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，依次关闭服务、Harness、Execution 与自有资源，完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。用户的工作区、上下文、工具的外部业务依赖和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
 
 `AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。所有 Harness 都直接读写传入的上下文。框架不为每轮备份历史，也不在失败时回滚会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。
 
@@ -64,7 +67,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 | `clits` | 已启动工具名称到本轮 `CliToolResult` 的字典。`getClitsIter(clits_name)` 读取接受的 JSON 值（包括 null），不重复验证或复制。 |
 | `events` | 追加式 `list[tuple[Status, str 或 None]]`，主会话用 `None`，子会话用对应键。`getEventIter()` 从第一项观察，读到末尾等待，终态也不自动退出。调用方显式 break，有限回看直接遍历 `events`。 |
 
-主记录和 CLI 读者须能在失败、零输出、取消及部分启动时结束等待。已挂载但尚未启动的工具与未知名称应区分；未知名称抛 `KeyError`。事件历史只保留状态与来源，不复刻 turn。协调字段只负责唤醒、判定收尾边界及识别待启动工具，不保存平行结果副本。
+主记录和 CLI 读者须能在失败、零输出、取消及部分启动时结束等待。已配置但尚未启动的工具与未知名称应区分；未知名称抛 `KeyError`。事件历史只保留状态与来源，不复刻 turn。协调字段只负责唤醒、判定收尾边界及识别待启动工具，不保存平行结果副本。
 
 ### 3.1A 统一执行状态
 
@@ -98,15 +101,25 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ### 3.2.1 静态配置管理和模型取得
 
-构造、复制、持久化、探测、字段覆盖规则分别见[构建器](guide/reference/01-builders.md)与[配置值](guide/reference/02-config-values.md)。`EnvConfigBuilder.home()` 统一管理进程级 HOME、HOME_CONTEXTS、HOME_CACHE；`build()` 冻结目录值、复制静态蓝图、固定 provider 与 model。`AgentConfigBuilder.default()` 先导入产品本机默认，再应用全局文件；独立蓝图 `save/load` 不包含目录常量。Provider 头与凭据不输出到日志。严格 JSON，只有明确支持的产品配置入口允许 JSONC。
+`AgentConfigBuilder` 统一提供 `env`、`harness`、`provider` 和 `clits`。前三项配置运行环境、产品和模型；`clits` 是仅在进程内使用的 CLI 工具装配声明。`build()` 冻结目录值、固定 provider 与 model，并将内存蓝图快照放入 `cfg.builder`。它不构造工具，也不在 `AgentConfig` 上另设 `clits`。详见[构建器](guide/reference/01-builders.md)与[配置值](guide/reference/02-config-values.md)。
+
+**内存复制保留声明。** 从 Builder、`AgentConfig` 或 `cfg.builder` 派生时，工具表和各项参数容器独立，工具类型与每个业务参数保留原引用。修改派生蓝图的声明不会改变源蓝图或已构造的工具。队列等业务对象仍由下游管理。
+
+**文件存取忽略 `clits`。** `save(path)` 和 `writeHomeConfig()` 不读取、校验或序列化工具声明，也不清空原有声明。新建、`load(path)`、`readHomeConfig()` 和 `default()` 得到的 Builder 均从空 `clits` 开始。即使业务参数全是 JSON 值也不例外。配置文件不负责发现或导入下游 Python 类型。
+
+`EnvConfigBuilder.home()` 统一管理进程级 HOME、HOME_CONTEXTS、HOME_CACHE；独立蓝图文件不包含这些类常量。`AgentConfigBuilder.default()` 先导入产品本机默认，再应用全局文件。Provider 头与凭据不输出到日志。严格 JSON，只有明确支持的产品配置入口允许 JSONC。
 
 工厂按 `agentrig.harness.__all__` 与唯一 `name` 解析。校验模型、effort、配置、权限与安装；无法落实的要求明确拒绝。Factory 不进入运行配置。运行态只通过同一 `cfg` 取得配置和资源。构建时仅 sandbox 执行路径发现，`owned=True` 仅用于本实例在 cache 内独占创建、回收的精确可写目录。host 不提供隔离。
 
 ### 3.2.2 CliTool 工具通道与结构化反馈契约
 
-**挂载与轮次分开。** `Agent(builder, cli_tools=...)` 拒绝重名、缺少命令权限或已挂载的实例。构造时独占工具实例，两轮之间仍保持挂载。构造失败只回滚自己取得的资源；关闭失败仍保留挂载，成功关闭后才可交给另一 Agent。不同 Agent 可以各自挂载同名实例，下游回调可以自行共享业务数据。
+**声明工具。** `builder.clits.add(tool_type, *args, **kwargs)` 只接受具体 `CliTool` 子类，按 `tool_type.name` 拒绝重名。`add`、`remove(name)`、`clear()` 返回根 Builder，`tools()` 按名称返回装配声明。声明不启动服务，不授予命令权限，也不写入 `PersistContext.tools`。
 
-**连接按 Agent 隔离。** 挂载工具的 Agent 在 `HOME_CACHE/clits/` 下创建独占短目录（`0700`），通过本实例的 `AGENTRIG_TOOL_SOCKET_DIR` 定位 `<工具名>.sock`。沙箱只为本实例开放该子目录的写权限。完整路径超过平台限制时明确报错。服务回收后才能删除目录。
+**构造工具。** 有声明时，`Agent(builder)` 先核验产品命令权限，准备本实例的 IPC 环境。取得 `cfg` 后按登记顺序调用 `tool_type(cfg, *args, **kwargs)`，每个类型只构造一次。基类先建立 `self.cfg` 和服务字段，再调用 `self.hookInit(*args, **kwargs)`，最后校验 `schema()`。子类通过 `hookInit` 接收业务参数，不必接收框架配置；钩子和校验器均可使用 `self.cfg`。初始化或校验失败使 Agent 构造失败，回滚本次取得的资源。
+
+**实例与轮次分开。** 同一蓝图构造多个 Agent 时，各自创建工具实例并引用各自的 `AgentConfig`。同一 Agent 跨轮复用实例和业务状态，按轮起停服务。下游可显式传入同一队列等对象供不同实例协作。
+
+**连接按 Agent 隔离。** 配有工具的 Agent 在 `HOME_CACHE/clits/` 下创建独占短目录（`0700`），通过本实例的 `AGENTRIG_TOOL_SOCKET_DIR` 定位 `<工具名>.sock`。沙箱只为本实例开放该子目录的写权限。完整路径超过平台限制时明确报错。服务回收后才能删除目录。
 
 **临时技能只服务于本次投影。** Agent 在独占上下文时为执行与计量提供相同的 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记这一项，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
 

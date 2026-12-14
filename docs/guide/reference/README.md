@@ -17,7 +17,7 @@
 
 | 部分 | 文档 | 包含的类型 | 数量 |
 | --- | --- | --- | ---: |
-| 一、配置构建器 | [01-builders.md](./01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder` | 4 |
+| 一、配置构建器 | [01-builders.md](./01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`、`CliToolConfigBuilder` | 5 |
 | 二、配置值与模型规格 | [02-config-values.md](./02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` | 7 |
 | 三、运行时、执行设施与 CLI 工具 | [03-runtime.md](./03-runtime.md) | `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` | 7 |
 | 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall` | 21 |

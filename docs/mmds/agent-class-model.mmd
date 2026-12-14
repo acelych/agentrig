@@ -1,7 +1,7 @@
 classDiagram
     direction TB
     class Agent {
-        +Agent(builder, cli_tools=None)
+        +Agent(builder)
         +cfg : AgentConfig
         +exe : Execution
         -_harness : Harness
@@ -288,6 +288,7 @@ classDiagram
             +env : EnvConfigBuilder
             +harness : HarnessConfigBuilder
             +provider : ProviderConfigBuilder
+            +clits : CliToolConfigBuilder
             +readHomeConfig() AgentConfigBuilder$
             +writeHomeConfig()
             +default() AgentConfigBuilder$
@@ -305,6 +306,14 @@ classDiagram
             +model(value)
             +getProvidedModelList(spec, try_efforts=False) Tuple~ModelSpec~$
             +verified(spec, model=None) bool$
+        }
+        class CliToolConfigBuilder {
+            +root : AgentConfigBuilder
+            -_tools : Dict&lt;String, Tuple&lt;Type&lt;CliTool&gt;, Tuple, Dict&gt;&gt;
+            +add(tool_type, *args, **kwargs) AgentConfigBuilder
+            +remove(name) AgentConfigBuilder
+            +clear() AgentConfigBuilder
+            +tools() Mapping
         }
         class EnvConfigBuilder {
             +root : AgentConfigBuilder
@@ -475,12 +484,14 @@ classDiagram
             <<abstract>>
             +name : String$*
             +desc : String$*
+            +cfg : AgentConfig
             -_socket : Optional~Socket~
             -_thread : Optional~Thread~
             -_result : Optional~CliToolResult~
             -_cancel_requested : Event
-            +CliTool()
+            +CliTool(cfg, *args, **kwargs)
             +__init_subclass__(**kwargs)$
+            +hookInit(*args, **kwargs)
             +schema() Mapping*
             +hookQuery() Object
             +hookReply(data) Object
@@ -492,7 +503,7 @@ classDiagram
     Agent *-- AgentConfig : cfg
     Agent *-- Harness : harness
     Agent *-- Execution : exe
-    Agent "0..1" o-- "0..*" CliTool : 挂载期独占／跨轮复用
+    Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> AgentContext : 受理时追加 Prompt
     Agent ..> AgentResult : «create»
@@ -501,6 +512,7 @@ classDiagram
     AgentResult o-- "0..*" TurnContext : turns
     AgentResult o-- "0..*" AgentContext : subagent_ctxs
     AgentResult o-- "0..*" CliToolResult : clits
+    CliTool --> AgentConfig : cfg
     CliTool ..> AgentResult : fetch(result)
     CliTool ..> Json : 解析 IPC 帧／校验提交与回调值
     CliTool o-- "0..1" CliToolResult : 当前轮记录
@@ -517,6 +529,8 @@ classDiagram
     AgentConfigBuilder *-- EnvConfigBuilder : env
     AgentConfigBuilder *-- HarnessConfigBuilder : harness
     AgentConfigBuilder *-- ProviderConfigBuilder : provider
+    AgentConfigBuilder *-- CliToolConfigBuilder : clits
+    CliToolConfigBuilder ..> CliTool : 仅登记类型与业务参数
     ProviderConfigBuilder *-- "0..*" ProviderSpec : providers
     ProviderConfigBuilder *-- "0..1" ModelSpec : model
     AgentConfigBuilder ..> AgentConfig : 构建并移交唯一运行配置

@@ -15,10 +15,10 @@
 `Agent` 将一份 `AgentConfigBuilder` 物化为可运行的执行主体，同构持有 `AgentConfig`、`Harness` 和 `Execution`。
 
 - **构造方法**
-  - `Agent(builder: AgentConfigBuilder, cli_tools: CliTool | Sequence[CliTool] | None = None)`
-    只接受 `AgentConfigBuilder`，拒绝直接传入 `AgentConfig`。若传入 `cli_tools`（单个或无重名序列），通过 `Factory.canExecuteCommands(builder)` 核验命令权限，未授权抛 `ValueError`。构造时独占挂载各实例，已挂载的实例不能再次挂载。失败只回滚本次已取得的资源。
+  - `Agent(builder: AgentConfigBuilder)`
+    只接受根 Builder。若 `builder.clits` 有工具声明，先通过 `Factory.canExecuteCommands(builder)` 核验命令权限，未授权抛 `ValueError`。完成运行环境和 `cfg` 构建后，按声明顺序为本 Agent 各创建一个工具实例。构造失败只回滚本次取得的资源。
 
-    `host` 和 `sandbox` 都在 `HOME_CACHE/clits/` 下创建 `0700` 独占短目录，设置本实例的 `AGENTRIG_TOOL_SOCKET_DIR`。完整 Socket 路径超出平台限制时明确报错。运行环境将 `agentrig/clits/` 加入 `PATH` 头部并配置 `AGENTRIG_TOOL`；沙箱额外开放只读客户端、`/bin/sh` 和 Python 依赖，只有本实例的 Socket 子目录获写权限。`cfg.builder` 保留调用方原始蓝图。
+    有工具时，`host` 和 `sandbox` 都在 `HOME_CACHE/clits/` 下创建 `0700` 独占短目录，设置本实例的 `AGENTRIG_TOOL_SOCKET_DIR`。完整 Socket 路径超出平台限制时明确报错。运行环境将 `agentrig/clits/` 加入 `PATH` 头部并配置 `AGENTRIG_TOOL`；沙箱额外开放只读客户端、`/bin/sh` 和 Python 依赖，只有本实例的 Socket 子目录获写权限。`cfg.builder` 保留调用方原始蓝图。
 - **公开字段**
   - `cfg: AgentConfig`：当前实例独占的运行配置。
   - `exe: Execution`：当前实例独占的进程执行环境。
@@ -36,7 +36,7 @@
     独占上下文，按执行时的技能和投影规则计量，不追加记录。合法历史无法投影或无法准确统计时返回 `None`；非法输入仍报错。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
   - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
-  - `close() -> None`：运行中调用抛出 `RuntimeError`。先完成工具服务回收，再关闭 Harness、Execution，删除独占 Socket 目录并关闭 AgentConfig。关闭失败保留挂载并允许重试；成功后解除挂载，重复关闭无副作用。
+  - `close() -> None`：运行中调用抛出 `RuntimeError`。先完成工具服务回收，再关闭 Harness、Execution，删除独占 Socket 目录并关闭 AgentConfig。失败保留待回收的资源以便重试；成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。
 
 ### 为什么这样设计
 
@@ -78,11 +78,11 @@ with Agent(AgentConfigBuilder.default()) as agent:
   - `status: Status`：合法子集与转换见[统一执行状态](../../AGENT.md#31a-统一执行状态)。
   - `turns: list[TurnContext]`：本轮追加的主会话记录，以已受理的 `Prompt` 开头。元素与调用方历史里的对象相同。
   - `subagent_ctxs: dict[str, AgentContext]`：按产品会话 ID 直接查找各层已取得的子上下文，包含尚未形成完整委派回执时已核验的记录。
-  - `clits: dict[str, CliToolResult]`：工具启动后即可按名称取得本轮记录。构造参数仍叫 `cli_tools`。
+  - `clits: dict[str, CliToolResult]`：只收录本轮已启动工具的结果。它与 `builder.clits` 使用相同的名称，后者保存装配声明。
   - `events: list[tuple[Status, str | None]]`：按发生顺序追加的通知。主会话对应 `None`，子会话对应 `subagent_ctxs` 中的键。
 - **观察方法**
   - `getTurnsIter(session_id=None) -> Iterator[TurnContext]`：默认读取主会话本轮记录；指定子会话时读取其上下文，等到相应会话结束并读完余项后退出。
-  - `getClitsIter(clits_name: str) -> Iterator[JsonValue]`：按接受顺序交付提交，服务退出后读完余项即结束。未知名称抛 `KeyError`；已挂载但尚未启动时可以等待。
+  - `getClitsIter(clits_name: str) -> Iterator[JsonValue]`：按接受顺序交付提交，服务退出后读完余项即结束。未知名称抛 `KeyError`；已配置但尚未启动时可以等待。
   - `getEventIter() -> Iterator[tuple[Status, str | None]]`：从第一条开始，读到当前末尾等待。**终态事件也不关闭此迭代器**，调用方显式 `break`。有限回看直接用 `result.events`。
 
 ### 为什么这样设计
@@ -262,22 +262,23 @@ if res.status is Status.SUCCEEDED:
   - `desc: str`：非空字符串，描述工具用途与使用方式。
   - 中间抽象子类不受拦截；具体子类缺失或格式非法时在类定义期直接抛出 `TypeError`。
 - **构造方法**
-  - `CliTool()`：初始化运行期状态并在构造期立即校验 `self.schema()` 的结构合法性（不支持的 Schema 关键字 fail-closed 直接报错）。
+  - `CliTool(cfg: AgentConfig, *args, **kwargs)`：由 Agent 调用具体子类。基类先设置 `self.cfg`（与 `agent.cfg` 是同一对象）并初始化服务字段，再调用 `self.hookInit(*args, **kwargs)`，最后校验 `self.schema()`。钩子参数不匹配、初始化异常或 Schema 非法均使构造失败。
 - **必须实现的抽象实例方法**
   - `schema(self) -> Mapping[str, object]`：返回纯标准库核心子集 JSON Schema 字典（保留为实例方法，便于 `"validator"` 回调访问实例上下文）。支持的标准关键字为 `type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const`、`minimum`、`maximum`、`minLength`、`maxLength`、`minItems`、`maxItems`、`description`、`title`，以及可选的自定义扩展关键字 `validator`（接收当前字段值并返回 `bool` 的回调：返回 `True` 通过、`False` 失败、返回非 `bool` 按 fail-closed 报错、抛出 `ValueError` 则保留自定义错误说明）。对外输出 Schema 时自动递归剔除 `validator`，仅输出纯净标准 JSON Schema。
-- **可选覆写的实例钩子**（均可按需覆写并通过 `super()` 扩展）
+- **可选覆写的实例钩子**
+  - `hookInit(self, ...) -> None`：默认无需参数。子类按业务需要定义参数，对应 `builder.clits.add(tool_type, *args, **kwargs)` 传入的位置与关键字参数。通过此钩子初始化业务字段，无需覆写构造函数。每个实例只调用一次，业务状态可以跨轮保留。
   - `hookQuery(self) -> str | Mapping | None`：当模型无参调用 `AGENTRIG_TOOL <name>`（且 stdin 为空）时由本轮服务子线程调用。默认返回 `{"name": self.name, "desc": self.desc, "schema": <剥离 validator 后的纯 JSON Schema>}`；无参查询不计入 `CliToolResult.calls`；若覆写实现抛异常，则记录到 `errors` 并返回非零退出码。
   - `hookReply(self, data: object) -> str | Mapping | None`：仅当模型提交的 JSON 通过 Schema 与全部节点 `validator` 校验后，由本轮服务子线程调用。默认返回 `{"accepted": True}` 表示已收到并记录；覆写后的返回值直接回显给薄客户端作为模型反馈。若 `hookReply` 抛出 `ValueError`，视作业务拒绝并把错误回传模型（非零退出码，不写入 `answers`）；其他未预期异常记为内部错误并返回非零退出码，不击垮服务线程。
 - **类方法**
   - `fetch(cls, result: AgentResult) -> CliToolResult`：按 `cls.name` 从 `result.clits` 取出本轮记录，支持 `MyTool.fetch(result)` 与 `tool.fetch(result)`。
 - **按轮 IPC 生命周期方法**（由 `Agent` 在每次 `run` / `arun` 期间自动调用）
-  - `start(socket_path: Path) -> CliToolResult`：创建本轮记录、启动服务并立即返回记录。启动失败回收已建资源并抛异常，未停止前再次启动抛 `RuntimeError`。挂载期间由该 Agent 管理起停，单轮 `stop()` 不解除挂载。
+  - `start(socket_path: Path) -> CliToolResult`：创建本轮记录、启动服务并立即返回记录。启动失败回收已建资源并抛异常，未停止前再次启动抛 `RuntimeError`。服务由 Agent 管理，单轮 `stop()` 后工具实例仍可继续使用。
   - `stop(cancel=False) -> CliToolResult`：幂等，默认停止受理并等待在途处理、回调及资源回收，返回本轮同一记录；成功后再次调用直接返回。清理失败为 `FAILED`；重试成功清除已解决的清理错误，可改为 `SUCCEEDED`，若本轮被取消则为 `CANCELLED`。提交拒收记录保留。
   - `stop(cancel=True)`：设置内部取消事件并立即返回当前记录，不等待线程或回调；允许在正常 `stop()` 等待期间调用。服务仍在退出时记录保持 `RUNNING`，退出及清理完成后裁定终态；需要等待完成时再调用默认 `stop()`。取消不强杀已进入的回调。下一次 `start()` 必须等上轮真正退出且资源释放完成，并创建全新记录。
 
 ### 为什么这样设计
 
-- **不进入 `AgentConfigBuilder`**：`CliTool` 含有用户子类与 Python 回调，无法静态序列化为 JSON 蓝图；放在 `Agent(builder, cli_tools=...)` 构造期传入，守住了静态蓝图与运行实存的边界。
+- **声明与实例分开**：`builder.clits` 只保存类型和业务参数。Agent 在实际工作区确定后构造工具，子类可通过 `self.cfg.env.workspace` 使用该目录。多个 Agent 可复用同一份声明，独立持有各自的工具实例。
 - **按轮持有服务资源**：包内固定薄客户端与宿主线程通过 Unix socket 通信。工具可顺序复用；一次只服务一个轮次，当前轮未释放前不会被后一次启动接管。沙箱约束客户端进程；`validator` 和钩子在宿主线程以应用权限运行。
 
 ### 用法
@@ -290,17 +291,14 @@ class FindingTool(CliTool):
     name = "submit_finding"
     desc = "每定位一个问题就调用本工具提交一条结构化结论。"
 
-    def __init__(self, workspace: Path):
-        self.workspace = workspace.resolve(strict=True)
-        super().__init__()
-
     def validateFile(self, value: str) -> bool:
         relative = Path(value)
         if relative.is_absolute() or ".." in relative.parts:
             return False
         try:
-            target = (self.workspace / relative).resolve(strict=True)
-            return target.is_relative_to(self.workspace) and target.is_file()
+            workspace = self.cfg.env.workspace.resolve(strict=True)
+            target = (workspace / relative).resolve(strict=True)
+            return target.is_relative_to(workspace) and target.is_file()
         except (OSError, RuntimeError, ValueError):
             return False
 
@@ -328,8 +326,9 @@ builder = (
     .env.workspace(repo)
     .harness.name("native")
     .harness.options({"allowedTools": ["run_command"]})
+    .clits.add(FindingTool)
 )
-with Agent(builder, cli_tools=FindingTool(repo)) as agent:
+with Agent(builder) as agent:
     result = agent.run(AgentContext(), "检查仓库并提交发现的问题")
     if FindingTool.name in result.clits:
         tool_res = FindingTool.fetch(result)
@@ -340,7 +339,7 @@ with Agent(builder, cli_tools=FindingTool(repo)) as agent:
 
 ### 使用约定
 
-- 工具实例通过 `Agent(builder, cli_tools=...)` 在运行期挂载；Builder 文件保存静态配置。
+- 工具类型通过 `builder.clits.add()` 登记。没有业务参数时可以省略 `hookInit`。文件读写不处理工具声明。
 - 调用方显式授予命令执行权限；`Factory.canExecuteCommands(builder)` 为 `False` 时构造报错。
 - 执行与计量共用临时技能 `agentrig-cli-tools`。同名冲突时拒绝覆盖；本次登记的技能在释放上下文前移除，失败和取消也遵守此约定。
 

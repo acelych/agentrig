@@ -1,8 +1,8 @@
 # 一、配置构建器
 
-本节涵盖构建阶段的 4 个类：`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`。
+本节涵盖构建阶段的 5 个类：`AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`、`CliToolConfigBuilder`。
 
-在 AgentRig 里，**可修改的配置草稿**和**已生效的运行配置**分成两组类型。构建器只存静态声明，不创建临时目录，不拉起进程，也不持有任何系统资源；调用 `build()` 通过校验后，才会冻结为拥有运行资源的 `AgentConfig`。
+在 AgentRig 里，**可修改的配置草稿**和**已生效的运行配置**分成两组类型。构建器记录声明，`build()` 创建拥有运行资源的 `AgentConfig`。工具声明可以引用应用提供的对象，构建器不管理这些对象的生命周期。
 
 ---
 
@@ -12,15 +12,16 @@
 
 ### 契约
 
-`AgentConfigBuilder` 是所有运行配置的起点，只聚合 `env`、`harness`、`provider` 三个子构建器，并负责蓝图读写与最终构建。
+`AgentConfigBuilder` 是所有运行配置的起点，聚合四个子构建器，负责蓝图读写与最终构建。
 
 - **构造方法**
   - `AgentConfigBuilder(source: AgentConfigBuilder | AgentConfig | None = None)`  
-    `source` 为 `None` 时创建空白蓝图，默认 `env.mode` 为 `"host"`。传入已有 `AgentConfigBuilder` 或 `AgentConfig`（复制 `source.builder`）时深拷贝其静态蓝图字段，不携带运行期临时工作区或动态环境变量修改。
+    `source` 为 `None` 时创建空白蓝图，默认 `env.mode` 为 `"host"`。从 `AgentConfigBuilder` 或 `AgentConfig`（取 `source.builder`）派生时，复制静态配置和工具声明容器，保留工具类型和业务参数的引用。运行期临时工作区、动态环境变量修改和工具实例不参与派生。
 - **公开字段**
   - `env: EnvConfigBuilder`：工作区、路径白名单、环境变量与隔离模式子构建器。
   - `harness: HarnessConfigBuilder`：执行产品与选项子构建器。
   - `provider: ProviderConfigBuilder`：上游供应商目录与选中模型子构建器。
+  - `clits: CliToolConfigBuilder`：本进程内的工具类型与初始化参数，见[工具声明](#5-clitoolconfigbuilder)。
 - **实例方法**
   - `validate() -> None`  
     执行静态与产品级校验：
@@ -31,7 +32,7 @@
   - `build() -> AgentConfig`  
     先调用 `validate()`。在 `"sandbox"` 模式下向 `Factory.getRequiredPaths(env_vals, home_cache)` 请求产品依赖路径，检查权限和所有权冲突，在 `home_cache` 下预创建全部 `owned=True` 的非符号链接独占目录，冻结当前 `HOME` 三个常量与生效运行态进 `EnvConfig`，解析选定 `ProviderConfig(spec, model)`，克隆当前蓝图快照挂入 `AgentConfig.builder`，最终返回 `AgentConfig`。中途任意一步失败时，已创建的独占目录会立即回滚删除。
   - `save(path: str | Path) -> None`  
-    将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。
+    将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。与 `writeHomeConfig()` 一样，保存不读取、校验或修改 `clits`。
   - `writeHomeConfig() -> None`
     将当前 Builder 的 provider 与默认 Harness／模型／选项原子写入 `EnvConfigBuilder.HOME / "config.json"`；配置脚本复用此入口，不自行拼装 HOME 配置。
 - **类方法**
@@ -42,7 +43,7 @@
   - `getProviderList() -> list[ProviderSpec]`  
     无参数。只读取 `EnvConfigBuilder.HOME / "config.json"` 中的 `provider_config` 并返回 `ProviderSpec` 列表，不受全局 `default_*` 字段是否损坏的影响。
   - `load(path: str | Path) -> AgentConfigBuilder`  
-    读取由 `save(path)` 生成的独立蓝图 JSON 文件并还原为新的 `AgentConfigBuilder`。
+    读取由 `save(path)` 生成的独立蓝图 JSON 文件并还原为新的 `AgentConfigBuilder`。与 `default()` 和 `readHomeConfig()` 一样，返回的 `clits` 为空。
 
 ### 为什么这样设计
 
@@ -233,4 +234,37 @@ builder = (
 
 - 工厂发现以 `agentrig.harness.__all__` 的显式导出和产品名称精确匹配为准。
 - `options()` 校验 JSON 结构，`AgentConfigBuilder.validate()` 委托产品校验选项语义。
-- `default()` 的写入范围为产品名称、选项、供应商与模型；环境配置保持调用方声明的值。
+- `harness.default()` 的写入范围为产品名称、选项、供应商与模型；环境配置和已登记的 CLI 工具保持调用方声明的值。
+
+---
+
+## 5. `CliToolConfigBuilder`
+
+**入口**：`builder.clits`（定义于 `agentrig/utils/configbuilder.py`）。与根 Builder 一起创建，初始声明表为空。
+
+### 契约
+
+- `root: AgentConfigBuilder`：所属根构建器。所有编辑方法都返回 `root`，便于连续调用 `.clits.add(...)`。
+- `add(tool_type: type[CliTool], *args, **kwargs) -> AgentConfigBuilder`：按 `tool_type.name` 登记一个具体工具类和传给 `hookInit` 的业务参数。实例、抽象类和非 `CliTool` 类型抛 `TypeError`，重名抛 `ValueError`。登记时不构造工具、不执行钩子。
+- `remove(name: str) -> AgentConfigBuilder`：按工具名删除声明。名称不存在时抛 `KeyError`。
+- `clear() -> AgentConfigBuilder`：清空本蓝图中的工具声明。
+- `tools() -> Mapping[str, tuple[type[CliTool], tuple, dict]]`：按登记顺序返回名称到 `(工具类型, 位置参数, 关键字参数)` 的映射。返回的声明容器与内部 `_tools` 隔离，业务对象仍按引用传递。
+
+### 复制与持久化
+
+以下示例沿用 [FindingTool](../06-clitool.md)。`inbox` 是应用持有的队列，`project` 是普通字符串，两者遵循相同的内存装配规则。
+
+```python
+from queue import Queue
+from agentrig import AgentConfigBuilder
+
+inbox = Queue()
+base = AgentConfigBuilder.default().clits.add(FindingTool, inbox, project="AgentRig")
+derived = AgentConfigBuilder(base)
+derived.clits.clear()             # 不影响 base
+base.save("review.json")          # 不处理工具类、队列或 project
+loaded = AgentConfigBuilder.load("review.json")
+loaded.clits.add(FindingTool, inbox, project="AgentRig")
+```
+
+内存复制包括 `cfg.builder` 快照：每份蓝图独立管理名称和参数容器，位置参数中的元素与关键字参数的值仍指向原对象。`build()` 只生成配置，`Agent(builder)` 才将同一份 `cfg` 和声明中的参数传给各工具类型。`clits` 没有独立的 `build()`，也没有工具类型发现或导入步骤。

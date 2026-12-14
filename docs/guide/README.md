@@ -54,7 +54,7 @@ flowchart LR
 | [03. 工作区、环境变量与沙箱](03-isolation.md) | 如何控制文件读写、环境变量与进程权限 | 临时工作区与既有目录、三层环境变量、Linux `bwrap` 原路径白名单 |
 | [04. 上下文、持久化与跨产品切换](04-context.md) | 如何传入背景材料、保存会话并更换产品 | 四层背景输入、不启动 Agent 读写历史、在 Native 与 OpenCode 间切换 |
 | [05. 接入新的 Harness 产品](05-extending-harness.md) | 如何把其他 Agent 产品接入同一套接口 | 四个核心扩展类、沙箱路径声明、接入约束与检查清单 |
-| [06. 自定义 CLI 工具与结构化反馈](06-clitool.md) | 如何向任意 Harness 挂载带校验的 CLI 工具 | 抽象静态声明、`schema()` 与 `"validator"` 回调、`hookQuery()` / `hookReply()`、Skill 注入与 `sandbox` 透传 |
+| [06. 自定义 CLI 工具与结构化反馈](06-clitool.md) | 如何通过 `builder.clits.add()` 配置工具 | `hookInit()` 业务参数、`schema()` 与 `"validator"`、查询与提交回调、Skill 注入与 `sandbox` 透传 |
 
 ### 二、参考手册
 
@@ -65,7 +65,7 @@ flowchart LR
 | 分卷 | 内容范围 |
 | --- | --- |
 | [手册目录](reference/README.md) | 建模类型的总索引、导入规则与命名约定 |
-| [01. 配置构建器](reference/01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder` |
+| [01. 配置构建器](reference/01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`、`CliToolConfigBuilder` |
 | [02. 配置值与模型规格](reference/02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` |
 | [03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md) | `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` |
 | [04. 上下文与轮次模型](reference/04-context-turns.md) | `AgentContext`、工具声明、常驻材料、交互及工具记录 |

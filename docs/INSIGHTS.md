@@ -4,7 +4,7 @@
 
 `9985390` 确立设计基线，`dd16bba` 是尚未通过结构检查的开发快照。本轮要让调用方能直接编辑常驻上下文，并从同一轮结果观察执行过程。**子会话扁平化是明确的设计选择**：父会话只保存自己实际收到的交互，调用方从 `result.subagent_ctxs` 查看各层子会话。保存和重放父会话无需取得子历史。
 
-**设计已写入文档，代码仍在 `dd16bba`。** 本轮修订见[类图](mmds/agent-class-model.mmd)、[契约](AGENT.md)与[设计哲学](PHILOSOPHY.md)。三个未经确认的私有成员已从目标模型移除。下文先列出快照已有能力，再说明实现要如何迁移。
+`130e5f2` 修订了上下文写回、工具独占和 JSON 操作。后续讨论进一步明确了工具归属：**下游提供工具类型和业务参数，Agent 负责构造实例**。本轮修订见[类图](mmds/agent-class-model.mmd)、[契约](AGENT.md)与[设计哲学](PHILOSOPHY.md)。以下快照记录和验证结果不代表新接口已实现。
 
 ### 已完成的改动
 
@@ -35,7 +35,9 @@ result = agent.run(working, prompt)
 
 快照允许跨 Agent 借用同一工具实例。A 完成一轮、B 随后使用该实例时，A 的 `close()` 仍会遍历挂载工具调用 `stop()`，可能误停 B。`Agent._pending_cleanup` 原本想通过保存未清理的轮次来区分责任，未进入实现。
 
-新契约取消跨 Agent 共享连接。每个 Agent 使用自己的工具实例和服务端点，挂载持续到成功关闭，期间可跨轮使用，其他 Agent 重复挂载须被拒绝。两个 Agent 可以各自挂载同名工具，子类回调也可以自行共享队列或数据库。保留启动回滚和清理失败重试能力，无须补 `_pending_cleanup`。
+`130e5f2` 仍允许传入实例，需要判断两个 Agent 是否在争用同一工具。现在由 `builder.clits.add(FindingTool, inbox, project="AgentRig")` 记录类型和参数，`Agent(builder)` 取得运行配置后才创建工具。基类先设置 `self.cfg`，调用 `hookInit(inbox, project="AgentRig")`，再校验 `schema()`。两个 Agent 即使复用同一蓝图，也只共享下游显式传入的业务对象，各自的工具实例和连接从构造时就已分开。无需挂载锁或轮次归属表。
+
+`CliToolConfigBuilder` 解决的是内存装配。复制蓝图保留类型和参数引用，增删声明互不影响。配置文件完全忽略 `clits`，加载后由应用重新登记工具。因此不需要把 Python 类名写进 JSON、动态导入下游模块或为业务对象定义序列化协议。
 
 快照已按 Agent 设置 `AGENTRIG_TOOL_SOCKET_DIR`，但目录仍由 `agentrig/agent.py` 在 `/tmp` 下创建。迁移到 `HOME_CACHE/clits/<实例目录>/<工具名>.sock` 后，跟随自定义 HOME，沙箱仅授权本实例目录。环境变量决定客户端连接哪个 Socket；Python 端仍需确保一个 Agent 无法停止另一个 Agent 的服务。还需验证 Unix Socket 路径长度限制和目录回收。
 
@@ -47,7 +49,7 @@ result = agent.run(working, prompt)
 
 ## 尚未完成的验收
 
-1. **按确认后的设计恢复结构检查。** 快照最后一次运行 `python -m pytest -q tests/test_class_model_parity.py::test_class_fields_and_methods_match_class_models` 仅报告 `Agent: nonpub_fields_missing_in_code=['_pending_cleanup']`。这是设计与实现的差异记录，不是补字段的任务。验证同名独立工具交错运行、关闭、取消及清理重试。
+1. **迁移 CLI 入口并恢复结构检查。** 将乘法示例和测试迁到 `builder.clits.add()`、`hookInit()` 与 `Agent(builder)`。验证内存复制和文件加载的差异、同一份声明构造多个 Agent、跨轮业务状态、独立回收和构造失败回滚。`dd16bba` 的成员检查曾仅报告缺少 `_pending_cleanup`，该字段已从目标模型撤回。
 2. **核对上下文写回与跨产品计量。** 验证主历史只写一次、结果共享引用、后续轮次不扩展旧结果。静态检查还发现 `Harness.tokenUsage()` 可能传播投影的 `NotImplementedError`。用含 `Compaction` 的合法历史交给 Native 检验：无法准确计量应返回 `None`，与非法输入区分。
 3. **补齐联调证据。** 检查真实请求中的默认装配和显式声明，区分指导文本与正式工具定义；核对旧持久化格式、下游 Harness 迁移和指南示例。
 

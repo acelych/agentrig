@@ -20,7 +20,7 @@
 这一二分在 `ConfigBuilder` 与 `AgentConfig` 的关系中体现得最尖锐，也隐藏着一个容易被看反的张力：
 
 - **表面上看，`ConfigBuilder` 在不断被修改（像“动”），`AgentConfig` 被冻结了（像“静”）；但在本体上，二者的动静恰恰相反。**
-- **`ConfigBuilder` 面向的是“人”（调用方、配置维护者）**。蓝图的复制与编辑不创建临时目录、不起进程、不持锁；产品默认导入中的探测遵循第 2.2 节的执行边界。正因为面对的是人，它自身的字段结构必须是**纯静态、规整、一眼可理解的**——可配置实例字段使用同名 callable；进程级目录基线由 `EnvConfigBuilder.HOME`／`HOME_CONTEXTS`／`HOME_CACHE` 三个公开类常量表达，不伪装成实例输入。也正因为它与现实世界的副作用隔着一道门，人才能放心地复制、拼接和覆盖实例配置。
+- **`ConfigBuilder` 面向的是“人”（调用方、配置维护者）**。蓝图的复制与编辑不创建临时目录、不起进程、不启动工具服务；产品默认导入中的探测遵循第 2.2 节的执行边界。静态性约束的是构造行为与资源所有权。`clits` 可以记录下游提供的 Python 类型和参数引用，但不接管队列、连接等业务对象的生命周期。内存蓝图因此可以比配置文件表达更多内容。
 - **`AgentConfig` 面向的是“事”（运行期、文件系统、沙箱、真实进程）**。跨过 `build()` 的那一刻，对象就真正进入了混乱、运动且充满偶然性的现实世界——要按需物化专属临时工作区、合并当前产品的必需白名单路径、承载资源占用与释放的真实生命周期。**正因为它身处混乱与运动之中，才必须在进入运行世界的那一瞬间把它的结构骨架和变化范围严严实实地约束起来**：它可以在运行期管理活资源，但它的可能性空间被永久封闭在当初那套 `ConfigBuilder` 的字段组合之内，绝不会在运行中凭空长出新字段、偷偷换模型或暗中扩大白名单。
 
 把这一层本体关系立住，整条配置链的核心性质就全部自然推演出来了：
@@ -38,9 +38,9 @@
 
 | 本体范畴 | 存在方式（它本质上是什么） | 项目中的具象 | 核心不变量 |
 | --- | --- | --- | --- |
-| **① 静态蓝图（Blueprint）** | 面向人的纯符号构造态；结构静态清晰、内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 绝不持活资源句柄；实例输入使用同名 callable + 私有存储，目录基线使用公开类常量；单向经 `build()` 跨越到运行实存 |
+| **① 静态蓝图（Blueprint）** | 面向人的构造声明，内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 蓝图不创建或管理运行资源。可持久化配置与仅在内存中传递的工具声明共享一个配置入口。 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（聚合 `EnvConfig` / `HarnessConfig` / `ProviderConfig`，并携带蓝图快照 `builder`） | 唯一运行配置管理者；`EnvConfig` 只存生效运行态，`ProviderConfig` 只存生效单 `spec` 与 `model`，静态蓝图与多 provider 候选池统一保留在 `cfg.builder` 快照中；不受后续静态文件变更追改 |
-| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）；可选挂载 `CliTool` | Agent、Harness、Execution 生命周期同构。每个 `CliTool` 实例在挂载期间由一个 Agent 独占，IPC 服务按轮起停。回调与句柄不进入静态蓝图。 |
+| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）及可选的 `CliTool` | 每个 Agent 构造并独占自己的工具实例。实例随 Agent 存续，IPC 服务按轮起停。 |
 | **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
 
@@ -50,7 +50,7 @@
    `Agent`、`AgentConfig`、`Harness` 与 `Execution`（`agent.exe`）共同构成一个存活的工作主体，在 `Agent(builder)` 时一同拉起，在 `Agent.close()`（或 `with` 退出）时一同回收。
    以执行环境为例：Linux 下 `bwrap` 每次执行命令都会起一个短命子进程，跑完即销毁，但这只是**操作系统层面的实现策略**；对使用者而言，一个存活的 `Agent` 必须拥有连贯的、可跨 `run` 维护动态环境变量的执行环境（由 `agent.cfg.env` 统一维护），以及随主体常驻的无配置进程门面 `agent.exe`（负责流式管道、取消与回收），这是**产品体验层面的本体连续性**。不能因为 `bwrap` 不常驻，就把 `Execution` 削成按单次 `run` 反复新建销毁的临时对象，也不能让 `Execution` 私藏一份平行于 `EnvConfig` 的环境变量副本。
 
-   `CliTool` 的挂载期比单轮服务长。两轮之间服务已经停止，原 Agent 仍负责下一轮启动和最终回收。如果此时把同一个实例交给另一 Agent，旧 Agent 的关闭就可能停掉新服务。因此挂载关系持续到成功关闭；不同 Agent 用独立实例与独立 Socket 目录。下游可让回调共用队列或数据库，业务协作不要求共享连接。
+   `CliTool` 的类型和业务参数可以复用，服务实例由各自的 Agent 创建。两个 Agent 可以从同一蓝图构造，向同一个业务队列提交结果，却各自持有独立的工具状态、线程和 Socket。关闭其中一个只回收自己的服务，队列仍归调用方。这个归属在构造时就已确定，无须登记或争抢共享实例。
 
 2. **跨范畴对象坚决不硬绑组合关系**：
    - `AgentContext` 属于范畴 ④（归调用方通过 `AgentContext()` 直接创建并所有），与 `Agent` 只是依赖与运行期临时借用关系，`Agent.close()` 绝不删除或作废上下文及其磁盘文件；目录存取直接归 `AgentContext` 自身提供。省略目录时直接读取 `EnvConfigBuilder.HOME_CONTEXTS`，不实例化 Builder、不保存目录状态；显式目录仍可覆盖。
@@ -115,14 +115,15 @@
 
 - **守卫的边界**：范畴 ①（`AgentConfigBuilder` 族）与范畴 ②（`AgentConfig`）之间的转换与再派生。
 - **解决的张力**：同时兑现“对人（静态清晰、随便拼、高级覆盖低级、管文件发版）”与“对事（`build()` 瞬间锁定边界、管理真实资源）”。
-- **ConfigBuilder 统一规范**：根 `AgentConfigBuilder` 仅聚合 `env`、`harness`、`provider` 三个子 Builder（与 `AgentConfig` 三块子配置严格对称），实例配置字段对应同名 callable（无参读取、传参写入并返回根 Builder）和私有存储。目录基线是受控例外，不属于蓝图输入：
+- **ConfigBuilder 统一规范**：根 `AgentConfigBuilder` 聚合 `env`、`harness`、`provider`、`clits` 四个子 Builder。前三个子 Builder 的配置项采用同名 callable（无参读取、传参写入并返回根 Builder）和私有存储。`clits` 按名称管理一组装配声明：
   - `EnvConfigBuilder.HOME` / `HOME_CONTEXTS` / `HOME_CACHE`（公开类常量，统一决定构建和默认持久化目录）
   - `env.workspace(value)` / `env.paths(value)` / `env.env_vals(value)` / `env.mode(value)` ↔ `-_workspace` / `-_paths` / `-_env_vals` / `-_mode`
   - `provider.providers(value)` / `provider.model(value)` ↔ `-_providers` / `-_model`
+  - `clits.add(tool_type, *args, **kwargs)`、`remove(name)`、`clear()` 编辑 `_tools` 并返回根 Builder，`tools()` 读取声明。具体类由应用直接提供，`name` 用于判重和结果查询，不用于动态导入。
   - `harness.name(value)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 支持产品名或导出 Factory 类；`harness.default(target)` 通过候选 Builder 原子导入本机产品默认配置；`harness.resolveFactory(target)` 解析唯一导出 Factory）
 - **构建瞬间定界**：子 Builder 不各自提供 `build()`；纯值校验、Factory 解析、`Factory.validate(builder)`、sandbox 下 `Factory.getRequiredPaths(env_vals, home_cache)` 的 `RequiredPath` 资源声明、owned 资源物化、授权合并、单 provider/model 收敛与蓝图快照克隆，全部在根 `AgentConfigBuilder.build()` 一次完成；host 不运行沙箱专用路径发现。
 - **蓝图快照再派生（`cfg.builder`）**：`build()` 克隆一份独立的 `AgentConfigBuilder` 挂在 `AgentConfig.builder` 上；运行态 `EnvConfig` 与 `ProviderConfig` 因此无需再为回溯蓝图而重复存储静态副本。需要派生新配置、换模型或换产品时，直接通过 `AgentConfigBuilder(cfg.builder)` 拷贝该快照即可，自然与活目录句柄、运行期动态环境变量及上一个产品的自动附加路径隔离。
-- **全局默认库与蓝图文件解耦**：`AgentConfigBuilder.default()` 从 `EnvConfigBuilder.HOME` 读取产品选择，先导入所选 Harness 的本机默认配置，再应用保存的选项、provider 和 model；`getProviderList()` 只读取全局供应商列表。`builder.save(path)` / `AgentConfigBuilder.load(path)` 面向任意指定文件路径，完整序列化与还原整棵 Builder 蓝图（`env` 只含 workspace／paths／env_vals／mode），不重新导入产品默认值。
+- **内存装配与文件存取分开**：内存派生和 `cfg.builder` 快照复制工具声明的容器，保留类与业务参数引用。`AgentConfigBuilder.default()` 先导入所选 Harness 的本机默认配置，再应用全局文件保存的选项、provider 和 model；`getProviderList()` 只读取全局供应商列表。`save(path)` / `load(path)` 存取独立文件中的 `env`、`harness`、`provider_config` 和 `model`，不重新导入产品默认值。两种文件都不处理 `clits`。
 - **无状态静态探测**：`ProviderConfigBuilder.getProvidedModelList(spec)` 与 `verified(spec, model=None)` 为静态方法，直接接收已校验的 `ProviderSpec` 值对象，无需拆包凭据，也无需已绑定或已保存的 Builder 实例即可测网关与拉候选。
 - **探测服从执行边界**：host 配置阶段可以执行有界产品探测；sandbox Builder 不在构建期直接启动产品进程，无法静态确认的版本与产品目录信息延后到 `Execution` 隔离内核实，或由调用方显式提供，不能用“清空环境变量”冒充文件系统隔离。
 
@@ -133,6 +134,7 @@
 - **守卫的边界**：范畴 ③（`Harness`）调度范畴 ⑤（`HarnessSerializer`）完成范畴 ④（`AgentContext`）与产品私有上下文的双向投影及响应译出。
 - **解决的张力**：OpenCode（`import` → `run --format json` → `export` CLI）与 Native（`python -I transport.py` + `run_command` 循环）执行机制迥异，但外部同步、流式与异步运行契约必须一致。
 - **结构落点**：
+  - `CliTool` 基类先建立 `cfg` 和服务字段，再调用子类的 `hookInit(*args, **kwargs)`，最后校验 `schema()`。这样业务初始化可以直接使用实际工作区，校验规则也能引用已初始化的业务状态。每轮 `start()` 只启动服务，不重复初始化业务状态。
   - `Harness.run` 负责校验、输入投影、委托 `_run` 和终态检查。具体 Harness 装配产品默认内容，在真实输出边界选取片段。`Agent.tokenUsage()` 复用投影；缺少实际输入证据时返回 `None`。
   - `_run` 同时接收公共会话 `actx` 和产品投影 `hctx`。前者是调用方的记录，后者表达原生协议。`deserialize(actx, fragment)` 将给定增量合入原会话，返回本次写入的常驻内容和新增记录引用。`on_turn` 只通知已经写入的记录。消费进度属于读者，Serializer 不记游标。
 

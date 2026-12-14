@@ -19,7 +19,7 @@
   - `harness: HarnessConfig`：选定产品名与冻结选项树。
   - `provider: ProviderConfig`：当前生效的单个 `spec` 与 `model`。
   - `env: EnvConfig`：运行期生效的目录、白名单与动态环境变量对象。
-  - `builder: AgentConfigBuilder`：构建期独立克隆保存的静态蓝图快照（保留全部原始输入与多 provider 候选池）。需要派生新配置、换模型或换产品时直接经 `AgentConfigBuilder(cfg.builder)` 克隆修改。
+  - `builder: AgentConfigBuilder`：构建期克隆的内存蓝图快照，保留原始配置、多 provider 候选池和 `clits` 声明。声明容器独立，业务参数按引用保留。`AgentConfig` 不另存工具表，实例由 Agent 创建并持有。可经 `AgentConfigBuilder(cfg.builder)` 派生新配置。
 - **资源释放**
   - `close() -> None`：委托 `self.env.close()` 释放全部独占目录（`owned_paths` 与自动创建的临时工作区）并标记已关闭。如果某目录删除失败，未删项会留在列表中，支持再次调用 `close()` 重试。
   - `__enter__() -> AgentConfig` / `__exit__(...) -> bool`：支持独立 `with builder.build() as cfg:` 用法，进入时检查 `not self.env._closed`（已关闭则抛 `RuntimeError`），退出时调用 `close()`。

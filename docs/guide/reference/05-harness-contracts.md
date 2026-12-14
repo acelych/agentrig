@@ -61,7 +61,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **可选覆写的类方法**
   - `getProvidedModelList(cls) -> tuple[ModelSpec, ...]`：默认返回 `()`。
   - `getHarnessOptions(cls) -> Mapping[str, object] | None`：默认返回 `None`。
-  - `canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool`：核验当前 Builder 选项是否已实际授予命令执行能力（供 `Agent(builder, cli_tools=...)` 构造期前置拦截），默认返回 `False`。
+  - `canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool`：核验当前 Builder 选项是否已实际授予命令执行能力。`builder.clits` 非空时，`Agent(builder)` 在创建工具前检查此权限。默认返回 `False`。
   - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[RequiredPath, ...]`：仅在 `"sandbox"` 模式下由 `build()` 调用，默认返回 `()`。
 - **内置共享工具类方法**
   - `getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]`：为外部二进制自动收集只读依赖路径，包括目标可执行文件及其真实路径、multiarch 共享库目录、ELF 动态链接器、默认 SSL/TLS CA 证书及 DNS 配置文件（`/etc/resolv.conf`、`/etc/hosts`、`/etc/nsswitch.conf`、`/etc/gai.conf`），自动过滤 `/`、`/proc`、`/dev` 与 `Path.home()`。

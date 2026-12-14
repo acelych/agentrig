@@ -16,6 +16,8 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 `EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 定义进程级目录基线（均以 `Path` 存储，初值分别为 `~/.agents/agentrig` 及其 `contexts`、`cache` 子目录），可通过类方法 `EnvConfigBuilder.home(path)` 一键切换并自动联动更新三个常量。`HOME/config.json` 存放全局 provider 与可选默认项，供无参数 `AgentConfigBuilder.default()` / `getProviderList()` 读取；上下文持久化省略目录时使用 `HOME_CONTEXTS`。Builder 蓝图通过 `save(path)` / `load(path)` 存取，但不序列化这三个类常量。
 
+CLI 工具通过 `builder.clits.add(ToolType, *args, **kwargs)` 在内存中登记。`Agent(builder)` 为每个工具创建独立实例，业务参数由 `hookInit()` 接收。内存派生保留声明，配置文件读写忽略 `clits`。详见[CLI 工具教程](docs/guide/06-clitool.md)。
+
 ## 核心构成
 
 > 进程、会话、工具调用与 CLI 服务使用统一的 [`Status`](docs/AGENT.md#31a-统一执行状态)，分别按自己的完成条件裁定结果。`CliTool` 按轮创建可变记录，支持幂等停止、非阻塞取消和清理重试。

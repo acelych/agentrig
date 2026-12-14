@@ -630,11 +630,17 @@ class OpenCodeSerializer(HarnessSerializer):
             raise TypeError("Expected OpenCodeContext")
         if not source.export_ready:
             return None, None
-        persist = None
-        if "persist" in source.document:
-            persist = PersistContext.fromJson(source.document["persist"])
-            actx.persist.merge(persist)
+        actx.validate()
         start = len(actx.turns)
+        turn_positions = {turn.id: index for index, turn in enumerate(actx.turns)}
+
+        def appendTurn(turn):
+            if turn.id in turn_positions:
+                raise ValueError("Duplicate OpenCode turn ID")
+            if isinstance(turn, Compaction) and turn.replaces_through not in turn_positions:
+                raise ValueError("OpenCode compaction must replace an earlier turn")
+            turn_positions[turn.id] = len(actx.turns)
+            actx.turns.append(turn)
 
         def messageId(message):
             info = message.get("info") if isinstance(message, dict) else None
@@ -752,6 +758,18 @@ class OpenCodeSerializer(HarnessSerializer):
         prefix = source.document.get("prefix", [])
         if [item["info"]["id"] for item in prefix] != list(source.message_turn_ids):
             raise ValueError("Invalid OpenCode prefix evidence")
+        last_position = -1
+        for ids in source.message_turn_ids.values():
+            for turn_id in ids:
+                position = turn_positions.get(turn_id, -1)
+                if position < 0 or position < last_position:
+                    raise ValueError("OpenCode imported turn is missing or out of order in the target")
+                last_position = position
+        if source.prompt_id is not None and (
+            not actx.turns or not isinstance(actx.turns[-1], Prompt)
+            or actx.turns[-1].id != source.prompt_id or last_position >= start - 1
+        ):
+            raise ValueError("OpenCode requires the original current prompt in the target")
         messages = [*prefix, *source.document["messages"]]
         positions = {}
         for offset, item in enumerate(messages):
@@ -832,7 +850,7 @@ class OpenCodeSerializer(HarnessSerializer):
                     if not isinstance(text, str):
                         raise ValueError("Invalid OpenCode user text")
                     turn = Prompt(text)
-                    actx.turns.append(turn)
+                    appendTurn(turn)
                     mapped[identifier] = [turn.id]
                     return index + 1, identifier, previous_compaction_end
                 if len(parts) != 1:
@@ -904,7 +922,7 @@ class OpenCodeSerializer(HarnessSerializer):
                     expected_parent = following["info"]["id"]
                     end += 1
                 turn = Compaction(text, boundary, followup)
-                actx.turns.append(turn)
+                appendTurn(turn)
                 for item in messages[index:end]:
                     mapped[item["info"]["id"]] = [turn.id]
                 return end, expected_parent, end
@@ -914,11 +932,15 @@ class OpenCodeSerializer(HarnessSerializer):
                 raise ValueError("OpenCode assistant has an invalid user parent")
             for turn in ordinary(message):
                 if turn is not None:
+                    appendTurn(turn)
                     mapped.setdefault(identifier, []).append(turn.id)
-                    actx.turns.append(turn)
             checkBoundary((index, len(parts)))
             return index + 1, expected_parent, previous_compaction_end
 
+        persist = None
+        if "persist" in source.document:
+            persist = PersistContext.fromJson(source.document["persist"])
+            actx.persist.merge(persist)
         while index < len(messages):
             index, expected_parent, previous_compaction_end = parse(index, expected_parent, previous_compaction_end)
         checkBoundary((index, 0))

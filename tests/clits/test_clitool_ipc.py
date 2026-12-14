@@ -41,9 +41,6 @@ class ReportTool(CliTool):
     def checkItem(self, value):
         return isinstance(value, (int, float))
 
-    def hookQuery(self):
-        return {**super().hookQuery(), "category": "observations"}
-
     def hookReply(self, data):
         label = data["label"]
         data["items"].clear()
@@ -66,17 +63,31 @@ def endpoint(tmp_path):
         yield path, invoke
 
 
-def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint, tmp_path):
+def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint, cli_cfg):
+    class CountingReport(ReportTool):
+        def hookInit(self, *, category):
+            self.category = category
+            self.submissions = 0
+
+        def hookQuery(self):
+            return {**super().hookQuery(), "category": self.category, "submissions": self.submissions}
+
+        def hookReply(self, data):
+            self.submissions += 1
+            return super().hookReply(data)
+
     path, invoke = endpoint
-    tool = ReportTool()
+    tool = CountingReport(cli_cfg, category="observations")
     first = {"items": [1.0], "label": "AB", "mode": 1.0, "flag": {"enabled": True}}
     second = {"items": [1, 2], "label": None, "extra": False}
     third = {"items": [0], "label": "last"}
     running = tool.start(path)
     assert running.status is Status.RUNNING
     try:
+        duplicate = path.with_name("duplicate.sock")
         with pytest.raises(RuntimeError):
-            tool.start(path.with_name("duplicate.sock"))
+            tool.start(duplicate)
+        assert not duplicate.exists()
         for name in ((), ("unregistered",), ("../report",)):
             failure = invoke(*name)
             assert failure.returncode != 0
@@ -84,11 +95,12 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
         assert query.returncode == 0
         projected = Json.loads(query.stdout)
         assert projected["category"] == "observations"
+        assert projected["submissions"] == 0
         assert projected["schema"]["properties"]["items"]["items"] == {
             "type": "integer", "minimum": 0, "maximum": 2,
         }
 
-        report_file = tmp_path / "input report.json"
+        report_file = cli_cfg.env.workspace / "input report.json"
         report_file.write_text(json.dumps(second), encoding="utf-8")
         for expected, completed in (
             (first, invoke("report", json.dumps(first))),
@@ -108,7 +120,9 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
     assert initial.status is Status.SUCCEEDED
     next_running = tool.start(path)
     try:
-        assert invoke("report").returncode == 0
+        query = invoke("report")
+        assert query.returncode == 0
+        assert Json.loads(query.stdout)["submissions"] == 3
     finally:
         next_round = tool.stop()
     assert next_round is next_running and next_round is not initial
@@ -120,7 +134,7 @@ def test_command_queries_and_submits_in_three_ways_with_round_isolation(endpoint
 
 
 @pytest.mark.parametrize("terminal", [Status.SUCCEEDED, Status.CANCELLED, Status.FAILED])
-def test_cli_answer_reader_wakes_on_acceptance_and_service_exit(endpoint, monkeypatch, terminal):
+def test_cli_answer_reader_wakes_on_acceptance_and_service_exit(endpoint, cli_cfg, monkeypatch, terminal):
     class Nullable(ReportTool):
         def schema(self):
             return {"type": "null"}
@@ -129,7 +143,7 @@ def test_cli_answer_reader_wakes_on_acceptance_and_service_exit(endpoint, monkey
             return None
 
     path, invoke = endpoint
-    tool = Nullable()
+    tool = Nullable(cli_cfg)
     record = tool.start(path)
     result = AgentResult()
     result._clits_names = {tool.name}
@@ -175,7 +189,7 @@ def test_cli_answer_reader_wakes_on_acceptance_and_service_exit(endpoint, monkey
         tool.stop()
 
 
-def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint):
+def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint, cli_cfg):
     class Rejecting(ReportTool):
         def hookQuery(self):
             raise RuntimeError("query implementation failed")
@@ -207,7 +221,7 @@ def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint):
             return super().hookReply(data)
 
     path, invoke = endpoint
-    tool = Rejecting()
+    tool = Rejecting(cli_cfg)
     invalid = [
         '{"items":[4],"label":"ok","extra":{"x":1,"x":2}}', "NaN", "Infinity", "1e999", "{",
         *[json.dumps({"items": items, "label": "ok"}) for items in (
@@ -240,9 +254,9 @@ def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint):
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_stop_drains_or_interrupts_a_partially_read_request(endpoint, monkeypatch, cancel):
+def test_stop_drains_or_interrupts_a_partially_read_request(endpoint, cli_cfg, monkeypatch, cancel):
     path, _ = endpoint
-    tool = ReportTool()
+    tool = ReportTool(cli_cfg)
     receiving, listener_stopped = Event(), Event()
     recv, shutdown = socket.socket.recv, socket.socket.shutdown
 
@@ -286,9 +300,9 @@ def test_stop_drains_or_interrupts_a_partially_read_request(endpoint, monkeypatc
 
 
 @pytest.mark.parametrize(("cancel", "clear_errors"), [(False, False), (True, False), (False, True)])
-def test_cleanup_failure_preserves_the_record_and_socket_for_retry(endpoint, monkeypatch, cancel, clear_errors):
+def test_cleanup_failure_preserves_the_record_and_socket_for_retry(endpoint, cli_cfg, monkeypatch, cancel, clear_errors):
     path, invoke = endpoint
-    tool = ReportTool()
+    tool = ReportTool(cli_cfg)
     running = tool.start(path)
     assert invoke("report", '{"items":[1],"label":"ok"}').returncode == 0
     assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
@@ -322,9 +336,9 @@ def test_cleanup_failure_preserves_the_record_and_socket_for_retry(endpoint, mon
     assert tool.stop().status is Status.SUCCEEDED
 
 
-def test_first_stop_reports_an_exited_service_failure_then_next_stop_confirms_release(endpoint, monkeypatch):
+def test_first_stop_reports_an_exited_service_failure_then_next_stop_confirms_release(endpoint, cli_cfg, monkeypatch):
     path, invoke = endpoint
-    tool = ReportTool()
+    tool = ReportTool(cli_cfg)
     running = tool.start(path)
     service = tool._thread
     assert invoke("report", '{"items":[1],"label":"x"}').returncode != 0
@@ -359,7 +373,7 @@ def test_first_stop_reports_an_exited_service_failure_then_next_stop_confirms_re
 
 
 @pytest.mark.parametrize("during_validator", [False, True])
-def test_cancel_returns_while_callback_is_running(endpoint, monkeypatch, during_validator):
+def test_cancel_returns_while_callback_is_running(endpoint, cli_cfg, monkeypatch, during_validator):
     entered, release, listener_stopped = Event(), Event(), Event()
     reply_entered = Event()
     shutdown = socket.socket.shutdown
@@ -385,7 +399,7 @@ def test_cancel_returns_while_callback_is_running(endpoint, monkeypatch, during_
             return super().hookReply(data)
 
     path, invoke = endpoint
-    tool = Blocking()
+    tool = Blocking(cli_cfg)
     running = tool.start(path)
     service = tool._thread
     data = {"items": [1], "label": "ok"}
@@ -426,7 +440,7 @@ def test_cancel_returns_while_callback_is_running(endpoint, monkeypatch, during_
     assert record.answers == ([] if during_validator else [data])
 
 
-def test_dynamic_schema_is_checked_for_queries_and_submissions(endpoint):
+def test_dynamic_schema_is_checked_for_queries_and_submissions(endpoint, cli_cfg):
     class Dynamic(ReportTool):
         changed = False
 
@@ -437,7 +451,7 @@ def test_dynamic_schema_is_checked_for_queries_and_submissions(endpoint):
             return schema
 
     path, invoke = endpoint
-    tool = Dynamic()
+    tool = Dynamic(cli_cfg)
     tool.start(path)
     try:
         tool.changed = True
@@ -454,9 +468,9 @@ def test_dynamic_schema_is_checked_for_queries_and_submissions(endpoint):
     assert len(record.errors) == 2
 
 
-def test_error_feedback_encoding_failure_does_not_stop_service(endpoint, monkeypatch):
+def test_error_feedback_encoding_failure_does_not_stop_service(endpoint, cli_cfg, monkeypatch):
     path, invoke = endpoint
-    tool = ReportTool()
+    tool = ReportTool(cli_cfg)
     dumps = json.dumps
 
     def fail_error_response(value, **kwargs):
@@ -478,7 +492,7 @@ def test_error_feedback_encoding_failure_does_not_stop_service(endpoint, monkeyp
     assert len(record.errors) == 1
 
 
-def test_command_and_skill_are_accessible_from_bwrap(endpoint):
+def test_command_and_skill_are_accessible_from_bwrap(endpoint, cli_cfg):
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         pytest.skip("bwrap unavailable")
@@ -489,7 +503,7 @@ def test_command_and_skill_are_accessible_from_bwrap(endpoint):
     probe = subprocess.run([*sandbox, "/bin/true"], capture_output=True, timeout=5)
     if probe.returncode:
         pytest.skip("bwrap namespaces unavailable")
-    tool = ReportTool()
+    tool = ReportTool(cli_cfg)
     tool.start(path)
     try:
         query = invoke("report", prefix=sandbox)

@@ -161,7 +161,9 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
     assert tool_parts[0]["state"]["input"] == {"command": "pytest -q"}
 
     # OpenCode bash output replays cleanly in Native (with input=None).
-    exported = opencode.serialize(AgentContext(turns=[Prompt("list")]), tmp_path)
+    prompt = Prompt("list")
+    shared = AgentContext(turns=[prompt])
+    exported = opencode.serialize(shared, tmp_path)
     session = exported.session_id
     exported.readExport({"info": {"id": session}, "messages": [
         {
@@ -179,9 +181,11 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
             }],
         },
     ]})
-    _, (*_, oc_tool) = opencode.deserialize(AgentContext(), exported)
+    _, (oc_tool,) = opencode.deserialize(shared, exported)
     assert isinstance(oc_tool, BashToolCall)
-    replayed_native = native.serialize(AgentContext(turns=[Prompt("list"), oc_tool, Prompt("next")]), tmp_path)
+    assert shared.turns == [prompt, oc_tool]
+    shared.turns.append(Prompt("next"))
+    replayed_native = native.serialize(shared, tmp_path)
     assert Json.loads(replayed_native.messages[1]["tool_calls"][0]["function"]["arguments"]) == {"argv": ["ls", "-la"]}
 
     # Empty string input="" is treated equivalently to no stdin by OpenCode, while non-empty input/stderr still fail-close.

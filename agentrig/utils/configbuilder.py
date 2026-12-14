@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from typing import TYPE_CHECKING
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -16,6 +17,9 @@ from .config import (AgentConfig, ApiFormat, EnvConfig,
                      HarnessConfig, ModelSpec,
                      ProviderConfig, ProviderSpec)
 from .misc import Json
+
+if TYPE_CHECKING:
+    from ..clits import CliTool
 
 _UNSET = object()
 
@@ -344,11 +348,46 @@ class HarnessConfigBuilder:
         return matches[0]
 
 
+class CliToolConfigBuilder:
+    def __init__(self, root: AgentConfigBuilder):
+        self.root = root
+        self._tools: dict[str, tuple[type[CliTool], tuple, dict]] = {}
+
+    def add(self, tool_type: type[CliTool], *args, **kwargs) -> AgentConfigBuilder:
+        from ..clits import CliTool
+
+        if "cfg" in kwargs:
+            raise TypeError("cfg is reserved by the framework and supplied by Agent")
+        if (not isinstance(tool_type, type) or CliTool not in tool_type.__mro__[1:]
+                or inspect.isabstract(tool_type)):
+            raise TypeError("Tool must be a concrete CliTool subclass")
+        name = tool_type.name
+        if name in self._tools:
+            raise ValueError(f"Duplicate CLI tool name: {name!r}")
+        self._tools[name] = (tool_type, args, kwargs)
+        return self.root
+
+    def remove(self, name: str) -> AgentConfigBuilder:
+        del self._tools[name]
+        return self.root
+
+    def clear(self) -> AgentConfigBuilder:
+        self._tools.clear()
+        return self.root
+
+    def tools(self) -> Mapping[str, tuple[type[CliTool], tuple, dict]]:
+        return {
+            name: (tool_type, tuple(arg for arg in args), dict(kwargs))
+            for name, (tool_type, args, kwargs) in self._tools.items()
+        }
+
+
 class AgentConfigBuilder:
     def __init__(self, source=None):
         self.env = EnvConfigBuilder(self)
         self.provider = ProviderConfigBuilder(self)
         self.harness = HarnessConfigBuilder(self)
+        self.clits = CliToolConfigBuilder(self)
         if isinstance(source, AgentConfig):
             source = source.builder
         if isinstance(source, AgentConfigBuilder):
@@ -356,6 +395,7 @@ class AgentConfigBuilder:
             self.harness.name(source.harness.name()).harness.options(source.harness.options())
             self.provider.providers(source.provider.providers())
             self.provider.model(source.provider.model())
+            self.clits._tools.update(source.clits.tools())
         elif source is not None:
             raise TypeError("Source must be an AgentConfigBuilder or AgentConfig")
 

@@ -10,11 +10,12 @@ class MultiplicationTool(CliTool):
 
     name = "multiply"
     desc = "查询当前乘法题，或提交该题的整数答案。"
+    questions: tuple[tuple[int, int], ...]
+    question_index: int
 
-    def __init__(self):
-        self.questions = ((17, 23), (48, 36), (125, 64))
+    def hookInit(self, questions):
+        self.questions = questions
         self.question_index = 0
-        super().__init__()
 
     def schema(self):
         return {
@@ -56,19 +57,20 @@ class MultiplicationTool(CliTool):
 if __name__ == "__main__":
     builder = AgentConfigBuilder.default()
     builder.env.workspace(None)  # 练习不需要项目文件，使用临时工作区。
-    tool = MultiplicationTool()
+    questions = ((17, 23), (48, 36), (125, 64))
+    builder.clits.add(MultiplicationTool, questions)
     context = AgentContext()
     prompt = (
         "请用 multiply 工具逐题查询、心算并以 JSON 提交答案。"
         "若被拒收，修正后再提交；每次答对后继续查询，看到 done 为 true 即结束。"
         "只用该工具查询和提交，不借助计算器或执行计算命令。"
     )
-    with Agent(builder, cli_tools=tool) as agent:
+    with Agent(builder) as agent:
         result = agent.run(context, prompt)
 
     if result.status is not Status.SUCCEEDED:
         raise RuntimeError(f"Agent 执行失败（{result.status.name}）。")
     record = MultiplicationTool.fetch(result)
-    if len(record.answers) != 3:
-        raise RuntimeError(f"应完成三道题，实际收到 {len(record.answers)} 道正确答案。")
+    if len(record.answers) != len(questions):
+        raise RuntimeError(f"应完成 {len(questions)} 道题，实际收到 {len(record.answers)} 道正确答案。")
     print(json.dumps(record.answers, indent=2))

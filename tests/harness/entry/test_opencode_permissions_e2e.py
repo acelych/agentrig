@@ -13,7 +13,7 @@ import pytest
 from agentrig import Json
 from agentrig import (
     Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, Compaction, CustomToolCall,
-    EnvConfigBuilder, ModelSpec, Prompt, ProviderSpec, Status, SubagentToolCall,
+    EnvConfigBuilder, ModelSpec, Prompt, ProviderSpec, Status, SubagentToolCall, ToolDesc,
 )
 
 
@@ -114,6 +114,8 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
 
     requests = []
     child_prompt = "Read the workspace sample for the child probe."
+    declaration = ToolDesc("webfetch", "opencode-declaration-probe-62f4")
+    guidance = "opencode-guidance-probe-b785"
 
     class Handler(LocalModelHandler):
         def do_POST(self):
@@ -153,6 +155,9 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
                 "*": "allow", "bash": {allowed: "allow", "*": "deny"},
             }})
         context = AgentContext()
+        if policy == "auto":
+            context.persist.tools.append(declaration)
+            context.persist.instructions.append(guidance)
         with Agent(builder) as agent:
             result = agent.run(context, "Run the main and child permission probes.")
 
@@ -165,6 +170,9 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
         assert all("question" not in tools and "bash" not in tools for tools in tool_lists)
         assert ("read" in tool_lists[0]) == (policy != "global-trailing-deny")
         return
+    first_main = next(request for child, request in requests if not child)
+    visible = json.dumps([message["content"] for message in first_main["messages"]])
+    assert all(marker in visible for marker in (declaration.name, declaration.description, guidance))
     for child in (False, True):
         tool_lists = [{item["function"]["name"] for item in request["tools"]}
                       for in_child, request in requests if in_child == child and request.get("tools")]

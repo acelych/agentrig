@@ -3,13 +3,14 @@
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 
 import pytest
 
 from agentrig import (
     Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat,
-    CliTool, Json, ModelSpec, ProviderSpec, Status,
+    CliTool, EnvConfigBuilder, Json, ModelSpec, Prompt, ProviderSpec, Status, ToolDesc,
 )
 
 
@@ -67,8 +68,12 @@ class BookingModel:
 
         if latest["role"] == "user":
             if not feedback:
-                assert "run_command" in {tool["function"]["name"] for tool in request["tools"]}
-                return self.command("query", ReserveSlot)
+                reply = self.command("query", ReserveSlot)
+                reply["tool_calls"].insert(0, {
+                    "id": "direct-reserve", "type": "function",
+                    "function": {"name": ReserveSlot.name, "arguments": "{}"},
+                })
+                return reply
             # The second run can confirm only a receipt received and recorded in the first.
             assert self.success(feedback["record"])["accepted"] is True
             receipt = self.success(feedback["retry"])["receipt"]
@@ -82,6 +87,7 @@ class BookingModel:
             assert schema["type"] == "integer"
             first, alternative = schema["enum"]
             if call_id == "query":
+                assert feedback["direct-reserve"]["status"] == "unsupported"
                 return self.command("attempt", ReserveSlot, json.dumps(first))
             assert output["returncode"] != 0 and output["stderr"] and not output["stdout"], output
             return self.command("retry", ReserveSlot, json.dumps(alternative))
@@ -93,15 +99,29 @@ class BookingModel:
         return {"role": "assistant", "content": "Done"}
 
 
-def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_path):
+@pytest.fixture
+def cli_home(monkeypatch):
+    with TemporaryDirectory(prefix="arig-", dir="/tmp") as directory:
+        home = Path(directory)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
+        yield home
+
+
+def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_path, cli_home):
     model = BookingModel()
     model_errors = []
+    requests = []
+    declaration = ToolDesc(ReserveSlot.name, "native-declaration-probe-39a8")
+    guidance = "native-guidance-probe-f307"
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             try:
                 assert self.path == "/v1/chat/completions"
                 request = Json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                requests.append(request)
                 message = model.respond(request)
             except Exception as error:
                 model_errors.append(error)
@@ -129,27 +149,40 @@ def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_pat
             builder = AgentConfigBuilder().env.workspace(tmp_path).harness.name("native")
             builder.harness.options({"allowedTools": ["run_command"], "requestTimeout": 5})
             builder.provider.providers([provider]).provider.model(ModelSpec("local", api_format, "booking-model"))
+            builder.clits.add(ReserveSlot).clits.add(RecordBooking)
 
             context = AgentContext()
-            with Agent(builder, cli_tools=[ReserveSlot(), RecordBooking()]) as agent:
+            context.persist.tools.append(declaration)
+            context.persist.instructions.append(guidance)
+            with Agent(builder) as agent:
                 socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
-                first = agent.run(context, "Reserve and record a booking.")
+                assert socket_dir.parent == cli_home / "cache" / "clits"
+                first_prompt = Prompt("Reserve and record a booking.")
+                first = agent.run(context, first_prompt)
                 assert not model_errors
                 assert first.status is Status.SUCCEEDED
+                assert first.turns[0] is context.turns[0] is first_prompt
+                assert not context.persist.skills
                 assert not list(socket_dir.iterdir())
-                second = agent.arun(context, "Confirm the recorded booking.")
+                second_prompt = Prompt("Confirm the recorded booking.")
+                second = agent.arun(context, second_prompt)
                 confirmations = list(second.getClitsIter(RecordBooking.name))
                 turns = list(second.getTurnsIter())
                 assert not model_errors
                 assert second.status is Status.SUCCEEDED
+                assert turns[0] is context.turns[len(first.turns)] is second_prompt
                 assert isinstance(turns[-1], Answer)
                 assert confirmations == [{"receipt": 102, "confirmed": True}]
+                assert not context.persist.skills
                 assert not list(socket_dir.iterdir())
         finally:
             server.shutdown()
             thread.join()
 
     assert not socket_dir.exists()
+    visible = json.dumps([message["content"] for message in requests[0]["messages"]])
+    assert all(marker in visible for marker in (declaration.description, guidance, ReserveSlot.desc, RecordBooking.desc))
+    assert all([tool["function"]["name"] for tool in request["tools"]] == ["run_command"] for request in requests)
     reservation = ReserveSlot.fetch(first)
     assert reservation is first.clits[ReserveSlot.name]
     assert (reservation.status, reservation.calls, reservation.answers) == (Status.SUCCEEDED, 2, [2])

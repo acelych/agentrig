@@ -3,6 +3,7 @@
 import copy
 from pathlib import Path
 import json
+from types import MappingProxyType
 
 import pytest
 
@@ -178,6 +179,36 @@ def test_tool_validation_and_json_values():
         CustomToolDesc("", {})
     with pytest.raises(ValueError):
         CustomToolDesc("product", {"bad": object()})
+
+
+def test_tool_json_fields_normalize_mappings_and_isolate_input_and_export():
+    items = [1]
+    source = {"value": MappingProxyType({"items": items})}
+    desc = CustomToolDesc("product", source, parameters=MappingProxyType(source))
+    custom = CustomToolCall("id", Status.SUCCEEDED, "product", "tool", MappingProxyType(source), source)
+    grep = GrepToolCall("id", Status.SUCCEEDED, "pattern", (MappingProxyType(source),), False)
+    items.append(2)
+
+    for record, fields in (
+        (desc, ("parameters", "custom")), (custom, ("request", "response")), (grep, ("matches",)),
+    ):
+        document = record.toJson()
+        for field in fields:
+            payload = document[field][0] if field == "matches" else document[field]
+            assert type(payload["value"]) is dict
+            assert payload["value"]["items"] == [1]
+            payload["value"]["items"].append(3)
+        assert record.toJson() != document
+
+
+def test_edited_tool_json_is_revalidated_before_export():
+    desc = ToolDesc(parameters={})
+    tool = CustomToolCall("id", Status.SUCCEEDED, "product", "tool", {}, {})
+    for record, payload in ((desc, desc.parameters), (tool, tool.response)):
+        payload["cycle"] = payload
+        for operation in (record.validate, record.toJson):
+            with pytest.raises(ValueError, match="Circular"):
+                operation()
 
 
 def test_subagent_document_uses_session_id_and_skill_can_omit_directory():

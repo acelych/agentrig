@@ -9,6 +9,7 @@ from threading import Event, Thread
 import pytest
 
 from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt, Status
+import agentrig.agent as agent_module
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer
 import agentrig.harness as products
 
@@ -38,10 +39,16 @@ class ProcessHarness(Harness):
         self.pid = None
         self.outcome = None
 
-    def _run(self, execution, context, result, on_turn=None):
-        if context.prompt == "retry":
+    def _run(self, execution, actx, hctx, result, on_turn=None):
+        def deliver(content):
+            turn = Answer(content)
+            actx.turns.append(turn)
+            on_turn(turn)
+            return turn
+
+        if hctx.prompt == "retry":
             self.outcome = execution.execute([sys.executable, "-c", "print(42)"], timeout=5)
-            on_turn(Answer(self.outcome.stdout.strip()))
+            deliver(self.outcome.stdout.strip())
             return self.outcome.status
 
         script = ("import os, signal, time; "
@@ -51,16 +58,16 @@ class ProcessHarness(Harness):
 
         def output(line):
             self.pid = int(line)
-            turn = Answer("ready")
-            on_turn(turn)
+            turn = deliver("ready")
             self.ready.set()
-            if context.prompt == "duplicate":
+            if hctx.prompt == "duplicate":
                 on_turn(turn)
 
         self.outcome = execution.execute([sys.executable, "-u", "-c", script], timeout=10, on_stdout=output)
         self.draining.set()
         assert self.release.wait(5)
-        on_turn(Answer("drained"))
+        if hctx.prompt != "duplicate":
+            deliver("drained")
         return self.outcome.status
 
 
@@ -94,6 +101,65 @@ def process_product(monkeypatch):
 
     monkeypatch.setattr(ProcessFactory, "createHarness", create_product)
     return AgentConfigBuilder().harness.name(ProcessFactory.name), instances
+
+
+@pytest.mark.integration
+def test_cancellation_before_worker_runs_allows_retrying_same_prompt(process_product, monkeypatch):
+    builder, _ = process_product
+    context, prompt = AgentContext(), Prompt("retry")
+    with Agent(builder) as agent:
+        class CancelBeforeStart(Thread):
+            def start(self):
+                assert context.turns[-1] is prompt
+                agent.cancel()
+                super().start()
+
+        with monkeypatch.context() as fault:
+            fault.setattr(agent_module, "Thread", CancelBeforeStart)
+            result = agent.arun(context, prompt)
+            assert list(result.getTurnsIter()) == []
+        assert not context.turns
+        assert result.status is Status.CANCELLED
+        assert result.events == [(Status.CANCELLED, None)]
+        retry = agent.run(context, prompt)
+        assert retry.status is Status.SUCCEEDED
+        assert retry.turns[0] is context.turns[0] is prompt
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("interrupted", [False, True], ids=["start-fails", "start-interrupted"])
+def test_failed_thread_start_discards_temporary_prompt_and_releases_locks(process_product, monkeypatch, interrupted):
+    builder, instances = process_product
+    prior, prompt = Prompt("old"), Prompt("retry")
+    context = AgentContext(turns=[prior])
+    attempted = []
+
+    class FailedStart(Thread):
+        def start(self):
+            attempted.append(self)
+            if interrupted:
+                super().start()
+                raise KeyboardInterrupt
+            raise RuntimeError("cannot start thread")
+
+    with Agent(builder) as agent:
+        with monkeypatch.context() as fault:
+            fault.setattr(agent_module, "Thread", FailedStart)
+            if interrupted:
+                with pytest.raises(KeyboardInterrupt):
+                    agent.arun(context, prompt)
+                attempted[0].join(5)
+                assert not attempted[0].is_alive()
+            else:
+                result = agent.arun(context, prompt)
+                assert result.status is Status.FAILED
+                assert result.events == [(Status.FAILED, None)]
+                assert list(result.getTurnsIter()) == []
+        assert context.turns == [prior]
+        assert instances[0].outcome is None
+        retry = agent.run(context, prompt)
+        assert retry.status is Status.SUCCEEDED
+        assert retry.turns[0] is context.turns[1] is prompt
 
 
 @pytest.mark.integration

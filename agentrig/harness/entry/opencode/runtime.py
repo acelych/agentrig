@@ -26,7 +26,7 @@ from .serializer import OpenCodeContext, OpenCodeSerializer
 class OpenCodeHarness(Harness):
     """Import a fresh session, run it, and export the resulting history."""
 
-    def _run(self, execution, context, result, on_turn=None):
+    def _run(self, execution, actx, hctx, result, on_turn=None):
         def finalStatus(messages):
             assistants = [item["info"] for item in messages if isinstance(item, dict)
                           and isinstance(item.get("info"), dict) and item["info"].get("role") == "assistant"]
@@ -44,8 +44,8 @@ class OpenCodeHarness(Harness):
             return None
 
         def recoverChildren(messages, cleanup):
-            pending = [(context.session_id, messages, context.observed_parts)]
-            attempted = {context.session_id}
+            pending = [(hctx.session_id, messages, hctx.observed_parts)]
+            attempted = {hctx.session_id}
             while pending:
                 parent, messages, observed = pending.pop()
                 users = set()
@@ -76,7 +76,7 @@ class OpenCodeHarness(Harness):
                                 or metadata.get("parentSessionId", parent) != parent):
                             continue
                         witness = observed.get((owner, part_id))
-                        if witness is not None and not context.jsonEqual(witness, part):
+                        if witness is not None and not hctx.jsonEqual(witness, part):
                             continue
                         child = metadata.get("sessionId")
                         if not isinstance(child, str) or not re.fullmatch(r"ses_[A-Za-z0-9]+", child) or child in attempted:
@@ -93,7 +93,10 @@ class OpenCodeHarness(Harness):
                                     or header.get("id") != child or header.get("parentID") != parent
                                     or not isinstance(child_messages := document.get("messages"), list)):
                                 continue
-                            fragment = OpenCodeContext(document, None, None, context.workspace)
+                            child_document = {"info": header, "messages": child_messages}
+                            if "persist" in document:
+                                child_document["persist"] = document["persist"]
+                            fragment = OpenCodeContext(child_document, None, None, hctx.workspace)
                             target = AgentContext()
                             status = finalStatus(child_messages)
                             try:
@@ -127,7 +130,7 @@ class OpenCodeHarness(Harness):
         if executable is None:
             return Status.FAILED
         program = str(executable)
-        for message in context.document["messages"]:
+        for message in hctx.document["messages"]:
             info = message["info"]
             if not info.get("summary"):
                 info["agent"] = agent
@@ -175,9 +178,9 @@ class OpenCodeHarness(Harness):
             permissions["question"] = "deny"
             overlay["permission"] = permissions
             overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
-            if options.get("promptMode") == "replace" and context.system is not None:
+            if options.get("promptMode") == "replace" and hctx.system is not None:
                 overlay.setdefault("agent", {}).setdefault(agent, {}).update(
-                    {"mode": "primary", "prompt": context.system},
+                    {"mode": "primary", "prompt": hctx.system},
                 )
         except (ValueError, TypeError, AttributeError):
             return Status.FAILED
@@ -233,12 +236,12 @@ class OpenCodeHarness(Harness):
                                 home = str(Path.home())
                         pattern = home + pattern[len(prefix):]
                     rules.append({"permission": tool, "pattern": pattern, "action": action})
-            context.document["info"]["permission"] = rules
-            if options.get("promptMode", "append") == "append" and context.system is not None:
+            hctx.document["info"]["permission"] = rules
+            if options.get("promptMode", "append") == "append" and hctx.system is not None:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
                                                  prefix="opencode-guidance-", delete=False) as stream:
                     guidance_file = Path(stream.name)
-                    stream.write(context.system)
+                    stream.write(hctx.system)
                 instructions = overlay.setdefault("instructions", [])
                 if not isinstance(instructions, list) or any(not isinstance(item, str) for item in instructions):
                     return Status.FAILED
@@ -247,7 +250,7 @@ class OpenCodeHarness(Harness):
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
                                              prefix="opencode-context-", suffix=".json", delete=False) as stream:
                 filename = Path(stream.name)
-                json.dump(context.document, stream, ensure_ascii=False)
+                json.dump(hctx.document, stream, ensure_ascii=False)
 
             probe = execution.execute([program, "--version"], timeout=10, env=env)
             match = OpenCodeHarnessFactory.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
@@ -261,11 +264,11 @@ class OpenCodeHarness(Harness):
             if imported.status in (Status.CANCELLED, Status.TIMEOUT):
                 return imported.status
             if (imported.status is not Status.SUCCEEDED
-                    or imported.stdout.strip() != f"Imported session: {context.session_id}"):
+                    or imported.stdout.strip() != f"Imported session: {hctx.session_id}"):
                 return Status.FAILED
             command = [program, "run", "--format", "json", "--thinking", "--auto", "--dir",
-                       str(context.workspace), "--session", context.session_id]
-            if "agent" in options or (options.get("promptMode") == "replace" and context.system is not None):
+                       str(hctx.workspace), "--session", hctx.session_id]
+            if "agent" in options or (options.get("promptMode") == "replace" and hctx.system is not None):
                 command.extend(["--agent", agent])
             if model:
                 command.extend(["--model", f"{model.provider}/{model.name}"])
@@ -275,44 +278,45 @@ class OpenCodeHarness(Harness):
                 if not line.strip():
                     return
                 try:
-                    context.readEvent(line)
+                    hctx.readEvent(line)
                 except (ValueError, TypeError):
-                    context.event_error = True
+                    hctx.event_error = True
 
-            run = execution.execute(command, stdin=context.message or "", env=env, on_stdout=receive)
+            run = execution.execute(command, stdin=hctx.message or "", env=env, on_stdout=receive)
             cancelled = run.status is Status.CANCELLED or execution.cancellationRequested()
-            failed = context.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
+            failed = hctx.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
             cleanup = {"cleanup": True} if cancelled else {}
-            exported = execution.execute([program, "export", context.session_id], timeout=30, env=env, **cleanup)
+            exported = execution.execute([program, "export", hctx.session_id], timeout=30, env=env, **cleanup)
             cancelled = cancelled or exported.status is Status.CANCELLED or execution.cancellationRequested()
             if exported.status is not Status.SUCCEEDED:
                 if cancelled and not failed:
                     return Status.CANCELLED
                 return Status.TIMEOUT if not failed and exported.status is Status.TIMEOUT else Status.FAILED
             try:
-                context.readExport(Json.loads(exported.stdout))
+                hctx.readExport(Json.loads(exported.stdout))
             except (ValueError, TypeError):
                 return Status.FAILED
 
             # The imported messages are reference evidence, outside the supplied span.
-            prefix_size = len(context.existing_ids)
-            messages = context.document["messages"][prefix_size:]
-            context.document = {"info": context.document["info"], "messages": messages,
-                                "prefix": context.document["messages"][:prefix_size]}
-            translated = AgentContext()
+            prefix_size = len(hctx.existing_ids)
+            messages = hctx.document["messages"][prefix_size:]
+            hctx.document = {"info": hctx.document["info"], "messages": messages,
+                             "prefix": hctx.document["messages"][:prefix_size]}
             terminal = finalStatus(messages)
             failed = failed or terminal is Status.FAILED or (terminal is Status.CANCELLED and not cancelled)
+            start = len(actx.turns)
             try:
-                self.serializer.deserialize(translated, context)
+                self.serializer.deserialize(actx, hctx)
             except (ValueError, TypeError):
                 terminal = Status.FAILED
             except EOFError:
                 terminal = Status.CANCELLED if cancelled else Status.FAILED
             except NotImplementedError:
                 terminal = Status.CANCELLED if cancelled else Status.UNSUPPORTED
-            if on_turn is not None:
-                for turn in translated.turns:
-                    on_turn(turn)
+            finally:
+                if on_turn is not None:
+                    for index in range(start, len(actx.turns)):
+                        on_turn(actx.turns[index])
             recoverChildren(messages, cleanup)
             if failed:
                 return Status.FAILED

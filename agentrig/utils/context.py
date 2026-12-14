@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from copy import deepcopy
 from enum import Enum
-import json
 import os
 from pathlib import Path
 from threading import Lock
@@ -118,23 +116,10 @@ class ToolDesc:
                  strict: bool | None = None, defer_loading: bool | None = None):
         self.name = name
         self.description = description
-        self.parameters = self._copyJson(parameters)
+        self.parameters = Json.copy(parameters)
         self.strict = strict
         self.defer_loading = defer_loading
         self.validate()
-
-    @staticmethod
-    def _copyJson(value):
-        ToolCall.validateJsonValue(value)
-
-        def copyValue(item):
-            if isinstance(item, Mapping):
-                return {key: copyValue(child) for key, child in item.items()}
-            if isinstance(item, list):
-                return [copyValue(child) for child in item]
-            return item
-
-        return copyValue(value)
 
     def validate(self):
         if any(value is not None and not isinstance(value, str) for value in (self.name, self.description)):
@@ -142,13 +127,13 @@ class ToolDesc:
         if self.parameters is not None:
             if not isinstance(self.parameters, Mapping):
                 raise ValueError("parameters must be an object or None")
-            ToolCall.validateJsonValue(self.parameters)
+            Json.validate(self.parameters)
         if any(value is not None and type(value) is not bool for value in (self.strict, self.defer_loading)):
             raise ValueError("strict and defer_loading must be booleans or None")
 
     def toJson(self):
         self.validate()
-        return {"name": self.name, "description": self.description, "parameters": self._copyJson(self.parameters),
+        return {"name": self.name, "description": self.description, "parameters": Json.copy(self.parameters),
                 "strict": self.strict, "defer_loading": self.defer_loading}
 
     @classmethod
@@ -166,7 +151,7 @@ class CustomToolDesc(ToolDesc):
         if not isinstance(custom, dict):
             raise ValueError("custom must be a dictionary")
         self.harness = harness
-        self.custom = self._copyJson(custom)
+        self.custom = Json.copy(custom)
         super().__init__(name, description, parameters, strict, defer_loading)
 
     def validate(self):
@@ -175,10 +160,10 @@ class CustomToolDesc(ToolDesc):
             raise ValueError("harness must be a nonempty string")
         if not isinstance(self.custom, dict):
             raise ValueError("custom must be a dictionary")
-        ToolCall.validateJsonValue(self.custom)
+        Json.validate(self.custom)
 
     def toJson(self):
-        return super().toJson() | {"harness": self.harness, "custom": self._copyJson(self.custom)}
+        return super().toJson() | {"harness": self.harness, "custom": Json.copy(self.custom)}
 
     @classmethod
     def fromJson(cls, value):
@@ -336,25 +321,6 @@ class ToolCall(TurnContext, ABC):
         self.status: Status = status
         self.error = error
 
-    @staticmethod
-    def validateJsonValue(value):
-        def check(item):
-            if item is None or type(item) in (str, bool, int):
-                return
-            if type(item) is float:
-                json.dumps(item, allow_nan=False)
-                return
-            if isinstance(item, list):
-                for v in item:
-                    check(v)
-                return
-            if isinstance(item, Mapping) and all(isinstance(k, str) for k in item):
-                for v in item.values():
-                    check(v)
-                return
-            raise ValueError("value must be JSON")
-        check(value)
-
     @abstractmethod
     def validate(self):
         super().validate()
@@ -429,19 +395,20 @@ class GrepToolCall(ToolCall):
         self.pattern, self.path, self.include = pattern, None if path is None else PersistContext.path(path), include
         if not isinstance(matches, (tuple, list)):
             raise ValueError("matches must be a sequence")
-        self.matches, self.truncated = tuple(deepcopy(matches)), truncated
+        self.matches, self.truncated = tuple(Json.copy(match) for match in matches), truncated
         self.validate()
 
     def validate(self):
         super().validate()
         if not isinstance(self.pattern, str) or (self.path is not None and not isinstance(self.path, Path)) or (self.include is not None and not isinstance(self.include, str)) or type(self.truncated) is not bool or not isinstance(self.matches, tuple) or any(not isinstance(m, Mapping) for m in self.matches):
             raise ValueError("invalid grep result")
-        self.validateJsonValue(list(self.matches))
+        for match in self.matches:
+            Json.validate(match)
 
     def toJson(self):
         return super().toJson() | {"type": "grep", "pattern": self.pattern,
                                   "path": None if self.path is None else str(self.path),
-                                  "include": self.include, "matches": deepcopy(list(self.matches)),
+                                  "include": self.include, "matches": [Json.copy(match) for match in self.matches],
                                   "truncated": self.truncated}
 
 class GlobToolCall(ToolCall):
@@ -538,20 +505,19 @@ class CustomToolCall(ToolCall):
     def __init__(self, call_id, status, harness_name, name, request, response, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
         self.harness_name, self.name = harness_name, name
-        self.request, self.response = deepcopy(request), deepcopy(response)
+        self.request, self.response = Json.copy(request), Json.copy(response)
         self.validate()
 
     def validate(self):
         super().validate()
         if not isinstance(self.harness_name, str) or not self.harness_name or not isinstance(self.name, str) or not self.name or not isinstance(self.request, Mapping) or not isinstance(self.response, Mapping):
             raise ValueError("invalid custom tool")
-        self.validateJsonValue(self.request)
-        self.validateJsonValue(self.response)
+        Json.validate(self.request)
+        Json.validate(self.response)
 
     def toJson(self):
         return super().toJson() | {"type": "custom", "harness_name": self.harness_name, "name": self.name,
-                                  "request": deepcopy(dict(self.request)),
-                                  "response": deepcopy(dict(self.response))}
+                                  "request": Json.copy(self.request), "response": Json.copy(self.response)}
 
 class AgentContext:
     def __init__(self, *, persist=None, turns=None):

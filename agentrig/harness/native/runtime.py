@@ -11,7 +11,6 @@ from pathlib import Path
 
 from ..base import Harness, HarnessFactory, RequiredPath
 from ...utils.config import ApiFormat
-from ...utils.context import AgentContext
 from ...utils.misc import Json, Status
 from .serializer import NativeContext, NativeSerializer
 
@@ -151,8 +150,8 @@ class NativeHarness(Harness):
         definition["function"]["description"] = description
         return [definition]
 
-    def _run(self, execution, context, result, on_turn=None) -> Status:
-        if not isinstance(context, NativeContext):
+    def _run(self, execution, actx, hctx, result, on_turn=None) -> Status:
+        if not isinstance(hctx, NativeContext):
             raise TypeError("NativeHarness requires NativeContext")
         model = self.cfg.provider.model
         provider = self.cfg.provider.spec
@@ -162,7 +161,7 @@ class NativeHarness(Harness):
         tools = self.definitions(allowed)
 
         def emit(messages):
-            _, turns = self.serializer.deserialize(AgentContext(), NativeContext(messages))
+            _, turns = self.serializer.deserialize(actx, NativeContext(messages))
             if on_turn is not None and turns is not None:
                 for turn in turns:
                     on_turn(turn)
@@ -172,7 +171,7 @@ class NativeHarness(Harness):
                 payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
                            "apiKey": provider.api_key, "model": model.name,
                            "messages": [{key: value for key, value in message.items() if key != "_turn_ids"}
-                                        for message in context.messages],
+                                         for message in hctx.messages],
                            "tools": tools, "requestTimeout": timeout}
                 if provider.headers:
                     payload["headers"] = dict(provider.headers)
@@ -205,7 +204,6 @@ class NativeHarness(Harness):
                 except ValueError:
                     message = self.serializer.partialAssistantMessage(body)
                     if message is not None:
-                        context.messages.append(message)
                         emit([message])
                     return Status.FAILED
                 calls = reply["tool_calls"]
@@ -214,7 +212,7 @@ class NativeHarness(Harness):
                     assistant["tool_calls"] = [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in calls]
                 if reply["reasoning"] is not None:
                     assistant["reasoning_content"] = reply["reasoning"]
-                context.messages.append(assistant)
+                hctx.messages.append(assistant)
                 # Text is independently verifiable. Deliver each tool request only with its reply.
                 emit([{key: value for key, value in assistant.items() if key != "tool_calls"}])
                 if not calls:
@@ -249,7 +247,7 @@ class NativeHarness(Harness):
                         response.update(status=status.name.lower(), error=error)
                     message = {"role": "tool", "tool_call_id": call["id"],
                                "content": json.dumps(response, ensure_ascii=False)}
-                    context.messages.append(message)
+                    hctx.messages.append(message)
                     emit([{"role": "assistant", "content": None,
                            "tool_calls": [wire_call]}, message])
                     if status.base() is Status.CANCELLED:

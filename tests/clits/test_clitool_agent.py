@@ -3,15 +3,21 @@
 import asyncio
 import json
 from pathlib import Path
+from queue import Queue
 import shutil
 import socket
 from stat import S_IMODE
 import subprocess
-from threading import Event
+from tempfile import TemporaryDirectory
+from threading import Barrier, Event
+from weakref import ref
 
 import pytest
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, CliTool, Json, Status
+from agentrig import (
+    Agent, AgentConfigBuilder, AgentContext, Answer, CliTool, EnvConfigBuilder, Json, Prompt,
+    Reasoning, ReasoningState, Status,
+)
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer
 import agentrig.harness as products
 
@@ -27,11 +33,10 @@ class Submit(CliTool):
 class StartFailsOnce(Submit):
     name = "start_failure"
 
-    def __init__(self):
+    def hookInit(self, attempted, release):
         self.fail = True
-        self.attempted = Event()
-        self.release = Event()
-        super().__init__()
+        self.attempted = attempted
+        self.release = release
 
     def start(self, socket_path):
         if self.fail:
@@ -54,7 +59,7 @@ class Projection(HarnessContext):
 
 class Serializer(HarnessSerializer):
     def serialize(self, context, workspace):
-        return Projection(context.persist.skills, context.turns[-1].content if context.turns else None)
+        return Projection(dict(context.persist.skills), context.turns[-1].content if context.turns else None)
 
     def deserialize(self, target, source):
         return None, None
@@ -64,16 +69,30 @@ class Serializer(HarnessSerializer):
 
 
 class Product(Harness):
-    def _run(self, execution, context, result, on_turn=None):
-        if "agentrig-cli-tools" not in context.skills:
+    @staticmethod
+    def publishTurn(actx, on_turn, turn):
+        actx.turns.append(turn)
+        if on_turn is not None:
+            on_turn(turn)
+
+    @classmethod
+    def publishAnswer(cls, actx, on_turn, content):
+        cls.publishTurn(actx, on_turn, Answer(content))
+
+    def _run(self, execution, actx, hctx, result, on_turn=None):
+        assert isinstance(actx.turns[-1], Prompt)
+        assert actx.persist.skills == hctx.skills
+        if "agentrig-cli-tools" not in hctx.skills:
             return Status.FAILED
-        if context.request != "idle":
-            response = execution.execute(["AGENTRIG_TOOL", "submit", context.request])
+        if hctx.request != "idle":
+            response = execution.execute(["AGENTRIG_TOOL", "submit", hctx.request])
             if response.status is not Status.SUCCEEDED:
                 return response.status
-        on_turn(Answer("accepted"))
-        if context.request == "idle" and execution.waitForCancellation(timeout=5):
-            return Status.CANCELLED
+            self.publishAnswer(actx, on_turn, "accepted")
+        else:
+            self.publishTurn(actx, on_turn, Reasoning(ReasoningState.FULL, "Waiting for cancellation"))
+            if execution.waitForCancellation(timeout=5):
+                return Status.CANCELLED
         return Status.SUCCEEDED
 
 
@@ -114,24 +133,39 @@ async def wait_for_listener_to_close(socket_path):
 def builder(monkeypatch):
     monkeypatch.setattr(products, "CliToolTestFactory", Factory, raising=False)
     monkeypatch.setattr(products, "__all__", [*products.__all__, "CliToolTestFactory"])
-    return AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True})
+    with TemporaryDirectory(prefix="arig-", dir="/tmp") as directory:
+        home = Path(directory)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
+        yield AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True})
 
 
 @pytest.mark.unit
-def test_cli_tools_require_unique_instances_and_explicit_permission(builder):
-    for invalid in ("submit", b"submit", {Submit()}, [object()]):
-        with pytest.raises(TypeError):
-            Agent(builder, cli_tools=invalid)
-    with pytest.raises(ValueError):
-        Agent(builder, cli_tools=[Submit(), Submit()])
+def test_agent_requires_builder_and_checks_permission_before_allocating(builder, monkeypatch):
+    with builder.build() as config:
+        with pytest.raises(TypeError, match="AgentConfigBuilder"):
+            Agent(config)
+    with pytest.raises(TypeError):
+        Agent(builder, Submit)
+    with pytest.raises(TypeError):
+        Agent(builder, cli_tools=Submit)
+
+    def unexpected(*args):
+        pytest.fail("Unauthorized tools should not allocate runtime resources")
+
+    monkeypatch.setattr(AgentConfigBuilder, "build", unexpected)
+    monkeypatch.setattr(Submit, "hookInit", unexpected)
     builder.harness.options({})
-    with pytest.raises(ValueError):
-        Agent(builder, cli_tools=Submit())
+    with pytest.raises(ValueError, match="command execution permission"):
+        Agent(builder.clits.add(Submit))
+    assert not EnvConfigBuilder.HOME_CACHE.exists()
 
 
 @pytest.mark.integration
 def test_cli_rounds_match_usage_and_leave_blueprint_and_persist_clean(builder, tmp_path):
     builder.env.env_vals({"PATH": "/bin", "MARKER": "original"})
+    builder.clits.add(Submit)
     before = tmp_path / "before.json"
     after = tmp_path / "after.json"
     builder.save(before)
@@ -139,13 +173,22 @@ def test_cli_rounds_match_usage_and_leave_blueprint_and_persist_clean(builder, t
     context.persist.skills["local"] = ("Local guidance", tmp_path)
     persist = context.persist.toJson()
 
-    with Agent(builder, cli_tools=Submit()) as agent:
+    with Agent(builder) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
+        assert socket_dir.parent == agent.cfg.env.home_cache / "clits"
+        assert socket_dir not in dict(agent.cfg.env.paths)
         assert S_IMODE(socket_dir.stat().st_mode) == 0o700
+        assert agent.cfg.builder is not builder
+        assert agent.cfg.builder.clits.tools() == builder.clits.tools()
+        assert agent.cfg.builder.env.env_vals() == {"PATH": "/bin", "MARKER": "original"}
         assert agent.tokenUsage(context) == 2
+        assert not context.turns and context.persist.toJson() == persist
         for value in (1, 2):
-            result = agent.run(context, json.dumps(value))
+            prompt = Prompt(json.dumps(value))
+            result = agent.run(context, prompt)
             assert result.status is Status.SUCCEEDED
+            assert result.turns[0] is context.turns[-2] is prompt
+            assert result.turns[1] is context.turns[-1]
             record = Submit.fetch(result)
             assert record is result.clits[Submit.name]
             assert record.calls == 1 and record.answers == [value]
@@ -160,23 +203,29 @@ def test_cli_rounds_match_usage_and_leave_blueprint_and_persist_clean(builder, t
 
 @pytest.mark.integration
 def test_start_failure_reaps_started_tools_and_context_can_retry(builder):
-    context = AgentContext()
-    failing_tool = StartFailsOnce()
-    with Agent(builder, [Submit(), failing_tool]) as agent:
+    previous = Answer("earlier answer")
+    context = AgentContext(turns=[Prompt("earlier request"), previous])
+    before = context.toJson()
+    attempted, release = Event(), Event()
+    with Agent(builder.clits.add(Submit).clits.add(StartFailsOnce, attempted, release)) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
-        result = agent.arun(context, "1")
+        prompt = Prompt("1")
+        result = agent.arun(context, prompt)
         try:
-            assert failing_tool.attempted.wait(3)
-            waiting_for_start = result.getClitsIter(failing_tool.name)
+            assert attempted.wait(3)
+            assert result.turns == []
+            waiting_for_start = result.getClitsIter(StartFailsOnce.name)
             assert Submit.fetch(result).status is Status.RUNNING
-            assert failing_tool.name not in result.clits
+            assert StartFailsOnce.name not in result.clits
             with pytest.raises(KeyError):
                 next(result.getClitsIter("unknown"))
         finally:
-            failing_tool.release.set()
-            assert list(result.getTurnsIter()) == []
+            release.set()
+            streamed = list(result.getTurnsIter())
         assert result.status is Status.FAILED
-        assert not context.turns
+        assert streamed == result.turns == []
+        assert context.toJson() == before
+        assert context.turns[-1] is previous
         assert Submit.fetch(result).calls == 0
         assert list(result.getClitsIter(Submit.name)) == []
         assert list(waiting_for_start) == []
@@ -185,16 +234,18 @@ def test_start_failure_reaps_started_tools_and_context_can_retry(builder):
         assert not list(socket_dir.iterdir())
         retry = agent.run(context, "2")
         assert retry.status is Status.SUCCEEDED
+        assert context.turns[1] is previous
+        assert len(context.turns) == 4
         assert Submit.fetch(retry).answers == [2]
         assert StartFailsOnce.fetch(retry).calls == 0
 
 
 @pytest.mark.integration
 def test_start_rollback_failure_blocks_new_round_until_close(builder, monkeypatch):
-    tool = Submit()
-    with Agent(builder, tool) as agent:
+    builder.clits.add(Submit)
+    with Agent(builder) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
-        socket_path = socket_dir / f"{tool.name}.sock"
+        socket_path = socket_dir / f"{Submit.name}.sock"
         listen = socket.socket.listen
         unlink = Path.unlink
 
@@ -211,8 +262,12 @@ def test_start_rollback_failure_blocks_new_round_until_close(builder, monkeypatc
         with monkeypatch.context() as fault:
             fault.setattr(socket.socket, "listen", fail_listen)
             fault.setattr(Path, "unlink", fail_unlink)
-            result = agent.run(AgentContext(), "1")
-            assert result.status is Status.FAILED and not result.turns
+            context, prompt = AgentContext(), Prompt("1")
+            before = context.toJson()
+            result = agent.run(context, prompt)
+            assert result.status is Status.FAILED
+            assert list(result.getTurnsIter()) == result.turns == []
+            assert context.toJson() == before
             assert socket_path.is_socket()
             with pytest.raises(RuntimeError):
                 agent.run(AgentContext(), "2")
@@ -223,17 +278,17 @@ def test_start_rollback_failure_blocks_new_round_until_close(builder, monkeypatc
         agent.close()
 
     assert not socket_dir.exists()
-    with Agent(builder, tool) as next_agent:
+    with Agent(builder) as next_agent:
         recovered = next_agent.run(AgentContext(), "3")
         assert recovered.status is Status.SUCCEEDED
-        assert tool.fetch(recovered).answers == [3]
+        assert Submit.fetch(recovered).answers == [3]
 
 
 @pytest.mark.integration
 def test_stop_error_fails_round_but_collects_other_results_and_retains_turns(builder, monkeypatch):
     context = AgentContext()
-    secondary = Secondary()
-    with Agent(builder, [Submit(), secondary]) as agent:
+    builder.clits.add(Submit).clits.add(Secondary)
+    with Agent(builder) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         unlink = Path.unlink
         blocked = True
@@ -245,12 +300,16 @@ def test_stop_error_fails_round_but_collects_other_results_and_retains_turns(bui
 
         monkeypatch.setattr(Path, "unlink", fail_until_unblocked)
         try:
-            result = agent.run(context, "1")
+            prompt = Prompt("1")
+            result = agent.run(context, prompt)
             assert result.status is Status.FAILED
-            assert len(result.turns) == 2
-            assert all(turn is saved for turn, saved in zip(result.turns, context.turns))
+            saved_prompt, answer = result.turns
+            assert saved_prompt is prompt
+            assert isinstance(answer, Answer) and answer.content == "accepted"
+            assert len(context.turns) == 2
+            assert context.turns[0] is prompt and context.turns[1] is answer
             assert Submit.fetch(result).answers == [1]
-            failed = secondary.fetch(result)
+            failed = Secondary.fetch(result)
             assert failed.status is Status.FAILED and failed.errors
             with pytest.raises(RuntimeError):
                 agent.run(context, "2")
@@ -260,20 +319,22 @@ def test_stop_error_fails_round_but_collects_other_results_and_retains_turns(bui
         finally:
             blocked = False
     assert not socket_dir.exists()
-    assert secondary.fetch(result) is failed
+    assert Secondary.fetch(result) is failed
     assert failed.status is Status.SUCCEEDED and failed.errors == []
     assert result.status is Status.FAILED
-    with Agent(builder, [Submit(), secondary]) as next_agent:
+    with Agent(builder) as next_agent:
         assert next_agent.run(context, "2").status is Status.SUCCEEDED
 
 
 @pytest.mark.integration
 def test_close_after_tool_service_failure_preserves_session_failure(builder, monkeypatch):
-    tool = Submit()
-    agent = Agent(builder, tool)
+    context = AgentContext()
+    before = context.toJson()
+    builder.clits.add(Submit)
+    agent = Agent(builder)
     with agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
-        socket_path = socket_dir / f"{tool.name}.sock"
+        socket_path = socket_dir / f"{Submit.name}.sock"
         workspace = agent.cfg.env.workspace
         accept = socket.socket.accept
 
@@ -284,35 +345,39 @@ def test_close_after_tool_service_failure_preserves_session_failure(builder, mon
 
         with monkeypatch.context() as fault:
             fault.setattr(socket.socket, "accept", fail_tool_accept)
-            result = agent.run(AgentContext(), "1")
+            result = agent.run(context, "1")
 
-        record = tool.fetch(result)
+        record = Submit.fetch(result)
         diagnostics = record.errors.copy()
         assert result.status is Status.FAILED
+        assert list(result.getTurnsIter()) == result.turns == []
+        assert context.toJson() == before
         assert record.status is Status.FAILED and record.calls == 0 and diagnostics
         assert not socket_path.exists()
         agent.close()
 
     assert not socket_dir.exists() and not workspace.exists()
     assert result.status is Status.FAILED
-    assert tool.fetch(result) is record
+    assert Submit.fetch(result) is record
     assert record.status is Status.SUCCEEDED and record.errors == diagnostics
-    with Agent(builder, tool) as next_agent:
+    with Agent(builder) as next_agent:
         next_result = next_agent.run(AgentContext(), "2")
         assert next_result.status is Status.SUCCEEDED
-        assert tool.fetch(next_result).answers == [2]
+        assert Submit.fetch(next_result).answers == [2]
 
 
 @pytest.mark.integration
 def test_async_cancellation_collects_results_and_releases_resources(builder):
     context = AgentContext()
-    with Agent(builder, Submit()) as agent:
+    with Agent(builder.clits.add(Submit)) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
-        result = agent.arun(context, "idle")
+        prompt = Prompt("idle")
+        result = agent.arun(context, prompt)
         try:
             turns = result.getTurnsIter()
-            next(turns)
-            assert isinstance(next(turns), Answer)
+            assert next(turns) is prompt
+            reasoning = next(turns)
+            assert isinstance(reasoning, Reasoning)
             record = Submit.fetch(result)
             assert record.status is Status.RUNNING
         finally:
@@ -320,6 +385,10 @@ def test_async_cancellation_collects_results_and_releases_resources(builder):
             assert list(result.getClitsIter(Submit.name)) == []
             list(result.getTurnsIter())
         assert result.status is Status.CANCELLED
+        assert result.turns == [prompt, reasoning]
+        assert len(context.turns) == 2
+        assert context.turns[0] is prompt and context.turns[1] is reasoning
+        assert not context.persist.skills
         assert record.status is Status.CANCELLED and record.calls == 0
         assert not list(socket_dir.iterdir())
         retry = agent.run(context, "3")
@@ -331,16 +400,14 @@ def test_async_cancellation_collects_results_and_releases_resources(builder):
 @pytest.mark.integration
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, cleanup_fails):
-    tool = Submit()
-
     class ClientProduct(Product):
-        def _run(self, execution, context, result, on_turn=None):
+        def _run(self, execution, actx, hctx, result, on_turn=None):
             socket_dir = Path(self.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(3)
-                client.connect(str(socket_dir / f"{tool.name}.sock"))
+                client.connect(str(socket_dir / f"{Submit.name}.sock"))
                 client.sendall(b"{")
-                on_turn(Answer("connected"))
+                self.publishAnswer(actx, on_turn, "connected")
                 try:
                     if client.recv(1) != b"":
                         return Status.FAILED
@@ -349,9 +416,9 @@ def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, cleanup_f
             return Status.SUCCEEDED
 
     monkeypatch.setattr(Factory, "createHarness", lambda config: ClientProduct(config, Serializer()))
-    with Agent(builder, tool) as agent:
+    with Agent(builder.clits.add(Submit)) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
-        socket_path = socket_dir / f"{tool.name}.sock"
+        socket_path = socket_dir / f"{Submit.name}.sock"
         blocked = cleanup_fails
         if cleanup_fails:
             unlink = Path.unlink
@@ -371,16 +438,16 @@ def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, cleanup_f
                 assert isinstance(next(turns), Answer)
             finally:
                 agent.cancel()
-                assert list(result.getClitsIter(tool.name)) == []
+                assert list(result.getClitsIter(Submit.name)) == []
                 list(result.getTurnsIter())
             expected = Status.FAILED if cleanup_fails else Status.CANCELLED
             assert result.status is expected
-            record = tool.fetch(result)
+            record = Submit.fetch(result)
             assert record.status is expected and record.calls == 0
         finally:
             blocked = False
     assert not socket_dir.exists()
-    assert tool.fetch(result) is record
+    assert Submit.fetch(result) is record
     assert record.status is Status.CANCELLED and record.errors == []
 
 
@@ -409,7 +476,8 @@ def test_cancellation_waits_for_entered_work_and_skips_pending_callback(builder,
 
     async def run():
         context = AgentContext()
-        with Agent(builder, BlockingSubmit()) as agent:
+        before = context.toJson()
+        with Agent(builder.clits.add(BlockingSubmit)) as agent:
             socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
             socket_path = socket_dir / f"{Submit.name}.sock"
             result = agent.arun(context, "1")
@@ -420,11 +488,14 @@ def test_cancellation_waits_for_entered_work_and_skips_pending_callback(builder,
                 await asyncio.wait_for(wait_for_listener_to_close(socket_path), 3)
                 assert not answers.done()
                 assert result.status is Status.RUNNING
+                assert result.turns == []
             finally:
                 finish.set()
                 accepted = await asyncio.wait_for(answers, 3)
-                await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 3)
+                streamed = await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 3)
             assert result.status is Status.CANCELLED
+            assert streamed == result.turns == []
+            assert context.toJson() == before
             old = Submit.fetch(result)
             assert old.status is Status.CANCELLED and old.calls == 1
             assert replied.is_set() is not cancel_before_callback
@@ -471,15 +542,15 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
             return super().hookReply(data)
 
     class IndependentClients(Product):
-        def _run(self, execution, context, result, on_turn=None):
-            on_turn(Answer("ready"))
+        def _run(self, execution, actx, hctx, result, on_turn=None):
+            self.publishAnswer(actx, on_turn, "ready")
             assert validating.wait(5) and replying.wait(5)
             return Status.SUCCEEDED
 
     monkeypatch.setattr(Factory, "createHarness", lambda cfg: IndependentClients(cfg, Serializer()))
 
     async def exercise():
-        with Agent(builder, [ValidatingTool(), ReplyingTool()]) as agent:
+        with Agent(builder.clits.add(ValidatingTool).clits.add(ReplyingTool)) as agent:
             socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
             first_path = socket_dir / f"{ValidatingTool.name}.sock"
             second_path = socket_dir / f"{ReplyingTool.name}.sock"
@@ -538,15 +609,15 @@ def test_normal_round_drains_an_in_flight_reply(builder, monkeypatch):
             return super().hookReply(data)
 
     class IndependentClientProduct(Product):
-        def _run(self, execution, context, result, on_turn=None):
-            on_turn(Answer("ready"))
+        def _run(self, execution, actx, hctx, result, on_turn=None):
+            self.publishAnswer(actx, on_turn, "ready")
             assert entered.wait(5)
             return Status.SUCCEEDED
 
     monkeypatch.setattr(Factory, "createHarness", lambda cfg: IndependentClientProduct(cfg, Serializer()))
 
     async def exercise():
-        with Agent(builder, BlockingSubmit()) as agent:
+        with Agent(builder.clits.add(BlockingSubmit)) as agent:
             socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
             socket_path = socket_dir / f"{Submit.name}.sock"
             result = agent.arun(AgentContext(), "1")
@@ -585,7 +656,9 @@ def test_normal_round_drains_an_in_flight_reply(builder, monkeypatch):
 
 @pytest.mark.integration
 def test_parallel_cli_submissions_publish_independent_results(builder, monkeypatch):
-    first_entered, release_first, release_harness = Event(), Event(), Event()
+    first_entered, release_first = Event(), Event()
+    harness_ready, release_harness = Event(), Event()
+    inbox = Queue()
 
     class BlockingSubmit(Submit):
         def hookReply(self, data):
@@ -596,18 +669,24 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
     class ParallelSubmit(Submit):
         name = "parallel_submit"
 
+        def hookReply(self, data):
+            inbox.put(data)
+            return super().hookReply(data)
+
     class WaitingProduct(Product):
-        def _run(self, execution, context, result, on_turn=None):
-            on_turn(Answer("ready"))
+        def _run(self, execution, actx, hctx, result, on_turn=None):
+            harness_ready.set()
             assert release_harness.wait(10)
             return Status.SUCCEEDED
 
     monkeypatch.setattr(Factory, "createHarness", lambda cfg: WaitingProduct(cfg, Serializer()))
 
     async def exercise():
-        with Agent(builder, [BlockingSubmit(), ParallelSubmit()]) as agent:
+        context = AgentContext()
+        before = context.toJson()
+        with Agent(builder.clits.add(BlockingSubmit).clits.add(ParallelSubmit)) as agent:
             env = agent.cfg.env.getEnv()
-            result = agent.arun(AgentContext(), "publish from two clients")
+            result = agent.arun(context, "publish from two clients")
 
             def submit(tool, value):
                 return subprocess.run(
@@ -617,15 +696,15 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
 
             first = None
             try:
-                turns = result.getTurnsIter()
-                await asyncio.wait_for(asyncio.to_thread(next, turns, None), 3)
-                assert isinstance(await asyncio.wait_for(asyncio.to_thread(next, turns, None), 3), Answer)
+                assert await asyncio.to_thread(harness_ready.wait, 3)
                 first = asyncio.create_task(asyncio.to_thread(submit, BlockingSubmit, 11))
                 assert await asyncio.to_thread(first_entered.wait, 3)
                 second = await asyncio.to_thread(submit, ParallelSubmit, 22)
                 assert second.returncode == 0 and Json.loads(second.stdout)["accepted"] is True
                 parallel_answers = result.getClitsIter(ParallelSubmit.name)
                 assert await asyncio.wait_for(asyncio.to_thread(next, parallel_answers, None), 3) == 22
+                assert inbox.get_nowait() == 22
+                assert result.status is Status.RUNNING and result.turns == []
                 assert not first.done() and not BlockingSubmit.fetch(result).answers
             finally:
                 release_first.set()
@@ -634,10 +713,12 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
                         first_reply = await first
                 finally:
                     release_harness.set()
-                    await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 5)
+                    streamed = await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 5)
 
             assert first_reply.returncode == 0 and Json.loads(first_reply.stdout)["accepted"] is True
             assert result.status is Status.SUCCEEDED
+            assert streamed == result.turns == []
+            assert context.toJson() == before
             assert list(result.getClitsIter(BlockingSubmit.name)) == [11]
             assert list(result.getClitsIter(ParallelSubmit.name)) == [22]
             assert list(parallel_answers) == []
@@ -651,7 +732,7 @@ def test_reserved_skill_is_rejected_without_changing_context(builder, tmp_path):
     context = AgentContext()
     context.persist.skills["agentrig-cli-tools"] = ("Caller skill", tmp_path)
     before = context.toJson()
-    with Agent(builder, Submit()) as agent:
+    with Agent(builder.clits.add(Submit)) as agent:
         with pytest.raises(ValueError):
             agent.tokenUsage(context)
         with pytest.raises(ValueError):
@@ -663,8 +744,8 @@ def test_reserved_skill_is_rejected_without_changing_context(builder, tmp_path):
 
 @pytest.mark.integration
 def test_sandbox_grants_exact_paths_and_rejects_permission_conflicts(builder):
-    builder.env.mode("sandbox")
-    with Agent(builder, Submit()) as agent:
+    builder.env.mode("sandbox").clits.add(Submit)
+    with Agent(builder) as agent:
         env = agent.cfg.env.getEnv()
         clits_dir = Path(env["AGENTRIG_TOOL"]).parent
         socket_dir = Path(env["AGENTRIG_TOOL_SOCKET_DIR"])
@@ -674,10 +755,68 @@ def test_sandbox_grants_exact_paths_and_rejects_permission_conflicts(builder):
         assert grants[Path(env["AGENTRIG_TOOL_PYTHON"])] is False
         assert grants[socket_dir] is True
         assert socket_dir.parent not in grants and clits_dir.parent not in grants
+        assert agent.cfg.env.home_cache not in grants
         assert agent.cfg.builder.env.paths() == ()
     builder.env.paths(((clits_dir, True),))
     with pytest.raises(ValueError):
-        Agent(builder, Submit())
+        Agent(builder)
+    assert list(socket_dir.parent.iterdir()) == []
+
+
+@pytest.mark.integration
+def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
+    inbox = Queue()
+    both_running = Barrier(2, timeout=5)
+
+    class StatefulSubmit(Submit):
+        def hookInit(self, queue, *, label):
+            self.queue = queue
+            self.label = label
+            self.submissions = 0
+
+        def hookReply(self, data):
+            self.submissions += 1
+            if self.submissions == 1:
+                both_running.wait()
+            self.queue.put((self.cfg, self.label, self.submissions, data))
+            return super().hookReply(data)
+
+    builder.clits.add(StatefulSubmit, inbox, label="shared")
+    with Agent(builder) as first, Agent(builder) as second:
+        first_dir = Path(first.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
+        second_dir = Path(second.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
+        assert first_dir.parent == second_dir.parent == EnvConfigBuilder.HOME_CACHE / "clits"
+        assert first_dir != second_dir
+        assert first.cfg is not second.cfg
+        first_round = first.arun(AgentContext(), "1")
+        second_round = second.run(AgentContext(), "2")
+        list(first_round.getTurnsIter())
+        assert first_round.status is second_round.status is Status.SUCCEEDED
+        assert {inbox.get_nowait(), inbox.get_nowait()} == {
+            (first.cfg, "shared", 1, 1), (second.cfg, "shared", 1, 2),
+        }
+        first_record = StatefulSubmit.fetch(first_round)
+        second_record = StatefulSubmit.fetch(second_round)
+        first.close()
+        assert not first_dir.exists() and second_dir.is_dir()
+        result = second.run(AgentContext(), "3")
+        assert result.status is Status.SUCCEEDED
+        assert inbox.get_nowait() == (second.cfg, "shared", 2, 3)
+        latest = StatefulSubmit.fetch(result)
+        assert latest is not first_record and latest is not second_record
+        assert [record.answers for record in (first_record, second_record, latest)] == [[1], [2], [3]]
+    assert not second_dir.exists()
+
+
+@pytest.mark.integration
+def test_construction_rejects_socket_path_over_byte_limit_and_rolls_back(builder, monkeypatch):
+    home = EnvConfigBuilder.HOME / ("界" * 24)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
+    with pytest.raises(ValueError, match="CLI tool socket path is too long"):
+        Agent(builder.clits.add(Submit))
+    assert list((home / "cache" / "clits").iterdir()) == []
 
 
 @pytest.mark.integration
@@ -693,7 +832,7 @@ def test_tool_ipc_through_real_sandbox(builder):
     if probe.returncode:
         pytest.skip("sandbox namespaces unavailable")
     builder.env.mode("sandbox")
-    with Agent(builder, Submit()) as agent:
+    with Agent(builder.clits.add(Submit)) as agent:
         result = agent.run(AgentContext(), "6")
         assert result.status is Status.SUCCEEDED
         assert Submit.fetch(result).answers == [6]
@@ -709,13 +848,72 @@ def test_construction_failure_reclaims_socket_dir_and_workspace(builder, monkeyp
 
     monkeypatch.setattr(Factory, "createHarness", staticmethod(fail))
     with pytest.raises(RuntimeError):
-        Agent(builder, Submit())
+        Agent(builder.clits.add(Submit))
     assert len(resources) == 2 and all(not path.exists() for path in resources)
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("fail_in_hook", [True, False])
+def test_tool_construction_rolls_back_only_the_new_agent(builder, fail_in_hook):
+    initialized = []
+    inbox = Queue()
+
+    class First(Submit):
+        def hookInit(self, queue):
+            self.queue = queue
+            initialized.append((self.name, self.cfg))
+
+        def hookReply(self, data):
+            self.queue.put(data)
+            return super().hookReply(data)
+
+        def stop(self, cancel=False):
+            assert self.queue is inbox
+            return super().stop(cancel=cancel)
+
+    class Broken(Secondary):
+        def hookInit(self, queue, *, fail):
+            assert queue is inbox
+            initialized.append((self.name, self.cfg))
+            assert self.cfg.env.workspace.is_dir()
+            assert Path(self.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"]).is_dir()
+            assert tuple(self.cfg.builder.clits.tools()) == (First.name, Broken.name)
+            if fail:
+                raise RuntimeError("injected hook failure")
+
+        def schema(self):
+            return {"type": "invalid"}
+
+    with Agent(builder.clits.add(First, inbox)) as healthy:
+        healthy_dir = Path(healthy.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
+        healthy_workspace = healthy.cfg.env.workspace
+        builder.clits.add(Broken, inbox, fail=fail_in_hook)
+        error_type = RuntimeError if fail_in_hook else ValueError
+        with pytest.raises(error_type):
+            Agent(builder)
+        assert [name for name, _ in initialized] == [First.name, First.name, Broken.name]
+        failed_cfg = initialized[-1][1]
+        assert initialized[-2][1] is failed_cfg and failed_cfg is not healthy.cfg
+        failed_dir = Path(failed_cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
+        assert not failed_dir.exists() and failed_cfg.env.workspace is None
+        assert healthy_dir.is_dir() and healthy_workspace.is_dir()
+        assert tuple(healthy.cfg.builder.clits.tools()) == (First.name,)
+        assert healthy.run(AgentContext(), "4").status is Status.SUCCEEDED
+        assert inbox.get_nowait() == 4
+
+
+@pytest.mark.integration
 def test_close_retries_failed_socket_directory_removal(builder, monkeypatch):
-    agent = Agent(builder, Submit())
+    instances = []
+
+    class Unstarted(Submit):
+        def hookInit(self):
+            instances.append(ref(self))
+
+        def stop(self, cancel=False):
+            pytest.fail("A tool that never started has no IPC service to stop")
+
+    agent = Agent(builder.clits.add(Unstarted))
     workspace = agent.cfg.env.workspace
     socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
     rmtree = shutil.rmtree
@@ -731,8 +929,10 @@ def test_close_retries_failed_socket_directory_removal(builder, monkeypatch):
         with pytest.raises(OSError):
             agent.close()
         assert socket_dir.exists() and workspace.exists()
+        assert instances[0]() is not None
         with pytest.raises(RuntimeError):
             agent.run(AgentContext(), "1")
     finally:
         agent.close()
     assert not socket_dir.exists() and not workspace.exists()
+    assert instances[0]() is None

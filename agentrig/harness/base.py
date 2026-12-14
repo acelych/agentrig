@@ -127,7 +127,7 @@ class HarnessState(str, Enum):
 
 
 class Harness(ABC):
-    """Serialize, execute and restore one caller-owned context at a time."""
+    """Project and execute one caller-owned context at a time."""
 
     def __init__(self, cfg: AgentConfig, serializer: HarnessSerializer):
         if not isinstance(cfg, AgentConfig):
@@ -162,7 +162,7 @@ class Harness(ABC):
                         raise TypeError("serialize must return a HarnessContext")
                 except NotImplementedError:
                     return Status.UNSUPPORTED
-                status = self._run(execution, product, result, on_turn=on_turn)
+                status = self._run(execution, context, product, result, on_turn=on_turn)
                 if not isinstance(status, Status) or status.base() not in {
                     Status.SUCCEEDED, Status.FAILED, Status.CANCELLED,
                     Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED,
@@ -181,13 +181,18 @@ class Harness(ABC):
     def tokenUsage(self, context: AgentContext, unit: str) -> int | None:
         if not isinstance(context, AgentContext):
             raise TypeError("context must be an AgentContext")
+        if not isinstance(unit, str):
+            raise TypeError("unit must be a string")
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Harness is already running")
         try:
             if self.state is not HarnessState.READY:
                 raise RuntimeError(f"Harness is {self.state.value}")
             context.validate()
-            product = self.serializer.serialize(context, self.cfg.env.workspace)
+            try:
+                product = self.serializer.serialize(context, self.cfg.env.workspace)
+            except NotImplementedError:
+                return None
             if not isinstance(product, HarnessContext):
                 raise TypeError("serialize must return a HarnessContext")
             return self.serializer.tokenUsage(product, unit)
@@ -206,9 +211,9 @@ class Harness(ABC):
             self._run_lock.release()
 
     @abstractmethod
-    def _run(self, execution: Execution, context: HarnessContext, result: AgentResult,
+    def _run(self, execution: Execution, actx: AgentContext, hctx: HarnessContext, result: AgentResult,
              on_turn: Callable[[TurnContext], None] | None = None) -> Status:
-        """Deliver verified turns through on_turn and return the main terminal status.
+        """Merge verified turns into actx and notify on_turn with the written records.
 
         Products may update child records on result. The Agent owns the main
         status, turn list and events for the main session.

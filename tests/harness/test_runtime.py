@@ -41,11 +41,11 @@ class ProductHarness(Harness):
         super().__init__(cfg, ProductSerializer())
         self.action = action
 
-    def _run(self, execution, context, result, on_turn=None):
+    def _run(self, execution, actx, hctx, result, on_turn=None):
         try:
-            status = self.action(execution, context, result)
+            status = self.action(execution, hctx, result)
         finally:
-            _, turns = self.serializer.deserialize(AgentContext(), context)
+            _, turns = self.serializer.deserialize(actx, hctx)
             if on_turn is not None:
                 for turn in turns or ():
                     on_turn(turn)
@@ -80,7 +80,7 @@ def test_shared_result_and_deserialize_all_terminal_states(setup, status):
     assert harness.run(execution, context, shared, on_turn=turns.append) is status
     assert shared.status is Status.PENDING and shared.events == []
     emitted, = turns
-    assert emitted is answer and context.turns == []
+    assert emitted is answer is context.turns[0]
     assert harness.state is HarnessState.READY
 
 
@@ -89,7 +89,7 @@ def test_shared_result_and_deserialize_all_terminal_states(setup, status):
     (KeyboardInterrupt(), Status.CANCELLED, False),
     (SystemExit("stop"), None, True),
 ])
-def test_exception_restores_new_turns(setup, error, status, propagates):
+def test_exception_preserves_new_turns(setup, error, status, propagates):
     cfg, execution, context = setup
     def action(execution, product, result):
         product.added.append(Answer("before error"))
@@ -103,7 +103,8 @@ def test_exception_restores_new_turns(setup, error, status, propagates):
     else:
         assert harness.run(execution, context, result, on_turn=turns.append) is status
     assert result.status is Status.PENDING and result.events == []
-    assert turns[0].content == "before error" and context.turns == []
+    emitted, = turns
+    assert emitted is context.turns[0] and emitted.content == "before error"
     assert harness.state is HarnessState.READY
 
 
@@ -139,6 +140,9 @@ def test_unsupported_projection_and_token_usage(setup):
             raise NotImplementedError("cannot represent turn")
     harness.serializer = UnsupportedSerializer()
     assert harness.run(execution, context, AgentResult()) is Status.UNSUPPORTED
+    assert harness.tokenUsage(context, "tokens") is None
+    with pytest.raises(TypeError, match="unit"):
+        harness.tokenUsage(context, None)
 
 
 def test_concurrent_operations_and_close(setup):

@@ -1,9 +1,10 @@
-"""Shared execution status and JSON text and file operations."""
+"""Shared execution status and JSON value, text and file operations."""
 
 import json
 import math
 import os
 import tempfile
+from collections.abc import Mapping
 from enum import IntEnum
 from pathlib import Path
 from typing import TypeAlias
@@ -32,7 +33,75 @@ JsonValue: TypeAlias = (
 
 
 class Json:
-    """Decode strict JSON and read or atomically write JSON files."""
+    """Handle strict JSON values, text and files."""
+
+    @staticmethod
+    def validate(value: object) -> None:
+        """Check an in-memory value without modifying or copying it."""
+        active = set()
+        stack = []
+        exhausted = object()
+
+        def mappingValues(mapping):
+            for key, item in mapping.items():
+                if not isinstance(key, str):
+                    raise ValueError("JSON object keys must be strings")
+                yield item
+
+        def visit(item):
+            kind = type(item)
+            if item is None or kind in (str, bool, int):
+                return
+            if kind is float:
+                if not math.isfinite(item):
+                    raise ValueError("Non-finite JSON number")
+                return
+            if id(item) in active:
+                raise ValueError("Circular reference in JSON value")
+            if isinstance(item, Mapping):
+                children = mappingValues(item)
+            elif isinstance(item, list):
+                children = iter(item)
+            else:
+                raise ValueError("value must be JSON")
+            # Track only ancestors so that shared, acyclic subtrees are allowed.
+            active.add(id(item))
+            stack.append((item, children))
+
+        visit(value)
+        while stack:
+            source, children = stack[-1]
+            item = next(children, exhausted)
+            if item is exhausted:
+                active.remove(id(source))
+                stack.pop()
+            else:
+                visit(item)
+
+    @staticmethod
+    def copy(value: object) -> JsonValue:
+        """Check and copy an in-memory value, normalizing mappings to dicts."""
+        Json.validate(value)
+        pending = []
+
+        def newValue(item):
+            if isinstance(item, Mapping):
+                target = {}
+            elif isinstance(item, list):
+                target = []
+            else:
+                return item
+            pending.append((item, target))
+            return target
+
+        root = newValue(value)
+        while pending:
+            source, target = pending.pop()
+            if isinstance(target, dict):
+                target.update((key, newValue(item)) for key, item in source.items())
+            else:
+                target.extend(newValue(item) for item in source)
+        return root
 
     @staticmethod
     def decode(text: str, index: int = 0) -> tuple[JsonValue, int]:

@@ -8,7 +8,6 @@ import re
 import socket
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from copy import deepcopy
 from errno import EBADF, ENOTCONN
 from pathlib import Path
 from select import POLLHUP, POLLIN, poll
@@ -16,7 +15,7 @@ from threading import Condition, Event, Thread, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from ..utils.context import ToolCall
+from ..utils.config import AgentConfig
 from ..utils.misc import Json, JsonValue, Status
 
 if TYPE_CHECKING:
@@ -53,12 +52,19 @@ class CliTool(ABC):
         if not isinstance(desc, str) or not desc.strip():
             raise TypeError("CliTool.desc must be a nonblank string")
 
-    def __init__(self) -> None:
+    def __init__(self, cfg: AgentConfig, *args, **kwargs) -> None:
+        if not isinstance(cfg, AgentConfig):
+            raise TypeError("CliTool requires an AgentConfig")
+        self.cfg = cfg
         self._socket: socket.socket | None = None
         self._thread: Thread | None = None
         self._result: CliToolResult | None = None
         self._cancel_requested = Event()
+        self.hookInit(*args, **kwargs)
         CliTool.schema(self)
+
+    def hookInit(self) -> None:
+        """Initialize business state once; subclasses may declare business parameters."""
 
     @abstractmethod
     def schema(self) -> Mapping[str, object]:
@@ -105,9 +111,9 @@ class CliTool(ABC):
                 elif key == "enum":
                     valid = isinstance(value, list) and bool(value)
                     if valid:
-                        ToolCall.validateJsonValue(value)
+                        Json.validate(value)
                 else:  # const
-                    ToolCall.validateJsonValue(value)
+                    Json.validate(value)
                     valid = True
                 if not valid:
                     raise ValueError(f"{path}.{key}: invalid schema value")
@@ -132,7 +138,7 @@ class CliTool(ABC):
                 elif key in ("items", "additionalProperties"):
                     public[key] = project(value)
                 elif key != "validator":
-                    public[key] = value
+                    public[key] = Json.copy(value)
             return public
 
         return {"name": self.name, "desc": self.desc, "schema": project(CliTool.schema(self))}
@@ -210,7 +216,7 @@ class CliTool(ABC):
                 if high in node and measured > node[high]:
                     raise ValueError(f"{at}: above {high} ({node[high]})")
             if "validator" in node:
-                value = deepcopy(data)
+                value = Json.copy(data)
                 if self._cancel_requested.is_set():
                     return
                 if node["validator"](value) is not True:
@@ -239,6 +245,7 @@ class CliTool(ABC):
             return None
 
         def encode(message):
+            # Callback values have already been validated; adapt non-dict mappings for the encoder.
             frame = (json.dumps(message, allow_nan=False, separators=(",", ":"), default=dict) + "\n").encode("ascii")
             if len(frame) > frame_limit:
                 raise ValueError("Response exceeds the frame size limit")
@@ -294,7 +301,7 @@ class CliTool(ABC):
                                         raise ValueError("Expected a JSON submission of at most 1 MiB")
                                     data = Json.loads(payload)
                                     validate(CliTool.schema(self), data, "$")
-                                    callback_data = deepcopy(data)
+                                    callback_data = Json.copy(data)
                                     if self._cancel_requested.is_set():
                                         break
                                     output = self.hookReply(callback_data)
@@ -313,7 +320,7 @@ class CliTool(ABC):
                                 try:
                                     if output is not None and not isinstance(output, (str, Mapping)):
                                         raise ValueError("Expected a string, JSON object or null")
-                                    ToolCall.validateJsonValue(output)
+                                    Json.validate(output)
                                     response = encode({"ok": True, "value": output})
                                 except Exception:
                                     message = "Invalid CLI tool callback response"

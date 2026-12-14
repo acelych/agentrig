@@ -1,7 +1,5 @@
 """The configured work subject and its result value."""
 
-from collections.abc import Sequence
-from copy import deepcopy
 import os
 from pathlib import Path
 import shutil
@@ -14,7 +12,7 @@ import warnings
 
 from .clits import CliTool, CliToolResult
 from .utils.configbuilder import AgentConfigBuilder
-from .utils.context import AgentContext, Compaction, PersistContext, Prompt, TurnContext
+from .utils.context import AgentContext, Prompt, TurnContext
 from .utils.result import AgentResult
 from .utils.misc import Status
 from .exec.execution import Execution
@@ -28,9 +26,7 @@ _CLI_CUE = "{name}: {desc}\n  Query: AGENTRIG_TOOL {name}\n  Submit: AGENTRIG_TO
 class Agent:
     """A configured work subject; the active Harness performs each run."""
 
-    def __init__(
-        self, builder: AgentConfigBuilder, cli_tools: CliTool | Sequence[CliTool] | None = None,
-    ) -> None:
+    def __init__(self, builder: AgentConfigBuilder) -> None:
         if not isinstance(builder, AgentConfigBuilder):
             raise TypeError("Agent requires an AgentConfigBuilder")
         self._run_lock = Lock()
@@ -42,27 +38,26 @@ class Agent:
         self.cfg = None
         self._cli_tools: dict[str, CliTool] = {}
         self._cli_socket_dir: Path | None = None
-        if isinstance(cli_tools, CliTool):
-            cli_tools = (cli_tools,)
-        if cli_tools is not None:
-            if not isinstance(cli_tools, Sequence) or isinstance(cli_tools, (str, bytes, bytearray)):
-                raise TypeError("cli_tools must be a CliTool or a sequence of CliTool instances")
-            for tool in cli_tools:
-                if not isinstance(tool, CliTool):
-                    raise TypeError("cli_tools entries must be CliTool instances")
-                name = type(tool).name
-                if name in self._cli_tools:
-                    raise ValueError(f"Duplicate CLI tool name: {name}")
-                self._cli_tools[name] = tool
-
         try:
+            declarations = builder.clits.tools()
             factory = builder.harness.resolveFactory()
-            if self._cli_tools:
+            if declarations:
                 if not factory.canExecuteCommands(builder):
                     raise ValueError("CLI tools require explicit Harness command execution permission")
                 blueprint = AgentConfigBuilder(builder)
                 runtime_builder = AgentConfigBuilder(blueprint)
-                self._cli_socket_dir = Path(tempfile.mkdtemp(prefix="arig-", dir="/tmp"))
+                socket_root = Path(runtime_builder.env.HOME_CACHE).absolute() / "clits"
+                socket_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._cli_socket_dir = Path(tempfile.mkdtemp(prefix="", dir=socket_root))
+                self._cli_socket_dir.chmod(0o700)
+                # Leave room for the terminator in sockaddr_un.sun_path.
+                socket_path_limit = 107 if sys.platform.startswith("linux") else 103
+                for name in declarations:
+                    socket_path = self._cli_socket_dir / f"{name}.sock"
+                    if len(os.fsencode(socket_path)) > socket_path_limit:
+                        raise ValueError(
+                            f"CLI tool socket path is too long ({socket_path_limit} bytes maximum): {socket_path}"
+                        )
                 env = dict(runtime_builder.env.env_vals())
                 path = env.get("PATH", os.environ.get("PATH", ""))
                 env.update(
@@ -97,8 +92,9 @@ class Agent:
                 self.cfg = builder.build()
             self._harness = factory.createHarness(self.cfg)
             self.exe = Execution(self.cfg)
+            for name, (tool_type, args, kwargs) in declarations.items():
+                self._cli_tools[name] = tool_type(self.cfg, *args, **kwargs)
         except BaseException as error:
-            self._cli_tools.clear()  # Construction has not acquired any tool round.
             try:
                 self.close()
             except BaseException as cleanup_error:
@@ -184,12 +180,22 @@ class Agent:
                 raise RuntimeError("AgentContext is already in use")
             context_locked = True
             context.validate()
-            turn_ids = {turn.id for turn in context.turns}
-            if prompt.id in turn_ids:
+            if any(turn.id == prompt.id for turn in context.turns):
                 raise ValueError("duplicate turn id")
+            skills = context.persist.skills
+            cli_skill = None
+            if self._cli_tools:
+                if _CLI_SKILL in skills:
+                    raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
+                cli_skill = (
+                    "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
+                              for name, tool in self._cli_tools.items()),
+                    _CLITS_DIR / _CLI_SKILL,
+                )
             result = AgentResult()
             result._clits_names = set(self._cli_tools)
-            candidate = self._candidate(context, [*context.turns, prompt])
+            round_start = len(context.turns)
+            context.turns.append(prompt)
         except BaseException:
             try:
                 if context_locked:
@@ -198,43 +204,56 @@ class Agent:
                 self._run_lock.release()
             raise
 
-        def releaseOperation():
-            try:
-                context.lock.release()
-            finally:
-                self._run_lock.release()
-
-        invalid_turn = False
+        invalid_notification = False
         fatal = None
+        launched = False
 
-        def appendTurn(item):
-            nonlocal invalid_turn
-            if invalid_turn:
-                return
-            try:
-                if not isinstance(item, TurnContext):
-                    raise TypeError("Harness emitted a non-turn record")
-                item.validate()
-                if item.id == prompt.id or item.id in turn_ids:
-                    raise ValueError("Harness emitted a duplicate turn")
-                if (isinstance(item, Compaction) and item.replaces_through != prompt.id
-                        and item.replaces_through not in turn_ids):
-                    raise ValueError("Compaction must reference an earlier turn")
-            except Exception:
-                invalid_turn = True
-                self.exe.cancel()
-                return
+        def observeTurn(item):
+            nonlocal invalid_notification
             with result._condition:
-                if not result.turns:
-                    context.turns.append(prompt)
-                    result.turns.append(prompt)
-                context.turns.append(item)
-                result.turns.append(item)
-                turn_ids.add(item.id)
-            result._publish(Status.UPDATED)
+                if invalid_notification or result._finished:
+                    return
+                # The staged input occupies a context slot before it is published.
+                next_index = round_start + max(1, len(result.turns))
+                if (isinstance(item, TurnContext) and not isinstance(item, Prompt)
+                        and next_index < len(context.turns) and context.turns[next_index] is item):
+                    if result.turns:
+                        result.turns.append(item)
+                    else:
+                        result.turns.extend((prompt, item))
+                    result._publish(Status.UPDATED)
+                    return
+                invalid_notification = True
+            self.exe.cancel()
+
+        def finish(status, cleanup_failed=False):
+            with self._cancel_lock, result._condition:
+                try:
+                    if (not result.turns and round_start < len(context.turns)
+                            and context.turns[round_start] is prompt):
+                        del context.turns[round_start]
+                    if cli_skill is not None and skills.get(_CLI_SKILL) is cli_skill:
+                        del skills[_CLI_SKILL]
+                    if cleanup_failed:
+                        self._closing = True
+                    if cleanup_failed or invalid_notification:
+                        status = Status.FAILED
+                    elif status is Status.SUCCEEDED and self.exe.cancellationRequested():
+                        status = Status.CANCELLED
+                finally:
+                    try:
+                        context.lock.release()
+                    finally:
+                        self._run_lock.release()
+                result._publish(status)
 
         def work():
             nonlocal fatal
+            # Thread.start() can be interrupted after launching the worker.
+            # The caller must hand off cleanup before the worker uses the context.
+            with result._condition:
+                if not launched:
+                    return
             started = []
             cleanup_done = Event()
             cancel_errors = []
@@ -259,6 +278,8 @@ class Agent:
 
             try:
                 if not self.exe.cancellationRequested():
+                    if cli_skill is not None:
+                        skills[_CLI_SKILL] = cli_skill
                     result._publish(Status.RUNNING)
                 for name, tool in self._cli_tools.items():
                     if self.exe.cancellationRequested():
@@ -292,7 +313,7 @@ class Agent:
                 if self.exe.cancellationRequested():
                     status = Status.CANCELLED
                 else:
-                    status = self._harness.run(self.exe, candidate, result, on_turn=appendTurn)
+                    status = self._harness.run(self.exe, context, result, on_turn=observeTurn)
             except KeyboardInterrupt:
                 status = Status.CANCELLED
             except BaseException as error:
@@ -330,25 +351,22 @@ class Agent:
                     if not isinstance(error, Exception) and fatal is None:
                         fatal = error
                 finally:
-                    # Keep the final cancellation check and publication in the same
-                    # lifecycle boundary, while releasing both run locks before notifying.
-                    with self._cancel_lock:
-                        if cleanup_failed:
-                            self._closing = True
-                        if cleanup_failed or invalid_turn:
-                            status = Status.FAILED
-                        elif status is Status.SUCCEEDED and self.exe.cancellationRequested():
-                            status = Status.CANCELLED
-                        releaseOperation()
-                        result._publish(status)
+                    finish(status, cleanup_failed)
             if fatal is not None and background:
                 raise fatal
 
-        try:
-            Thread(target=work, daemon=True).start()
-        except BaseException:
-            releaseOperation()
-            raise
+        launch_error = None
+        with result._condition:
+            try:
+                Thread(target=work, daemon=True).start()
+                launched = True
+            except BaseException as error:
+                launched = False
+                launch_error = error
+        if launch_error is not None:
+            finish(Status.CANCELLED if isinstance(launch_error, KeyboardInterrupt) else Status.FAILED)
+            if not isinstance(launch_error, Exception):
+                raise launch_error
 
         if not background:
             try:
@@ -383,41 +401,36 @@ class Agent:
         """Start a round and return its result while the worker runs."""
         return self._start(context, prompt, background=True)
 
-    def _candidate(self, context: AgentContext, turns: list[TurnContext]) -> AgentContext:
-        persist = context.persist
-        if self._cli_tools:
-            if _CLI_SKILL in persist.skills:
-                raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
-            persist = PersistContext.fromJson(persist.toJson())
-            persist.skills[_CLI_SKILL] = (
-                "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
-                          for name, tool in self._cli_tools.items()),
-                _CLITS_DIR / _CLI_SKILL,
-            )
-            turns = deepcopy(turns)
-        candidate = AgentContext(persist=persist, turns=turns)
-        candidate.id = context.id
-        candidate.revision = context.revision
-        return candidate
-
     def tokenUsage(self, context: AgentContext, unit: str = "tokens") -> int | None:
+        if not isinstance(context, AgentContext):
+            raise TypeError("context must be an AgentContext")
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Cannot count tokens while the agent is running")
         try:
             if self._closed or self._closing:
                 raise RuntimeError("Cannot count tokens for a closed agent")
-            if self._cli_tools:
-                if not isinstance(context, AgentContext):
-                    raise TypeError("context must be an AgentContext")
-                if not context.lock.acquire(blocking=False):
-                    raise RuntimeError("AgentContext is already in use")
-                try:
+            if not context.lock.acquire(blocking=False):
+                raise RuntimeError("AgentContext is already in use")
+            skills = cli_skill = None
+            try:
+                if self._cli_tools:
                     context.validate()
-                    candidate = self._candidate(context, context.turns)
+                    skills = context.persist.skills
+                    if _CLI_SKILL in skills:
+                        raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
+                    cli_skill = (
+                        "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
+                                  for name, tool in self._cli_tools.items()),
+                        _CLITS_DIR / _CLI_SKILL,
+                    )
+                    skills[_CLI_SKILL] = cli_skill
+                return self._harness.tokenUsage(context, unit)
+            finally:
+                try:
+                    if cli_skill is not None and skills.get(_CLI_SKILL) is cli_skill:
+                        del skills[_CLI_SKILL]
                 finally:
                     context.lock.release()
-                return self._harness.tokenUsage(candidate, unit)
-            return self._harness.tokenUsage(context, unit)
         finally:
             self._run_lock.release()
 
@@ -437,6 +450,17 @@ class Agent:
                 return
             self._closing = True
         try:
+            if self._cli_socket_dir is not None:
+                failed = []
+                for name, tool in reversed(self._cli_tools.items()):
+                    # A tool with no round record has never acquired an IPC service.
+                    if tool._result is None:
+                        continue
+                    record = tool.stop()
+                    if record.status not in (Status.SUCCEEDED, Status.CANCELLED):
+                        failed.append(name)
+                if failed:
+                    raise RuntimeError(f"CLI tools could not be closed: {', '.join(failed)}")
             if self._harness is not None:
                 self._harness.close()
                 self._harness = None
@@ -444,18 +468,6 @@ class Agent:
                 self.exe.close()
                 self.exe = None
             if self._cli_socket_dir is not None:
-                failed = []
-                for name, tool in reversed(self._cli_tools.items()):
-                    try:
-                        record = tool.stop()
-                    except RuntimeError as error:
-                        if type(error) is RuntimeError and error.args == ("CLI tool has no round to stop",):
-                            continue
-                        raise
-                    if record.status not in (Status.SUCCEEDED, Status.CANCELLED):
-                        failed.append(name)
-                if failed:
-                    raise RuntimeError(f"CLI tools could not be closed: {', '.join(failed)}")
                 try:
                     self._cli_socket_dir.lstat()
                 except FileNotFoundError:
@@ -465,6 +477,7 @@ class Agent:
                 self._cli_socket_dir = None
             if self.cfg is not None:
                 self.cfg.close()
+            self._cli_tools.clear()
             with self._cancel_lock:
                 self._closed = True
         finally:

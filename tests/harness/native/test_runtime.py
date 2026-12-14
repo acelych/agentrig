@@ -2,15 +2,19 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 import sys
 import pytest
 
 from agentrig import Agent, Json
 from agentrig.exec.execution import Execution, ExecutionResult
-from agentrig.harness.native import NativeHarnessFactory, NativeSerializer
+from agentrig.harness.entry.opencode import OpenCodeSerializer
+from agentrig.harness.native import NativeHarnessFactory
 from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
-from agentrig.utils.context import AgentContext, Answer, BashToolCall, CustomToolCall, PersistContext, Prompt, Reasoning, ToolDesc
+from agentrig.utils.context import (
+    AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, PersistContext, Prompt, Reasoning, ToolDesc,
+)
 from agentrig.utils.result import AgentResult
 from agentrig.utils.misc import Status
 
@@ -23,7 +27,20 @@ class ScriptedExecution:
 
     def execute(self, argv, **kwargs):
         self.calls.append((argv, kwargs))
-        return self.results.pop(0)
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def run(self, product, source, *, result=None, on_turn=None):
+        execution = Execution(product.cfg)
+        if result is None:
+            result = AgentResult()
+        try:
+            with patch.object(execution, "execute", self.execute):
+                return product.run(execution, source, result, on_turn=on_turn)
+        finally:
+            execution.close()
 
 
 def completion(content=None, calls=None):
@@ -64,25 +81,55 @@ def test_lossy_custom_command_history_is_unsupported_before_execution(tmp_path, 
     assert not command.calls
 
 
+def test_compacted_opencode_history_cannot_be_counted_by_native(tmp_path):
+    old_prompt, old_answer = Prompt("earlier"), Answer("prior response")
+    summary = Compaction("brief summary", old_answer.id, "continue after compaction")
+    source = AgentContext(turns=[old_prompt, old_answer, summary, Prompt("next")])
+    expected = source.toJson()
+    projected = OpenCodeSerializer().serialize(source, tmp_path)
+    assert any(message["info"].get("summary") for message in projected.document["messages"])
+
+    product = harness(tmp_path)
+    execution = ScriptedExecution([])
+    assert product.tokenUsage(source, "tokens") is None
+    assert execution.run(product, source) is Status.UNSUPPORTED
+    assert not execution.calls and source.toJson() == expected
+
+    summary.replaces_through = "unknown"
+    with pytest.raises(ValueError, match="earlier turn"):
+        product.tokenUsage(source, "tokens")
+
+
+def test_native_token_usage_still_validates_projected_material(tmp_path):
+    product = harness(tmp_path)
+    assert product.tokenUsage(AgentContext(turns=[Prompt("work")]), "tokens") is None
+    with pytest.raises(ValueError, match="missing"):
+        product.tokenUsage(AgentContext(turns=[Prompt("work", ["missing.txt"])]), "tokens")
+
+
 def test_tool_loop_delivers_completed_turns(tmp_path):
     execution = ScriptedExecution([completion("working", [call()]), ExecutionResult(Status.FAILED, 3, "out", "err"), completion("done")])
-    source = AgentContext(turns=[Prompt("work")])
-    native = NativeSerializer().serialize(source, tmp_path)
+    history = [Prompt("earlier"), Answer("prior response"), Prompt("work")]
+    source = AgentContext(persist=PersistContext("base", ["instruction"]), turns=list(history))
     result = AgentResult()
     turns = []
-    assert harness(tmp_path, ["run_command"])._run(execution, native, result, on_turn=turns.append) is Status.SUCCEEDED
-    assert result.status is Status.PENDING and result.turns == result.events == []
+
+    def observe(turn):
+        turns.append(turn)
+        assert source.turns[len(history) + len(turns) - 1] is turn
+
+    assert execution.run(harness(tmp_path, ["run_command"]), source, result=result, on_turn=observe) is Status.SUCCEEDED
+    assert result.status is Status.PENDING and result.turns == result.events == [] and result.subagent_ctxs == {}
     assert [type(turn) for turn in turns] == [Answer, BashToolCall, Answer]
     assert turns[1].status is Status.FAILED and turns[1].exit_code == 3 and turns[1].error is None
     assert (turns[1].stdout, turns[1].stderr) == ("out", "err")
-    assert len(source.turns) == 1
+    assert source.turns == [*history, *turns]
+    assert source.persist.instructions == ["instruction"]
     assert execution.calls[1] == (["false"], {"stdin": ""})
     assert execution.calls[0][0][:2] == [sys.executable, "-I"]
     assert Json.loads(execution.calls[0][1]["stdin"])["reasoning_effort"] == "high"
     feedback = Json.loads(Json.loads(execution.calls[2][1]["stdin"])["messages"][-1]["content"])
     assert feedback == {"status": "failed", "error": None, "returncode": 3, "stdout": "out", "stderr": "err"}
-    _, restored = NativeSerializer().deserialize(AgentContext(), native)
-    assert [type(turn) for turn in restored] == [Prompt, Answer, BashToolCall, Answer]
 
 
 @pytest.mark.parametrize("command", [
@@ -91,14 +138,34 @@ def test_tool_loop_delivers_completed_turns(tmp_path):
 ])
 def test_interrupted_command_leaves_unanswered_calls_out_of_context(tmp_path, command):
     execution = ScriptedExecution([completion(calls=[call("a"), call("b")]), command])
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
+    prompt = Prompt("work")
+    source = AgentContext(turns=[prompt])
     turns = []
-    status = harness(tmp_path, ["run_command"])._run(execution, native, AgentResult(), on_turn=turns.append)
+    status = execution.run(harness(tmp_path, ["run_command"]), source, on_turn=turns.append)
     assert status is command.status
     turn, = turns
     assert turn.call_id == "a" and turn.status is command.status
     assert turn.exit_code == command.returncode and turn.stdout == "partial"
+    assert source.turns == [prompt, turn]
     assert len(execution.calls) == 2
+
+
+def test_command_exception_leaves_only_the_notified_prefix(tmp_path):
+    prompt = Prompt("work")
+    source = AgentContext(turns=[prompt])
+    execution = ScriptedExecution([
+        completion("working", [call("a"), call("b"), call("c")]),
+        ExecutionResult(Status.SUCCEEDED, 0, "completed", ""),
+        RuntimeError("execution failed"),
+    ])
+    turns = []
+    status = execution.run(harness(tmp_path, ["run_command"]), source, on_turn=turns.append)
+    assert status is Status.FAILED
+    answer, tool = turns
+    assert isinstance(answer, Answer) and answer.content == "working"
+    assert isinstance(tool, BashToolCall) and tool.call_id == "a" and tool.stdout == "completed"
+    assert source.turns == [prompt, answer, tool]
+    assert len(execution.calls) == 3
 
 
 def test_multiple_tool_calls_execute_and_replay_as_valid_pairs(tmp_path):
@@ -111,26 +178,19 @@ def test_multiple_tool_calls_execute_and_replay_as_valid_pairs(tmp_path):
         ExecutionResult(Status.SUCCEEDED, 0, "b", ""),
         completion("done"),
     ])
-    native = NativeSerializer().serialize(
-        AgentContext(turns=[Prompt("work")]), tmp_path,
-    )
+    source = AgentContext(turns=[Prompt("work")])
+    product = harness(tmp_path, ["run_command"])
     turns = []
 
-    status = harness(tmp_path, ["run_command"])._run(
-        execution, native, AgentResult(), on_turn=turns.append,
-    )
+    status = execution.run(product, source, on_turn=turns.append)
 
     assert status is Status.SUCCEEDED
     assert [type(turn) for turn in turns] == [
         BashToolCall, BashToolCall, Answer,
     ]
     assert [turn.call_id for turn in turns[:2]] == ["a", "b"]
-    _, (_, *restored) = NativeSerializer().deserialize(AgentContext(), native)
-    assert [turn.call_id for turn in restored[:2]] == ["a", "b"]
-    assert restored[-1].content == "done"
-    replay = NativeSerializer().serialize(
-        AgentContext(turns=[Prompt("work"), *turns]), tmp_path,
-    )
+    assert source.turns[1:] == turns and turns[-1].content == "done"
+    replay = product.serializer.serialize(source, tmp_path)
     assert [message["role"] for message in replay.messages] == [
         "user", "assistant", "tool", "assistant", "tool",
         "assistant",
@@ -143,12 +203,12 @@ def test_multiple_tool_calls_execute_and_replay_as_valid_pairs(tmp_path):
 
 def test_invalid_arguments_preserved_for_feedback(tmp_path):
     execution = ScriptedExecution([completion(calls=[call(arguments="not-json")]), completion("done")])
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
-    turns = []
-    status = harness(tmp_path, ["run_command"])._run(execution, native, AgentResult(), on_turn=turns.append)
+    source = AgentContext(turns=[Prompt("work")])
+    status = execution.run(harness(tmp_path, ["run_command"]), source)
     assert status is Status.SUCCEEDED
-    assert isinstance(turns[0], CustomToolCall) and turns[0].status is Status.FAILED
-    assert turns[0].request == {"_native_raw_arguments": "not-json"}
+    _, tool, _ = source.turns
+    assert isinstance(tool, CustomToolCall) and tool.status is Status.FAILED
+    assert tool.request == {"_native_raw_arguments": "not-json"}
 
 
 @pytest.mark.parametrize("name, status", [("run_command", Status.REJECTED), ("other", Status.UNSUPPORTED)])
@@ -157,11 +217,10 @@ def test_unavailable_tool_feedback_does_not_launch_command(tmp_path, name, statu
     request["function"]["name"] = name
     execution = ScriptedExecution([completion(calls=[request]), completion("done")])
     source = AgentContext(persist=PersistContext(tools=[ToolDesc(name)]), turns=[Prompt("work")])
-    native = NativeSerializer().serialize(source, tmp_path)
-    turns = []
-    outcome = harness(tmp_path)._run(execution, native, AgentResult(), on_turn=turns.append)
-    assert outcome is Status.SUCCEEDED and turns[0].status is status
-    assert isinstance(turns[0], CustomToolCall)
+    outcome = execution.run(harness(tmp_path), source)
+    assert outcome is Status.SUCCEEDED
+    _, tool, _ = source.turns
+    assert isinstance(tool, CustomToolCall) and tool.status is status
     assert len(execution.calls) == 2
     payload = json.loads(execution.calls[0][1]["stdin"])
     assert payload["tools"] == []
@@ -170,16 +229,16 @@ def test_unavailable_tool_feedback_does_not_launch_command(tmp_path, name, statu
 
 def test_worker_failure_is_reported(tmp_path):
     worker = ExecutionResult(Status.SUCCEEDED, 0, json.dumps({"ok": False, "error": "HTTP request failed with status 500"}))
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
-    assert harness(tmp_path)._run(ScriptedExecution([worker]), native, AgentResult()) is Status.FAILED
+    source = AgentContext(turns=[Prompt("work")])
+    assert ScriptedExecution([worker]).run(harness(tmp_path), source) is Status.FAILED
 
 
 @pytest.mark.parametrize("stdout", [b'{"ok": true}', '{"ok": true, "body": {"n": 1e999}}'])
 def test_invalid_worker_output_fails_the_model_turn(tmp_path, stdout):
     worker = SimpleNamespace(status=Status.SUCCEEDED, returncode=0, stdout=stdout)
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
+    source = AgentContext(turns=[Prompt("work")])
     execution = ScriptedExecution([worker])
-    assert harness(tmp_path)._run(execution, native, AgentResult()) is Status.FAILED
+    assert execution.run(harness(tmp_path), source) is Status.FAILED
     assert len(execution.calls) == 1
 
 
@@ -192,32 +251,30 @@ def test_invalid_worker_output_fails_the_model_turn(tmp_path, stdout):
 ])
 def test_worker_execution_failure_returns_terminal_status(tmp_path, status, returncode, error, timeout, status_result):
     worker = ExecutionResult(status, returncode, "raw model response", "secret stderr", error)
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("private payload")]), tmp_path)
+    source = AgentContext(turns=[Prompt("private payload")])
     execution = ScriptedExecution([worker])
-    assert harness(tmp_path, timeout=timeout)._run(execution, native, AgentResult()) is status_result
+    assert execution.run(harness(tmp_path, timeout=timeout), source) is status_result
     assert execution.calls[0][1]["timeout"] == timeout
 
 
-def test_no_callback_keeps_api_format_response_translatable(tmp_path):
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
-    assert harness(tmp_path)._run(ScriptedExecution([completion("done")]), native, AgentResult()) is Status.SUCCEEDED
-    _, (_, answer) = NativeSerializer().deserialize(AgentContext(), native)
-    assert isinstance(answer, Answer) and answer.content == "done"
+def test_no_callback_still_appends_answer_to_caller_context(tmp_path):
+    prompt = Prompt("work")
+    source = AgentContext(turns=[prompt])
+    assert ScriptedExecution([completion("done")]).run(harness(tmp_path), source) is Status.SUCCEEDED
+    original, answer = source.turns
+    assert original is prompt and isinstance(answer, Answer) and answer.content == "done"
 
 
 def test_incomplete_response_retains_generated_turns(tmp_path):
     worker = ExecutionResult(Status.SUCCEEDED, 0, json.dumps({"ok": True, "body": {"choices": [{
         "finish_reason": "length", "message": {"role": "assistant", "content": "partial",
                                                     "reasoning_content": "thinking"}}]}}))
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
+    source = AgentContext(turns=[Prompt("work")])
     turns = []
-    status = harness(tmp_path)._run(ScriptedExecution([worker]), native, AgentResult(), on_turn=turns.append)
+    status = ScriptedExecution([worker]).run(harness(tmp_path), source, on_turn=turns.append)
     assert status is Status.FAILED
     assert [(type(turn), turn.content) for turn in turns] == [(Reasoning, "thinking"), (Answer, "partial")]
-    _, (_, *restored) = NativeSerializer().deserialize(AgentContext(), native)
-    assert [(type(turn), turn.content) for turn in restored] == [
-        (Reasoning, "thinking"), (Answer, "partial"),
-    ]
+    assert source.turns[1:] == turns
 
 
 @pytest.mark.parametrize("finish,calls", [
@@ -234,15 +291,12 @@ def test_protocol_failure_preserves_text_without_executing_tools(tmp_path, finis
     worker = ExecutionResult(Status.SUCCEEDED, 0, json.dumps({"ok": True, "body": {"choices": [
         {"finish_reason": finish, "message": message}]}}))
     execution = ScriptedExecution([worker])
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
+    source = AgentContext(turns=[Prompt("work")])
     turns = []
-    assert harness(tmp_path, ["run_command"])._run(execution, native, AgentResult(), on_turn=turns.append) is Status.FAILED
+    assert execution.run(harness(tmp_path, ["run_command"]), source, on_turn=turns.append) is Status.FAILED
     assert [(type(turn), turn.content) for turn in turns] == [(Reasoning, "thinking"), (Answer, "partial")]
     assert len(execution.calls) == 1
-    _, (_, *restored) = NativeSerializer().deserialize(AgentContext(), native)
-    assert [(type(turn), turn.content) for turn in restored] == [
-        (Reasoning, "thinking"), (Answer, "partial"),
-    ]
+    assert source.turns[1:] == turns
 
 
 @pytest.mark.parametrize("message,expected", [
@@ -256,12 +310,11 @@ def test_protocol_failure_preserves_text_without_executing_tools(tmp_path, finis
 def test_protocol_failure_only_retains_independently_valid_fields(tmp_path, message, expected):
     worker = ExecutionResult(Status.SUCCEEDED, 0, json.dumps({"ok": True, "body": {"choices": [
         {"finish_reason": "stop", "message": message}]}}))
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
+    source = AgentContext(turns=[Prompt("work")])
     turns = []
-    assert harness(tmp_path)._run(ScriptedExecution([worker]), native, AgentResult(), on_turn=turns.append) is Status.FAILED
+    assert ScriptedExecution([worker]).run(harness(tmp_path), source, on_turn=turns.append) is Status.FAILED
     assert [(type(turn), turn.content) for turn in turns] == expected
-    _, (_, *restored) = NativeSerializer().deserialize(AgentContext(), native)
-    assert [(type(turn), turn.content) for turn in restored] == expected
+    assert source.turns[1:] == turns
 
 
 def test_reasoning_alias_and_extra_gateway_fields_succeed_end_to_end(tmp_path):
@@ -278,14 +331,9 @@ def test_reasoning_alias_and_extra_gateway_fields_succeed_end_to_end(tmp_path):
             "reasoning": "gateway reasoning",
         },
     }]}}))
-    native = NativeSerializer().serialize(AgentContext(turns=[Prompt("work")]), tmp_path)
-    turns = []
-    assert harness(tmp_path)._run(ScriptedExecution([worker]), native, AgentResult(), on_turn=turns.append) is Status.SUCCEEDED
-    assert [(type(turn), turn.content) for turn in turns] == [
-        (Reasoning, "gateway reasoning"), (Answer, "final answer"),
-    ]
-    _, (_, *restored) = NativeSerializer().deserialize(AgentContext(), native)
-    assert [(type(turn), turn.content) for turn in restored] == [
+    source = AgentContext(turns=[Prompt("work")])
+    assert ScriptedExecution([worker]).run(harness(tmp_path), source) is Status.SUCCEEDED
+    assert [(type(turn), turn.content) for turn in source.turns[1:]] == [
         (Reasoning, "gateway reasoning"), (Answer, "final answer"),
     ]
 
@@ -299,17 +347,25 @@ def test_agent_owns_prompt_commit_and_main_terminal_status(tmp_path, monkeypatch
     context = AgentContext()
     with Agent(builder) as agent:
         monkeypatch.setattr(agent.exe, "execute", execution.execute)
-        failed = agent.run(context, "timeout")
+        timed_out = Prompt("timeout")
+        failed = agent.run(context, timed_out)
+        assert failed.status is Status.TIMEOUT
         assert failed.events == [(Status.RUNNING, None), (Status.TIMEOUT, None)]
         assert failed.turns == context.turns == []
         prompt = Prompt("work")
         first = agent.run(context, prompt)
         second = agent.run(context, "continue")
     assert first.status is second.status is Status.SUCCEEDED
+    assert failed.turns == []
+    assert len(first.turns) == len(second.turns) == 2 and len(context.turns) == 4
     assert first.turns[0] is context.turns[0] is prompt
     assert first.turns[1] is context.turns[1] and first.turns[1].content == "one"
+    assert second.turns[0] is context.turns[2]
     assert second.turns[1] is context.turns[3] and second.turns[1].content == "two"
     assert first.events == [(Status.RUNNING, None), (Status.UPDATED, None), (Status.SUCCEEDED, None)]
+    first_sent = json.loads(execution.calls[1][1]["stdin"])["messages"]
+    assert first_sent == [{"role": "user", "content": "work"}]
     sent = json.loads(execution.calls[-1][1]["stdin"])["messages"]
-    assert sent == [{"role": "user", "content": "work"}, {"role": "assistant", "content": "one"},
+    assert sent == [{"role": "user", "content": "work"},
+                    {"role": "assistant", "content": "one"},
                     {"role": "user", "content": "continue"}]

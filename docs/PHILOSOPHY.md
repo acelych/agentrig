@@ -66,7 +66,7 @@
 #### 1. 唯一真相，零平行状态（拒绝伪本体）
 一个事实在系统里只能有一份真相源；在别处造出第二份影子状态或缓存，必然引发失步与补丁循环。
 - **运行配置只认 `AgentConfig`**：`Agent`、`Harness`、`Execution` 全部通过同一份 `cfg` 访问配置，连运行期动态环境变量也统一归口 `cfg.env`（`getEnv()` / `setEnv` / `updateEnv` / `unsetEnv`），`Execution` 不持有任何配置状态，谁也不越级私藏 `EnvConfig`、`ProviderConfig` 或 `ModelSpec`。
-- **上下文所见即所得**：用户提交请求与模型给出回答是两个独立事实。Agent 在受理时记录 Prompt，Harness 用同一 `AgentContext` 读入历史、写回已核验的增量。即使没有回答，已发生的提交仍然存在。选择分支、备份或重试属于调用方，框架不为每轮复制整段会话。
+- **上下文所见即所得**：Harness 用同一 `AgentContext` 读入历史、写回已核验的增量。首条有效输出确认本轮交互，输入随之保留。没有输出时不留下孤立的 Prompt；已有推理或工具交互时，即使最终没有回答也保留这段历史。分支、备份或重试由调用方决定。
 - **谁产生事实，谁写入同一记录**：`AgentResult.turns` 只收集本轮已写入历史的对象引用。CLI 服务线程直接累积本轮 `CliToolResult`，`stop` 等线程退出后裁定并交付原对象。结果用同一公共 `Status` 词汇，各对象按自己的完成条件取合法子集；`HarnessState` 只描述设施生命周期。见[统一执行状态](AGENT.md#31a-统一执行状态)。
 - **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理。
 - **临时资源按实例隔离**：`HOME_CACHE`／`cfg.env.home_cache` 可承载加速提示、产品临时材料和 CLI 的 Socket 目录，不参与配置裁决。`HOME_CACHE/clits/` 下每个挂载工具的 Agent 独占一个子目录，回收服务后再删除。沙箱按实例精确授权子目录，不共享根目录的读写权限。

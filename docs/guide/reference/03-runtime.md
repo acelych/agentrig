@@ -28,7 +28,7 @@
 - **执行入口**（`prompt` 均接受 `Prompt`、字符串或 `(content, files[, skills])` 元组）
   - `run(context: AgentContext, prompt) -> AgentResult`：同步阻塞执行，返回最终结果。
   - `arun(context: AgentContext, prompt) -> AgentResult`：启动后台工作，立即返回同一轮结果。它是普通方法，不需要 `await`。
-  - **受理边界**：非阻塞独占 Agent 和 `context.lock`，重叠执行抛出 `RuntimeError`。校验上下文、Prompt 和 ID，受理前拒绝不写历史。受理时记录输入，随后才启动工具和投影。失败或取消保留已写入的输入和输出。发布主终态前释放占用。
+  - **交付边界**：非阻塞独占 Agent 和 `context.lock`，重叠执行抛出 `RuntimeError`。校验上下文、Prompt 和 ID 后临时提供本轮输入。没有有效主会话输出时移除临时输入；一旦有输出，即使失败或取消也保留本轮输入和可信前缀。发布主终态前释放占用。
 - **工作区导出与用量**
   - `copyWorkspace(destination: str | Path) -> Path | None`
     仅当自动创建了临时工作区（`cfg.env.owns_workspace is True` 且 `cfg.env.workspace` 存在）时，将临时工作区复制到 `destination`（保留符号链接）并返回目标 `Path`。运行中或已关闭时调用抛出 `RuntimeError`；目标路径与源工作区重合或互相包含时抛出 `ValueError`；对用户显式提供的工作区发出告警并返回 `None`。
@@ -76,7 +76,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 - **构造方法**：`AgentResult()`，初始状态为 `Status.PENDING`。
 - **实例属性**
   - `status: Status`：合法子集与转换见[统一执行状态](../../AGENT.md#31a-统一执行状态)。
-  - `turns: list[TurnContext]`：本轮追加的主会话记录，以已受理的 `Prompt` 开头。元素与调用方历史里的对象相同。
+  - `turns: list[TurnContext]`：首条有效主会话输出前为空，之后以本轮 `Prompt` 开头。元素与调用方历史里的对象相同。没有输出时 `getTurnsIter()` 在收尾后直接结束。
   - `subagent_ctxs: dict[str, AgentContext]`：按产品会话 ID 直接查找各层已取得的子上下文，包含尚未形成完整委派回执时已核验的记录。
   - `clits: dict[str, CliToolResult]`：只收录本轮已启动工具的结果。它与 `builder.clits` 使用相同的名称，后者保存装配声明。
   - `events: list[tuple[Status, str | None]]`：按发生顺序追加的通知。主会话对应 `None`，子会话对应 `subagent_ctxs` 中的键。

@@ -22,7 +22,7 @@ for turn in ctx.turns:
 
 继续工作仍使用 `agent.run(ctx, prompt)`，或保存后通过 `AgentContext.load(ctx.id)` 恢复。适配器先计算有效历史，再准备材料，因此被摘要替代的旧附件不必继续存在。编辑历史时要保留压缩边界引用；修改已概括的内容不会自动重算摘要。
 
-OpenCode 支持可准确映射边界的文本摘要、保留尾部与连续压缩；无法重建的原生结构会明确拒绝。Native 暂不支持带压缩记录的上下文，返回 `UNSUPPORTED`。`getTurnsIter()` 先交付已受理的 `Prompt`。为区分回答、摘要和内部续跑，OpenCode 要等 export 核验后才交付产品输出。
+OpenCode 支持可准确映射边界的文本摘要、保留尾部与连续压缩；无法重建的原生结构会明确拒绝。Native 暂不支持带压缩记录的上下文，返回 `UNSUPPORTED`。为区分回答、摘要和内部续跑，OpenCode 要等 export 核验出首条有效输出后，`getTurnsIter()` 才开始交付本轮 Prompt 和输出。
 
 ## 上下文的四个输入层次
 
@@ -154,7 +154,7 @@ with Agent(opencode_builder) as oc_agent:
 - **会返回 `UNSUPPORTED` 的情况**：
   - OpenCode 没有独立的 `stdin` 和 `stderr` 字段，因此带有非空 `BashToolCall.input` 或 `stderr` 的记录交给 OpenCode 时会返回 `UNSUPPORTED`。
   - Native 只有 `run_command` 一个工具，因此当历史里出现 `ReadToolCall`、`EditToolCall`、`GrepToolCall` 等其他工具调用或 OpenCode 私有工具记录时，交给 Native 会返回 `UNSUPPORTED`。
-- **拒绝后的安全余地**：因为兼容性检查发生在写入新 `Prompt` 之前，返回 `UNSUPPORTED` 时 `ctx.turns` 一字未改。你可以换回原产品继续做，也可以主动总结或裁剪历史后再切过去。
+- **拒绝后的历史**：若输入投影直接返回 `UNSUPPORTED`，本轮没有输出，收尾后原历史不变。若先交付了有效记录，之后才遇到不支持的结构，则保留本轮 Prompt 和已经核验的输出。需要保留独立起点时可以先 `fork()`。
 
 ---
 

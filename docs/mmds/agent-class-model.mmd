@@ -505,7 +505,7 @@ classDiagram
     Agent *-- Execution : exe
     Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
-    Agent ..> AgentContext : 受理时追加 Prompt
+    Agent ..> AgentContext : 首条有效输出后保留 Prompt
     Agent ..> AgentResult : «create»
     Agent ..> AgentConfigBuilder : 构造参数
     AgentResult --> Status : status／events

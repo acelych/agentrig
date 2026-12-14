@@ -62,7 +62,7 @@ with Agent(AgentConfigBuilder.default()) as agent:
 | 字段 | 含义与读取方式 |
 | --- | --- |
 | `status` | 本轮状态。必要收尾结束、运行占用释放后发布主终态。清理失败时上下文仍可复用，原 Agent 只允许重试关闭。 |
-| `turns` | 本轮写入主上下文的同一批对象，第一条是已受理的 `Prompt`。`getTurnsIter()` 按序交付，收尾后读完剩余记录即结束。后续运行不扩展旧列表，编辑共享对象仍可见。 |
+| `turns` | 本轮保留在主上下文中的同一批对象。首条有效输出到达时先交付 `Prompt`，再交付输出；没有输出时列表为空。`getTurnsIter()` 在收尾后读完剩余记录即结束。后续运行不扩展旧列表，编辑共享对象仍可见。 |
 | `subagent_ctxs` | 本轮取得的所有层级子上下文，以产品 session ID 扁平索引。先登记再发布子会话事件。`getTurnsIter(session_id)` 读取对应上下文的记录；不把子记录加入父历史。 |
 | `clits` | 已启动工具名称到本轮 `CliToolResult` 的字典。`getClitsIter(clits_name)` 读取接受的 JSON 值（包括 null），不重复验证或复制。 |
 | `events` | 追加式 `list[tuple[Status, str 或 None]]`，主会话用 `None`，子会话用对应键。`getEventIter()` 从第一项观察，读到末尾等待，终态也不自动退出。调用方显式 break，有限回看直接遍历 `events`。 |
@@ -90,10 +90,10 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 主会话只有一个写入目标，即调用方传入的 `AgentContext`。每条记录只追加一次：
 
-1. **受理输入。** `Agent` 取得占用并校验上下文、Prompt 与 ID。参数非法、重复 ID 或重入等受理前拒绝不写历史。受理时，将同一个 `Prompt` 追加到 `ctx.turns` 和 `result.turns`，再启动本轮工具和产品投影。它记录用户提交的请求，不证明模型已读。
+1. **准备输入。** `Agent` 取得占用并校验上下文、Prompt 与 ID。受理前拒绝不写历史。受理后在独占的原会话末尾临时放入本轮 `Prompt`，供产品投影和压缩边界引用。此时 `result.turns` 仍为空。
 2. **投影与写回。** `Harness.run` 校验输入，通过 `serialize` 得到产品上下文。`_run(execution, actx, hctx, result, on_turn=None)` 同时接收原会话和产品投影。具体 Harness 装配产品默认指导、工具与技能，核验并选取本轮新增片段，交给 `deserialize(actx, fragment)` 直接合入原会话。不得回写导入的历史或重复追加本轮输入。
-3. **通知观察者。** 产品按写入顺序将已合入的 turn 引用交给 `on_turn`。Agent 只向 `result.turns` 追加这些引用并发布更新。后段损坏时仍通知已写入的可信前缀，随后停止交付。子会话写入各自独立的上下文。
-4. **结束本轮。** `_run` 返回产品 `Status`，`Harness.run` 核验终态。Agent 回收工具并释放占用后发布主终态。受理后即使投影不支持、工具启动失败或取消且没有输出，也保留 Prompt 和已有记录。持久化仍由调用方显式发起。
+3. **交付首条输出。** 产品按写入顺序将已合入的 turn 引用交给 `on_turn`。第一条有效主会话输出使本轮 Prompt 留在历史中。Agent 将同一个 Prompt 和首条输出依次加入 `result.turns` 后再通知读者，随后只交付新增引用。推理、完整工具交互、压缩等均算输出，不要求已有 `Answer`。独立子会话、CLI 提交和状态事件不计作主会话 turn。
+4. **结束本轮。** 没有主会话输出时，Agent 在释放占用前移除本轮临时 Prompt，原历史不变。已有输出时，即使后段损坏、失败或取消，也保留输入和已核验的前缀。`_run` 返回产品 `Status`，`Harness.run` 核验终态；Agent 回收工具并释放占用后发布主终态。持久化仍由调用方显式发起。
 
 `serialize(context, workspace)` 只读输入。`deserialize(actx, hctx) -> tuple[PersistContext | None, list[TurnContext] | None]` 合入给定片段，返回本次提供的常驻内容与新增 turn 引用，缺项为 `None`。没有 persist 不改变原值；提供基础提示词时整体替换，追加指导和声明按序合入，技能按名合入。独立导入完整会话时用空目标。两个方向都不注入默认值，不记消费游标，不对重复提交做历史去重；仍校验身份、顺序及引用。
 

@@ -142,7 +142,7 @@ class AcmeHarnessFactory(HarnessFactory):
 
 1. **只覆写 `_run`，不要覆写公开的 `Harness.run`**。并发锁、状态机切换、`context.validate()`、调用 `serialize()` 以及把 `NotImplementedError` 转为 `UNSUPPORTED` 都由基类统一处理。
 2. **选定一种反序列化节奏并保持一致**。
-   - `actx` 是调用方传入的会话，已经包含本轮 Prompt。`hctx` 是发给产品的投影。逐步取得响应时，每一步只把新片段交给 `deserialize(actx, fragment)`。
+   - `actx` 是调用方传入的会话，末尾暂存了本轮 Prompt。`hctx` 是发给产品的投影。逐步取得响应时，每一步只把新片段交给 `deserialize(actx, fragment)`。输入由 Agent 管理，产品无需再追加或删除它。
    - 对完整导出，Harness 先核验并选取增量，排除导入的历史和已记录的输入。Serializer 不记录消费进度。回调 `on_turn` 只交付已写入的对象引用，不能再向 `actx.turns` 追加。若后段损坏，仍要通知已写入的可信前缀。
 3. **私有临时目录只声明，不自建也不自删**。`getRequiredPaths` 只需返回带 `owned=True` 的 `RequiredPath`，不要在里面偷偷 `mkdir`，也不要在 `Harness.close()` 里自己 `rmtree`。创建、失败回滚与退出清理全部交给 `AgentConfigBuilder.build()` 和 `AgentConfig.close()` 统一负责。
 4. **不要在 `sandbox` 配置期偷跑外部进程**。沙箱模式下，`validate()` 和 `default()` 不应直接启动目标 CLI（`default()` 仍可直接读取宿主机 `os.environ` 中的本机产品配置文件，不消费 `builder.env.env_vals()`）；版本探测等外部命令应放到 `_run` 里经由 `execution.execute(...)` 在隔离边界内执行。

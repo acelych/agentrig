@@ -87,7 +87,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
   - 字段：`cfg: AgentConfig`、`state: HarnessState`、`serializer: HarnessSerializer`。
   - **模板方法 `run(execution: Execution, context: AgentContext, result: AgentResult, on_turn=None) -> Status`**
-    拒绝重入，检查参数、状态和原上下文。由 Agent 调用时，`context` 已含本轮 Prompt。投影不支持时返回 `UNSUPPORTED`，保留输入。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
+    拒绝重入，检查参数、状态和原上下文。由 Agent 调用时，`context` 暂含本轮 Prompt。投影不支持时返回 `UNSUPPORTED`，由 Agent 移除未产生输出的本轮输入。进入 `RUNNING` 后委托 `_run`，检查终态合法性并在结束时恢复 `READY`。
   - **抽象保护方法 `_run(execution: Execution, actx: AgentContext, hctx: HarnessContext, result: AgentResult, on_turn=None) -> Status`**
     `actx` 是传给 `run` 的原会话，`hctx` 是投影。产品核验响应并选择增量，用 `deserialize(actx, fragment)` 写回。按顺序对已写入的记录调用 `on_turn`，包括失败前的可信前缀。回调只将引用交给本轮结果。没有回调时仍须写回。产品返回状态，Agent 在服务收尾、运行锁释放后发布主终态。
   - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
@@ -221,7 +221,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   1. **准备隔离运行目录并导入会话**：在当前 Agent 的缓存目录内创建临时 `run-*` 子目录，生成配置 overlay（含供应商、模型与权限）和导出格式会话文件，通过 `execution.execute(["opencode", "import", ...])` 导入；
   2. **执行与观测缓存**：执行 `opencode run --format json --auto ...`，通过 stdin 传入消息，在 `on_stdout` 中将事件交给 `readEvent(line)` 缓存；NDJSON 无法可靠区分回答、压缩摘要和内部用户消息，因此此时不交付 turn。
   3. **导出核对与终态裁定**：运行结束或取消收尾时调用有界 `export`，核对导入消息和已观测 part，再分类交付普通输出与 `Compaction`。坏记录之前可验证的前缀保留；真实失败优先于不支持，取消后收尾不重启模型会话。临时目录在 `finally` 清理。
-- **交付时机**：Agent 在受理时记录输入 Prompt。OpenCode 在权威 export 核验后才交付产品输出，不能据此观察运行中的实时进度。摘要与内部续跑不进入最终答案。
+- **交付时机**：OpenCode 在权威 export 核验后才交付产品输出，不能据此观察运行中的实时进度。Agent 收到首条有效输出后才交付本轮 Prompt。摘要与内部续跑不进入最终答案。
 
 ### 13. `OpenCodeSerializer`
 

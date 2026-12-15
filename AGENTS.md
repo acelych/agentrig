@@ -2,6 +2,10 @@
 
 开展设计、审查或修改文档／代码前，先阅读 [设计契约](docs/AGENT.md)、[设计哲学与设计模式](docs/PHILOSOPHY.md) 与 [类模型](docs/mmds/agent-class-model.mmd)。`AGENT.md` 定义通用执行包的公开契约与边界，`PHILOSOPHY.md` 阐明软件本体论、五种对象范畴与模式取舍，`docs/mmds/agent-class-model.mmd` 是结构模型基线。
 
+遇到设计冲突或确需人工决定的问题，先用[设计议事厅](docs/work/README.md)的 `list` 和 `show` 查重，再用 `create` 提交具体场景、原因和可选方案。审批由人操作，Agent 不得代批、改写清单或把讨论当作批准。退回（`comment`）后用 `reply` 在原帖补充；拒绝（`deny`）后停止该案。
+
+用 `python docs/work/work.py list --status approved` 查找已通过、待实施的议案。实施前必须从仓库根目录执行 `python docs/work/work.py --json check ID`，仅成功时按返回的选定方案修改；未通过时继续其他独立工作。实施并验证后，Agent 必须执行 `python docs/work/work.py complete ID --report '完成情况'`，写清实际改动、验证结果和验证范围。尚未做完时保留「通过」，不得提前报完成。
+
 ---
 
 ## 一、架构边界与核心原则

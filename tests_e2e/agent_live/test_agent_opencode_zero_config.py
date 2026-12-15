@@ -40,11 +40,11 @@ def test_agent_opencode_zero_config(tmp_path):
     agent = Agent(builder)
     try:
         context = AgentContext()
-        result = runRound(agent, context, "Reply with exactly PONG and nothing else.")
+        result, turns = runRound(agent, context, "Reply with exactly PONG and nothing else.")
 
         assert result.status is Status.SUCCEEDED, (
-            f"status={result.status.name.lower()} turns={describeTurns(result.turns)}"
+            f"status={result.status.name.lower()} turns={describeTurns(turns)}"
         )
-        assert "PONG" in answerText(result)
+        assert "PONG" in answerText(turns)
     finally:
         agent.close()

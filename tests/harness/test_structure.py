@@ -29,7 +29,7 @@ def test_configuration_modules_are_split_by_responsibility():
 @pytest.mark.unit
 def test_abstract_contracts_and_factory_defaults():
     assert isabstract(Harness)
-    assert Harness.__abstractmethods__ == {"_run"}
+    assert Harness.__abstractmethods__ == {"run"}
     assert isabstract(HarnessFactory)
     assert HarnessFactory.__abstractmethods__ == {"validate", "default", "createHarness"}
     assert isabstract(HarnessSerializer)

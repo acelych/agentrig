@@ -18,7 +18,6 @@ from uuid import uuid4
 
 from ...base import Harness, HarnessFactory, RequiredPath
 from ....utils.config import ApiFormat, ModelSpec
-from ....utils.context import AgentContext
 from ....utils.misc import Json, Status
 from .serializer import OpenCodeContext, OpenCodeSerializer
 
@@ -26,7 +25,7 @@ from .serializer import OpenCodeContext, OpenCodeSerializer
 class OpenCodeHarness(Harness):
     """Import a fresh session, run it, and export the resulting history."""
 
-    def _run(self, execution, actx, hctx, result, on_turn=None):
+    def run(self, execution, hctx, emit) -> Status:
         def finalStatus(messages):
             assistants = [item["info"] for item in messages if isinstance(item, dict)
                           and isinstance(item.get("info"), dict) and item["info"].get("role") == "assistant"]
@@ -97,26 +96,13 @@ class OpenCodeHarness(Harness):
                             if "persist" in document:
                                 child_document["persist"] = document["persist"]
                             fragment = OpenCodeContext(child_document, None, None, hctx.workspace)
-                            target = AgentContext()
-                            status = finalStatus(child_messages)
-                            try:
-                                self.serializer.deserialize(target, fragment)
-                            except EOFError:
-                                if status not in (Status.FAILED, Status.CANCELLED):
-                                    status = None
-                            except NotImplementedError:
-                                if status not in (Status.FAILED, Status.CANCELLED):
-                                    status = Status.UNSUPPORTED
-                            except (ValueError, TypeError):
-                                status = Status.FAILED
                         except (ValueError, TypeError):
                             continue
-                        if target.turns:
-                            result.subagent_ctxs[child] = target
-                            result._publish(Status.RUNNING, child)
-                            result._publish(Status.UPDATED, child)
-                            if status is not None:
-                                result._publish(status, child)
+                        try:
+                            emit(fragment, session_id=child)
+                        except (EOFError, NotImplementedError, ValueError, TypeError):
+                            # The base delivers the valid prefix. Call outcomes come from parent receipts.
+                            pass
                         pending.append((child, child_messages, {}))
 
         model = self.cfg.provider.model
@@ -303,19 +289,14 @@ class OpenCodeHarness(Harness):
                              "prefix": hctx.document["messages"][:prefix_size]}
             terminal = finalStatus(messages)
             failed = failed or terminal is Status.FAILED or (terminal is Status.CANCELLED and not cancelled)
-            start = len(actx.turns)
             try:
-                self.serializer.deserialize(actx, hctx)
+                emit(hctx)
             except (ValueError, TypeError):
                 terminal = Status.FAILED
             except EOFError:
                 terminal = Status.CANCELLED if cancelled else Status.FAILED
             except NotImplementedError:
                 terminal = Status.CANCELLED if cancelled else Status.UNSUPPORTED
-            finally:
-                if on_turn is not None:
-                    for index in range(start, len(actx.turns)):
-                        on_turn(actx.turns[index])
             recoverChildren(messages, cleanup)
             if failed:
                 return Status.FAILED

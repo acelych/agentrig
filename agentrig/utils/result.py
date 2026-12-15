@@ -1,63 +1,77 @@
-"""Mutable record shared by all participants in one Agent run."""
+"""Records shared by all participants in one Agent run."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from threading import Condition
 from typing import TYPE_CHECKING
 
+from .context import TurnContext
 from .misc import JsonValue, Status
 
 if TYPE_CHECKING:
     from ..clits import CliToolResult
-    from .context import AgentContext, TurnContext
+    from .context import AgentContext
+
+
+@dataclass(frozen=True, slots=True)
+class AgentEvent:
+    """A session status or the delivery of one original turn."""
+
+    status: Status
+    turn: TurnContext | None = None
+    session_id: str | None = None
+    timestamp: datetime = field(init=False, compare=False, default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, Status):
+            raise TypeError("event status must be a Status member")
+        if self.status is Status.FAILED_CLEANUP:
+            raise ValueError("FAILED_CLEANUP is only valid for CliToolResult")
+        if self.status is Status.UPDATED:
+            if not isinstance(self.turn, TurnContext):
+                raise TypeError("UPDATED requires a TurnContext")
+        elif self.turn is not None:
+            raise ValueError("only UPDATED can carry a turn")
+        if self.session_id is not None and (not isinstance(self.session_id, str) or not self.session_id):
+            raise ValueError("session_id must be a nonempty string or None")
 
 
 class AgentResult:
     def __init__(self):
         self.status = Status.PENDING
-        self.turns: list[TurnContext] = []
         self.subagent_ctxs: dict[str, AgentContext] = {}
         self.clits: dict[str, CliToolResult] = {}
-        self.events: list[tuple[Status, str | None]] = []
+        self.events: list[AgentEvent] = []
         self._condition = Condition()
         self._finished = False
         self._clits_names: set[str] = set()
 
-    def _publish(self, status: Status, session_id: str | None = None) -> None:
+    def _publish(self, status: Status, turn: TurnContext | None = None, session_id: str | None = None) -> None:
         with self._condition:
+            event = AgentEvent(status, turn, session_id)
             if session_id is None:
                 if status is Status.RUNNING:
                     self.status = status
                 elif status not in (Status.PENDING, Status.UPDATED):
                     self.status = status
                     self._finished = True
-            self.events.append((status, session_id))
+            self.events.append(event)
             self._condition.notify_all()
 
-    def getTurnsIter(self, session_id: str | None = None) -> Iterator[TurnContext]:
-        index = event_index = 0
-        while True:
-            with self._condition:
-                while True:
-                    turns = self.turns
-                    if session_id is not None:
-                        context = self.subagent_ctxs.get(session_id)
-                        turns = context.turns if context is not None else ()
-                    if index < len(turns):
-                        turn = turns[index]
-                        index += 1
-                        break
-                    if self._finished:
-                        return
-                    if session_id is not None:
-                        while event_index < len(self.events):
-                            status, source = self.events[event_index]
-                            event_index += 1
-                            if source == session_id and status not in (Status.PENDING, Status.RUNNING, Status.UPDATED):
-                                return
-                    self._condition.wait()
-            yield turn
+    def join(self) -> AgentResult:
+        """Wait for this round to finish and return the same record."""
+        with self._condition:
+            self._condition.wait_for(lambda: self._finished)
+        return self
+
+    def getTurns(self, session_id: str | None = None) -> list[TurnContext]:
+        """Return the turns delivered so far for the selected session."""
+        with self._condition:
+            return [event.turn for event in self.events
+                    if event.session_id == session_id and event.turn is not None]
 
     def getClitsIter(self, clits_name: str) -> Iterator[JsonValue]:
         with self._condition:
@@ -84,11 +98,13 @@ class AgentResult:
 
         return iterate()
 
-    def getEventIter(self) -> Iterator[tuple[Status, str | None]]:
+    def getEventIter(self) -> Iterator[AgentEvent]:
         index = 0
         while True:
             with self._condition:
-                self._condition.wait_for(lambda: index < len(self.events))
+                self._condition.wait_for(lambda: index < len(self.events) or self._finished)
+                if index == len(self.events):
+                    return
                 event = self.events[index]
                 index += 1
             yield event

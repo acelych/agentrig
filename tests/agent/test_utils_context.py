@@ -209,6 +209,8 @@ def test_subagent_document_uses_session_id_and_skill_can_omit_directory():
     delegation = SubagentToolCall("delegate", Status.SUCCEEDED, "worker", "desc", "task")
     document = delegation.toJson()
     assert TurnContext.fromJson(document).session_id is None
+    with pytest.raises(ValueError):
+        TurnContext.fromJson(document | {"requested_session_id": 42})
     document["task_id"] = document.pop("session_id")
     with pytest.raises(ValueError):
         TurnContext.fromJson(document)
@@ -240,7 +242,10 @@ def test_tool_status_requires_terminal_status_member(tmp_path):
     for invalid in (0, False, "succeeded"):
         with pytest.raises(TypeError):
             ReadToolCall("read", invalid, "a", "", False)
-    for invalid in (Status.PENDING, Status.RUNNING, Status.UPDATED, Status.FAILED_CLEANUP):
+    for invalid in (
+        Status.PENDING, Status.RUNNING, Status.UPDATED, Status.FAILED_CLEANUP,
+        Status.FAILED_EARLY_EXIT, Status.FAILED_USAGE, Status.CANCELLED_INTERRUPT,
+    ):
         with pytest.raises(ValueError):
             ReadToolCall("read", invalid, "a", "", False)
 

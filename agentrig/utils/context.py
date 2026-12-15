@@ -447,21 +447,24 @@ class WebFetchToolCall(ToolCall):
                                   "content_type": self.content_type, "truncated": self.truncated}
 
 class SubagentToolCall(ToolCall):
-    def __init__(self, call_id, status, agent_type, description, prompt, output="", session_id=None, error=None, *, id=None):
+    def __init__(self, call_id, status, agent_type, description, prompt, output="", session_id=None, error=None,
+                 *, requested_session_id: str | None = None, id=None):
         super().__init__(call_id, status, error, id=id)
         self.agent_type, self.description, self.prompt = agent_type, description, prompt
+        self.requested_session_id = requested_session_id
         self.output, self.session_id = output, session_id
         self.validate()
 
     def validate(self):
         super().validate()
         if (not all(isinstance(v, str) for v in (self.agent_type, self.description, self.prompt, self.output))
-                or (self.session_id is not None and not isinstance(self.session_id, str))):
+                or any(v is not None and not isinstance(v, str) for v in (self.requested_session_id, self.session_id))):
             raise ValueError("invalid subagent result")
 
     def toJson(self):
         return super().toJson() | {"type": "subagent", "agent_type": self.agent_type, "description": self.description,
-                                  "prompt": self.prompt, "output": self.output, "session_id": self.session_id}
+                                  "prompt": self.prompt, "requested_session_id": self.requested_session_id,
+                                  "output": self.output, "session_id": self.session_id}
 
 
 class SkillToolCall(ToolCall):

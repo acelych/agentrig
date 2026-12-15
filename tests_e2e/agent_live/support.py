@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from agentrig import Answer, BashToolCall, CustomToolCall, Prompt, ToolCall
+from agentrig import AgentEvent, Answer, BashToolCall, CustomToolCall, Prompt, ToolCall
 
 MINIMUM_OPENCODE = "1.19.4"
 ROUND_TIMEOUT = 480
@@ -260,17 +260,18 @@ def runRound(agent, context, message: str):
     finally:
         watchdog.cancel()
         watchdog.join()
+    turns = result.getTurns()
     if cancellation.is_set():
         raise AssertionError(
             f"live round exceeded the {ROUND_TIMEOUT}s test watchdog; "
-            f"status={result.status.name.lower()} turns={describeTurns(result.turns)}"
+            f"status={result.status.name.lower()} turns={describeTurns(turns)}"
         )
     appended = context.turns[before:]
-    assert len(result.turns) == len(appended)
-    assert all(turn is stored for turn, stored in zip(result.turns, appended))
-    assert result.events[-1] == (result.status, None)
+    assert len(turns) == len(appended)
+    assert all(turn is stored for turn, stored in zip(turns, appended))
+    assert result.events[-1] == AgentEvent(result.status)
     assert appended and isinstance(appended[0], Prompt) and appended[0].content == message
-    return result
+    return result, turns
 
 
 def assertPytestToolEvidence(
@@ -299,5 +300,5 @@ def assertPytestToolEvidence(
     )
 
 
-def answerText(result) -> str:
-    return "".join(turn.content for turn in result.turns if isinstance(turn, Answer))
+def answerText(turns) -> str:
+    return "".join(turn.content for turn in turns if isinstance(turn, Answer))

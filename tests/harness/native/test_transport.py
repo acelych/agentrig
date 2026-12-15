@@ -50,15 +50,19 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
     harness = NativeHarnessFactory.createHarness(cfg)
     execution = Execution(cfg)
     try:
-        context = AgentContext(turns=[Prompt("work")])
-        status = harness.run(
-            execution, context, AgentResult(), on_turn=context.turns.append,
-        )
+        prompt = Prompt("work")
+        context = AgentContext(turns=[prompt])
+        result = AgentResult()
+        status = harness(execution, context, result)
         assert status is Status.SUCCEEDED
-        assert requests[0][0:3] == ("/v1/chat/completions", "Bearer secret", "agentrig/0.1.0")
-        assert requests[0][3]["stream"] is False
-        assert requests[0][3]["reasoning_effort"] == "high"
-        assert context.turns[-1].content == "done"
+        (path, authorization, user_agent, payload), = requests
+        assert (path, authorization) == ("/v1/chat/completions", "Bearer secret")
+        assert user_agent.startswith("agentrig/")
+        assert payload["stream"] is False and payload["reasoning_effort"] == "high"
+        assert payload["messages"] == [{"role": "user", "content": "work"}]
+        current, answer = result.getTurns()
+        assert len(context.turns) == 2 and context.turns[0] is current is prompt
+        assert context.turns[1] is answer and answer.content == "done"
     finally:
         harness.close()
         execution.close()
@@ -97,7 +101,7 @@ def test_real_worker_does_not_follow_redirects(tmp_path):
     harness = NativeHarnessFactory.createHarness(cfg)
     execution = Execution(cfg)
     try:
-        status = harness.run(
+        status = harness(
             execution, AgentContext(turns=[Prompt("work")]), AgentResult(),
         )
         assert status is Status.FAILED
@@ -148,9 +152,8 @@ def test_real_worker_forwards_provider_custom_headers(tmp_path):
     harness = NativeHarnessFactory.createHarness(cfg)
     execution = Execution(cfg)
     try:
-        turns = []
-        status = harness.run(execution, AgentContext(turns=[Prompt("work")]), AgentResult(), on_turn=turns.append)
-        assert status is Status.SUCCEEDED and [turn.content for turn in turns] == ["ok"]
+        status = harness(execution, AgentContext(turns=[Prompt("work")]), AgentResult())
+        assert status is Status.SUCCEEDED
         assert requests == [("/v1/chat/completions", "Bearer jwt-secret", "vk-secret", "team-a")]
     finally:
         harness.close()

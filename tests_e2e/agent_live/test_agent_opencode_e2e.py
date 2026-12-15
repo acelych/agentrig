@@ -186,19 +186,19 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
     context = AgentContext()
 
     nonce = f"LIVE-TOKEN-{uuid.uuid4().hex}"
-    result1 = runRound(
+    result1, turns1 = runRound(
         agent, context,
         "Run the tests and report the exact failure. Do not modify files. "
         f"Remember this token for a later message: {nonce}",
     )
     assert result1.status is Status.SUCCEEDED, (
         f"round 1 status={result1.status.name.lower()} "
-        f"turns={describeTurns(result1.turns)}"
+        f"turns={describeTurns(turns1)}"
     )
-    assert answerText(result1).strip(), (
-        f"round 1 produced no text; turns={describeTurns(result1.turns)}"
+    assert answerText(turns1).strip(), (
+        f"round 1 produced no text; turns={describeTurns(turns1)}"
     )
-    assertPytestToolEvidence(result1.turns, "1 failed", "round 1")
+    assertPytestToolEvidence(turns1, "1 failed", "round 1")
     tree1 = treeDigest(project)
     assert treeChanges(initialTree, tree1) == [], (
         f"round 1 changed the project tree: "
@@ -211,21 +211,21 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
         f"round 1 modified calc.py; project={project}"
     )
     assert "left - right" in (project / "calc.py").read_text(encoding="utf-8")
-    result2 = runRound(
+    result2, turns2 = runRound(
         agent, context,
         "Fix the implementation without changing tests, then run tests.",
     )
     assert result2.status is Status.SUCCEEDED, (
         f"round 2 status={result2.status.name.lower()} "
-        f"turns={describeTurns(result2.turns)}"
+        f"turns={describeTurns(turns2)}"
     )
-    assertPytestToolEvidence(result2.turns, "1 passed", "round 2")
+    assertPytestToolEvidence(turns2, "1 passed", "round 2")
     assert sha256(project / "test_calc.py") == initial["test_calc.py"], (
         f"round 2 modified test_calc.py; project={project}"
     )
     assert sha256(project / "calc.py") != initial["calc.py"], (
         f"round 2 did not change calc.py; project={project} "
-        f"turns={describeTurns(result2.turns)}"
+        f"turns={describeTurns(turns2)}"
     )
     tree2 = treeDigest(project)
     assert treeChanges(tree1, tree2) == ["calc.py"], (
@@ -253,15 +253,15 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
     assert loaded.toJson() == context.toJson()
     savedTurns = [turn.toJson() for turn in loaded.turns]
 
-    result3 = runRound(
+    result3, turns3 = runRound(
         agent, loaded,
         "Return only the token I asked you to remember from my first message.",
     )
     assert result3.status is Status.SUCCEEDED, (
         f"round 3 status={result3.status.name.lower()} "
-        f"turns={describeTurns(result3.turns)}"
+        f"turns={describeTurns(turns3)}"
     )
-    reply = answerText(result3)
+    reply = answerText(turns3)
     assert reply.strip() == nonce, (
         f"round 3 did not return the first-message token; "
         f"text={reply!r} expected={nonce!r}"
@@ -274,13 +274,13 @@ def test_agent_opencode_live_project_repair(tmp_path, liveCredentials, monkeypat
     )
 
     assert [turn.toJson() for turn in loaded.turns] == [
-        turn.toJson() for turn in result1.turns + result2.turns + result3.turns
+        turn.toJson() for turn in turns1 + turns2 + turns3
     ]
-    for index, result in enumerate((result1, result2, result3), 1):
-        assert isinstance(result.turns[0], Prompt)
-        assert any(isinstance(turn, Answer) for turn in result.turns), f"round {index} has no answer"
-    assert any(isinstance(turn, ToolCall) for turn in result1.turns)
-    assert any(isinstance(turn, ToolCall) for turn in result2.turns)
+    for index, turns in enumerate((turns1, turns2, turns3), 1):
+        assert isinstance(turns[0], Prompt)
+        assert any(isinstance(turn, Answer) for turn in turns), f"round {index} has no answer"
+    assert any(isinstance(turn, ToolCall) for turn in turns1)
+    assert any(isinstance(turn, ToolCall) for turn in turns2)
 
     assert snapshotHome(adapterHome) == homeBefore, (
         "the live run changed ~/.agents/agentrig"

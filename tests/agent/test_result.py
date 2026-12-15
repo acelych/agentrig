@@ -1,62 +1,60 @@
-"""Public status values and event-reader behavior at a round boundary."""
+"""Public status codes and event value contracts."""
 
-from contextlib import closing
-from itertools import islice
-from queue import Queue
-from threading import Event, Thread
+from datetime import UTC, datetime
 
 import pytest
 
-from agentrig import AgentResult, Status
+from agentrig import AgentEvent, Answer, Status
 
 pytestmark = pytest.mark.unit
 
 
-def test_cleanup_failure_has_a_distinct_code_in_the_failure_segment():
-    assert Status(101) is Status.FAILED_CLEANUP
-    assert Status.FAILED_CLEANUP is not Status.FAILED
-    assert Status.FAILED_CLEANUP.base() is Status.FAILED
-    assert Status.FAILED.base() is Status.FAILED
-    assert Status.CANCELLED.base() is Status.CANCELLED
-    assert Status.SUCCEEDED.base() is Status.SUCCEEDED
+@pytest.mark.parametrize("code, status, base", [
+    (101, Status.FAILED_CLEANUP, Status.FAILED),
+    (102, Status.FAILED_EARLY_EXIT, Status.FAILED),
+    (103, Status.FAILED_USAGE, Status.FAILED),
+    (201, Status.CANCELLED_INTERRUPT, Status.CANCELLED),
+    (0, Status.SUCCEEDED, Status.SUCCEEDED),
+])
+def test_status_codes_and_base_categories(code, status, base):
+    assert Status(code) is status
+    assert status.base() is base
+    assert base.base() is base
 
 
-def test_event_readers_replay_and_remain_open_at_main_terminal():
-    result = AgentResult()
-    assert result.status is Status.PENDING
-    result._publish(Status.RUNNING)
-    result._publish(Status.FAILED)
-    history = [(Status.RUNNING, None), (Status.FAILED, None)]
-    assert result.status is Status.FAILED
+def test_agent_event_automatically_records_utc_timestamp():
+    before = datetime.now(UTC)
+    event = AgentEvent(Status.RUNNING)
+    after = datetime.now(UTC)
 
-    caught_up, observed = Event(), Queue()
+    assert isinstance(event.timestamp, datetime)
+    assert event.timestamp.tzinfo is UTC
+    assert before <= event.timestamp <= after
+    assert event == AgentEvent(Status.RUNNING)
+    with pytest.raises(TypeError):
+        AgentEvent(Status.RUNNING, timestamp=before)
+    with pytest.raises(TypeError):
+        AgentEvent(Status.RUNNING, None, None, before)
 
-    def observe():
-        with closing(result.getEventIter()) as reader:
-            observed.put(list(islice(reader, 2)))
-            caught_up.set()
-            observed.put(next(reader, None))
 
-    observer = Thread(target=observe, daemon=True)
-    observer.start()
-    try:
-        assert caught_up.wait(3)
-        observer.join(0.1)
-        assert observer.is_alive()
-    finally:
-        # Release the caught-up reader through the existing producer seam.
-        result._publish(Status.UPDATED, "child")
-        observer.join(3)
-    assert not observer.is_alive()
-    assert observed.get_nowait() == history
-    assert observed.get_nowait() == (Status.UPDATED, "child")
+def test_agent_event_cannot_be_rebound():
+    event = AgentEvent(Status.UPDATED, Answer("original"), "child")
+    for field, value in (
+        ("status", Status.FAILED), ("turn", Answer("replacement")), ("session_id", None), ("timestamp", None),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(event, field, value)
 
-    def replay():
-        with closing(result.getEventIter()) as reader:
-            observed.put(list(islice(reader, 3)))
 
-    reader = Thread(target=replay, daemon=True)
-    reader.start()
-    reader.join(3)
-    assert not reader.is_alive()
-    assert observed.get_nowait() == [*history, (Status.UPDATED, "child")]
+@pytest.mark.parametrize("args, error", [
+    ((0,), TypeError),
+    ((Status.FAILED_CLEANUP,), ValueError),
+    ((Status.UPDATED,), TypeError),
+    ((Status.UPDATED, "not a turn"), TypeError),
+    ((Status.SUCCEEDED, Answer("unexpected turn")), ValueError),
+    ((Status.RUNNING, None, ""), ValueError),
+    ((Status.RUNNING, None, 1), ValueError),
+])
+def test_agent_event_rejects_invalid_fields(args, error):
+    with pytest.raises(error):
+        AgentEvent(*args)

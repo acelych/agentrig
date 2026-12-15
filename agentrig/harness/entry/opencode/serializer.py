@@ -146,9 +146,11 @@ class OpenCodeSerializer(HarnessSerializer):
         elif isinstance(turn, SubagentToolCall):
             tool = "task"
             request = {"subagent_type": turn.agent_type, "description": turn.description, "prompt": turn.prompt}
+            if turn.requested_session_id is not None:
+                request["task_id"] = turn.requested_session_id
             output, title = turn.output, turn.description
             metadata = {} if turn.session_id is None else {"sessionId": turn.session_id}
-            empty_result = not turn.output and turn.session_id is None
+            empty_result = not output
         elif isinstance(turn, SkillToolCall):
             tool = "skill"
             request = {"name": turn.name}
@@ -214,9 +216,11 @@ class OpenCodeSerializer(HarnessSerializer):
         if turn.status is Status.FAILED:
             if turn.error is None or not empty_result:
                 raise NotImplementedError("OpenCode cannot replay this failed tool call losslessly")
-            return tool, {"status": "error", "input": request,
-                          "error": turn.error,
-                          "time": {"start": now, "end": now}}
+            state = {"status": "error", "input": request, "error": turn.error,
+                     "time": {"start": now, "end": now}}
+            if tool == "task" and metadata:
+                state["metadata"] = metadata
+            return tool, state
         raise NotImplementedError("OpenCode cannot replay this tool status losslessly")
 
     @classmethod
@@ -336,15 +340,18 @@ class OpenCodeSerializer(HarnessSerializer):
                                     and title.endswith(")") else None)
                     return WebFetchToolCall(call_id, status, request["url"], request.get("format"),
                                             output, content_type, metadata.get("truncated", False), error)
-                if value["tool"] == "task" and set(request) == {"subagent_type", "description", "prompt"}:
-                    if (not isinstance(metadata, dict)
+                if value["tool"] == "task":
+                    if (set(request) - {"subagent_type", "description", "prompt", "task_id"}
+                            or ("task_id" in request and not isinstance(request["task_id"], str))
+                            or not isinstance(metadata, dict)
                             or set(metadata) - {"parentSessionId", "sessionId", "model", "truncated"}):
                         return None
                     truncated = metadata.get("truncated", False)
                     if type(truncated) is not bool or truncated:
                         return None
                     return SubagentToolCall(call_id, status, request["subagent_type"], request["description"],
-                                            request["prompt"], output, metadata.get("sessionId"), error)
+                                            request["prompt"], output, metadata.get("sessionId"), error,
+                                            requested_session_id=request.get("task_id"))
                 if value["tool"] == "skill" and set(request) == {"name"}:
                     if (not isinstance(metadata, dict) or metadata.get("name", request["name"]) != request["name"]
                             or not isinstance(metadata.get("dir", ""), str)
@@ -451,11 +458,22 @@ class OpenCodeSerializer(HarnessSerializer):
         if (allowed_metadata is None or (metadata is not None and (
                 not isinstance(metadata, dict) or set(metadata) - allowed_metadata))):
             return None
+        if part["tool"] == "task" and isinstance(metadata, dict):
+            parent = part.get("sessionID")
+            if metadata.get("parentSessionId", parent) != parent:
+                return None
         if status is not Status.SUCCEEDED and state.get("output") not in (None, ""):
             return None
         if status is not Status.SUCCEEDED and isinstance(metadata, dict):
             if part["tool"] in {"write", "glob", "webfetch", "task", "read", "grep"} and metadata.get("truncated") is True:
                 return None
+            if part["tool"] == "task" and metadata.get("sessionId") is not None:
+                # A standard failed task carries the child ID, but cannot replay extra values.
+                timing = state.get("time", {})
+                if (set(metadata) - {"sessionId", "parentSessionId", "truncated"}
+                        or {"title", "raw"} & state.keys()
+                        or not isinstance(timing, dict) or set(timing) - {"start", "end"}):
+                    return None
             if part["tool"] == "grep" and metadata.get("matches") not in (None, 0):
                 return None
             if part["tool"] == "bash" and (metadata.get("output") not in (None, "")
@@ -675,6 +693,9 @@ class OpenCodeSerializer(HarnessSerializer):
             ):
                 raise ValueError("OpenCode export disagrees with an observed part")
             if part.get("type") == "tool":
+                if (not isinstance(part.get("tool"), str) or not part["tool"]
+                        or not isinstance(part.get("callID"), str) or not part["callID"]):
+                    raise ValueError("Invalid OpenCode tool identity")
                 state = part.get("state")
                 if not isinstance(state, dict) or not isinstance(state.get("time", {}), dict):
                     raise ValueError("Invalid OpenCode export tool state")
@@ -696,12 +717,6 @@ class OpenCodeSerializer(HarnessSerializer):
                             raise EOFError("OpenCode text part is unfinished")
                         if type(timing["end"]) is not int:
                             raise ValueError("Invalid OpenCode part end time")
-                    if kind == "tool":
-                        state = part.get("state")
-                        if not isinstance(state, dict):
-                            raise ValueError("Invalid OpenCode tool state")
-                        if state.get("status") in ("pending", "running"):
-                            raise EOFError("OpenCode tool part is unfinished")
                     if not isinstance(kind, str):
                         raise ValueError("Invalid OpenCode part")
                     if kind in ("text", "reasoning"):
@@ -710,14 +725,17 @@ class OpenCodeSerializer(HarnessSerializer):
                         turn = (Answer(part["text"]) if kind == "text"
                                 else Reasoning(ReasoningState.FULL, part["text"]))
                     elif kind == "tool":
-                        if (not isinstance(state.get("input"), dict)
-                                or not isinstance(part.get("tool"), str) or not part["tool"]
-                                or not isinstance(part.get("callID"), str) or not part["callID"]):
-                            raise ValueError("Invalid OpenCode tool part")
+                        state = part["state"]
                         wire_status = state.get("status")
+                        if wire_status in ("pending", "running"):
+                            raise EOFError("OpenCode tool part is unfinished")
+                        if not isinstance(state.get("input"), dict):
+                            raise ValueError("Invalid OpenCode tool part")
                         status = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
                         if status is None:
                             raise ValueError("Invalid OpenCode tool state")
+                        if status is Status.SUCCEEDED and not isinstance(state.get("output"), str):
+                            raise ValueError("Invalid OpenCode tool output")
                         error = state.get("error") if status is Status.FAILED else None
                         if status is Status.FAILED and (not isinstance(error, str) or not error):
                             raise ValueError("Invalid OpenCode tool error")

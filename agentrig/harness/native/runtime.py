@@ -150,7 +150,7 @@ class NativeHarness(Harness):
         definition["function"]["description"] = description
         return [definition]
 
-    def _run(self, execution, actx, hctx, result, on_turn=None) -> Status:
+    def run(self, execution, hctx, emit) -> Status:
         if not isinstance(hctx, NativeContext):
             raise TypeError("NativeHarness requires NativeContext")
         model = self.cfg.provider.model
@@ -160,100 +160,97 @@ class NativeHarness(Harness):
         allowed = tuple(options.get("allowedTools", ()))
         tools = self.definitions(allowed)
 
-        def emit(messages):
-            _, turns = self.serializer.deserialize(actx, NativeContext(messages))
-            if on_turn is not None and turns is not None:
-                for turn in turns:
-                    on_turn(turn)
+        while True:
+            payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
+                       "apiKey": provider.api_key, "model": model.name,
+                       "messages": [{key: value for key, value in message.items() if key != "_turn_ids"}
+                                    for message in hctx.messages],
+                       "tools": tools, "requestTimeout": timeout}
+            if provider.headers:
+                payload["headers"] = dict(provider.headers)
+            if model.effort is not None:
+                payload["reasoning_effort"] = model.effort
+            process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],
+                                        stdin=json.dumps(payload, ensure_ascii=False), timeout=timeout)
+            if process.status is not Status.SUCCEEDED:
+                return process.status
+            try:
+                if not isinstance(process.stdout, str):
+                    raise ValueError("invalid worker response")
+                response = Json.loads(process.stdout)
+                if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+                    raise ValueError("invalid worker response")
+                if not response["ok"]:
+                    worker_error = response.get("error")
+                    if not isinstance(worker_error, str) or not worker_error:
+                        raise ValueError("invalid worker error")
+                    return Status.FAILED
+                body = response.get("body")
+                if isinstance(body, str):
+                    body = Json.loads(body)
+                elif not isinstance(body, dict):
+                    raise ValueError("invalid worker body")
+            except (ValueError, RuntimeError):
+                return Status.FAILED
+            try:
+                reply = self.serializer.parseCompletion(body)
+            except ValueError:
+                message = self.serializer.partialAssistantMessage(body)
+                if message is not None:
+                    emit(NativeContext([message]))
+                return Status.FAILED
+            calls = reply["tool_calls"]
+            assistant = {"role": "assistant", "content": reply["content"] or None}
+            if reply["reasoning"] is not None:
+                assistant["reasoning_content"] = reply["reasoning"]
+            if not calls:
+                emit(NativeContext([assistant]))
+                return Status.SUCCEEDED
 
-        try:
-            while True:
-                payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
-                           "apiKey": provider.api_key, "model": model.name,
-                           "messages": [{key: value for key, value in message.items() if key != "_turn_ids"}
-                                         for message in hctx.messages],
-                           "tools": tools, "requestTimeout": timeout}
-                if provider.headers:
-                    payload["headers"] = dict(provider.headers)
-                if model.effort is not None:
-                    payload["reasoning_effort"] = model.effort
-                process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],
-                                            stdin=json.dumps(payload, ensure_ascii=False), timeout=timeout)
-                if process.status is not Status.SUCCEEDED:
-                    return process.status
-                try:
-                    if not isinstance(process.stdout, str):
-                        raise ValueError("invalid worker response")
-                    response = Json.loads(process.stdout)
-                    if not isinstance(response, dict) or type(response.get("ok")) is not bool:
-                        raise ValueError("invalid worker response")
-                    if not response["ok"]:
-                        worker_error = response.get("error")
-                        if not isinstance(worker_error, str) or not worker_error:
-                            raise ValueError("invalid worker error")
-                        return Status.FAILED
-                    body = response.get("body")
-                    if isinstance(body, str):
-                        body = Json.loads(body)
-                    elif not isinstance(body, dict):
-                        raise ValueError("invalid worker body")
-                except (ValueError, RuntimeError):
-                    return Status.FAILED
-                try:
-                    reply = self.serializer.parseCompletion(body)
-                except ValueError:
-                    message = self.serializer.partialAssistantMessage(body)
-                    if message is not None:
-                        emit([message])
-                    return Status.FAILED
-                calls = reply["tool_calls"]
-                assistant = {"role": "assistant", "content": reply["content"] or None}
-                if calls:
-                    assistant["tool_calls"] = [{"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}} for call in calls]
-                if reply["reasoning"] is not None:
-                    assistant["reasoning_content"] = reply["reasoning"]
-                hctx.messages.append(assistant)
-                # Text is independently verifiable. Deliver each tool request only with its reply.
-                if assistant["content"] is not None or "reasoning_content" in assistant:
-                    emit([{key: value for key, value in assistant.items() if key != "tool_calls"}])
-                if not calls:
-                    return Status.SUCCEEDED
-                for call, wire_call in zip(calls, assistant["tool_calls"]):
-                    fatal_status = None
-                    if call["name"] not in self.KNOWN_TOOLS:
-                        status, error = Status.UNSUPPORTED, "unknown tool"
-                        response = {}
-                    elif call["name"] not in allowed:
-                        status, error = Status.REJECTED, "tool is not allowed"
+            wire_calls = [
+                {"id": call["id"], "type": "function",
+                 "function": {"name": call["name"], "arguments": call["arguments"]}}
+                for call in calls
+            ]
+            hctx.messages.append({**assistant, "tool_calls": wire_calls})
+            # Text is independently verifiable. Deliver each tool request only with its reply.
+            if assistant["content"] is not None or "reasoning_content" in assistant:
+                emit(NativeContext([assistant]))
+            for call, wire_call in zip(calls, wire_calls):
+                fatal_status = None
+                if call["name"] not in self.KNOWN_TOOLS:
+                    status, error = Status.UNSUPPORTED, "unknown tool"
+                    response = {}
+                elif call["name"] not in allowed:
+                    status, error = Status.REJECTED, "tool is not allowed"
+                    response = {}
+                else:
+                    try:
+                        values = self.serializer.validateRunCommand(call["arguments"])
+                    except ValueError as exc:
+                        status, error = Status.FAILED, f"invalid arguments: {exc}"
                         response = {}
                     else:
-                        try:
-                            values = self.serializer.validateRunCommand(call["arguments"])
-                        except ValueError as exc:
-                            status, error = Status.FAILED, f"invalid arguments: {exc}"
-                            response = {}
-                        else:
-                            command = execution.execute(values["argv"], stdin=values["input"])
-                            status, error = command.status, None
-                            response = {"returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
-                            if status.base() is Status.CANCELLED:
-                                error = "command cancelled"
-                            elif status.base() is Status.REJECTED:
-                                error = "command rejected by execution policy"
-                            elif status.base() is Status.TIMEOUT:
-                                fatal_status, error = status, "command timed out"
-                            elif status.base() is Status.FAILED and command.error is not None:
-                                fatal_status, error = status, "command infrastructure failed"
-                    if status is not Status.SUCCEEDED:
-                        response.update(status=status.name.lower(), error=error)
-                    message = {"role": "tool", "tool_call_id": call["id"],
-                               "content": json.dumps(response, ensure_ascii=False)}
-                    hctx.messages.append(message)
-                    emit([{"role": "assistant", "content": None,
-                           "tool_calls": [wire_call]}, message])
-                    if status.base() is Status.CANCELLED:
-                        return status
-                    if fatal_status is not None:
-                        return fatal_status
-        except KeyboardInterrupt:
-            return Status.CANCELLED
+                        command = execution.execute(values["argv"], stdin=values["input"])
+                        status, error = command.status, None
+                        response = {"returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
+                        if status.base() is Status.CANCELLED:
+                            error = "command cancelled"
+                        elif status.base() is Status.REJECTED:
+                            error = "command rejected by execution policy"
+                        elif status.base() is Status.TIMEOUT:
+                            fatal_status, error = status, "command timed out"
+                        elif status.base() is Status.FAILED and command.error is not None:
+                            fatal_status, error = status, "command infrastructure failed"
+                if status is not Status.SUCCEEDED:
+                    response.update(status=status.name.lower(), error=error)
+                message = {"role": "tool", "tool_call_id": call["id"],
+                           "content": json.dumps(response, ensure_ascii=False)}
+                hctx.messages.append(message)
+                emit(NativeContext([
+                    {"role": "assistant", "content": None, "tool_calls": [wire_call]}, message,
+                ]))
+                if status.base() is Status.CANCELLED:
+                    return status
+                if fatal_status is not None:
+                    return fatal_status

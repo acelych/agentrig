@@ -107,7 +107,7 @@ def test_context_file_preserves_materials_declarations_and_tool_results(tmp_path
         turns=[Prompt("look up a key", skills=["lookup"]),
                SkillToolCall("load", Status.SUCCEEDED, "lookup", "loaded body", directory=material),
                SubagentToolCall("delegate", Status.SUCCEEDED, "worker", "lookup", "find key", "found key",
-                                session_id="child-session")],
+                                 session_id="child-session", requested_session_id="previous-session")],
     )
     context.save(tmp_path)
 
@@ -140,6 +140,7 @@ def test_context_file_preserves_materials_declarations_and_tool_results(tmp_path
         "load", Status.SUCCEEDED, "lookup", Path(material), "loaded body",
     )
     assert isinstance(delegation, SubagentToolCall)
+    assert delegation.requested_session_id == "previous-session"
     assert (delegation.call_id, delegation.session_id, delegation.prompt, delegation.output) == (
         "delegate", "child-session", "find key", "found key",
     )

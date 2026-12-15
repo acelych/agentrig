@@ -1,15 +1,14 @@
 """Background launch, cancellation, and process cleanup."""
 
-from contextlib import closing
 import os
 from queue import Queue
 import signal
 import sys
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 
 import pytest
 
-from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Prompt, Status
+from agentrig import Agent, AgentConfigBuilder, AgentContext, AgentResult, Answer, Prompt, Status
 import agentrig.agent as agent_module
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer
 import agentrig.harness as products
@@ -19,8 +18,9 @@ pytestmark = pytest.mark.integration
 
 
 class ProcessContext(HarnessContext):
-    def __init__(self, prompt):
+    def __init__(self, prompt=None, *, turns=()):
         self.prompt = prompt
+        self.turns = list(turns)
 
 
 class ProcessSerializer(HarnessSerializer):
@@ -28,7 +28,8 @@ class ProcessSerializer(HarnessSerializer):
         return ProcessContext(context.turns[-1].content)
 
     def deserialize(self, target, source):
-        return None, None
+        target.turns.extend(source.turns)
+        return None, source.turns or None
 
     def tokenUsage(self, context, unit):
         return None
@@ -43,12 +44,9 @@ class ProcessHarness(Harness):
         self.pid = None
         self.outcome = None
 
-    def _run(self, execution, actx, hctx, result, on_turn=None):
+    def run(self, execution, hctx, emit):
         def deliver(content):
-            turn = Answer(content)
-            actx.turns.append(turn)
-            on_turn(turn)
-            return turn
+            emit(ProcessContext(turns=[Answer(content)]))
 
         if hctx.prompt == "retry":
             self.outcome = execution.execute([sys.executable, "-c", "print(42)"], timeout=5)
@@ -62,16 +60,14 @@ class ProcessHarness(Harness):
 
         def output(line):
             self.pid = int(line)
-            turn = deliver("ready")
+            deliver("ready")
             self.ready.set()
-            if hctx.prompt == "duplicate":
-                on_turn(turn)
 
         self.outcome = execution.execute([sys.executable, "-u", "-c", script], timeout=10, on_stdout=output)
         self.draining.set()
-        assert self.release.wait(5)
-        if hctx.prompt != "duplicate":
-            deliver("drained")
+        if not self.release.wait(5):
+            return Status.TIMEOUT
+        deliver("drained")
         return self.outcome.status
 
 
@@ -110,13 +106,14 @@ def test_cancellation_before_worker_runs_allows_retrying_same_prompt(process_bui
         with monkeypatch.context() as fault:
             fault.setattr(agent_module, "Thread", CancelBeforeStart)
             result = agent.arun(context, prompt)
-            assert list(result.getTurnsIter()) == []
+            result.join()
         assert context.turns == [prior]
         assert result.status is Status.CANCELLED
-        assert result.events == [(Status.CANCELLED, None)]
+        terminal, = result.events
+        assert terminal.status is Status.CANCELLED and terminal.turn is None and terminal.session_id is None
         retry = agent.run(context, prompt)
         assert retry.status is Status.SUCCEEDED
-        assert retry.turns[0] is context.turns[1] is prompt
+        assert context.turns[1] is prompt
 
 
 @pytest.mark.parametrize("interrupted", [False, True], ids=["start-fails", "start-interrupted"])
@@ -151,13 +148,13 @@ def test_failed_thread_start_discards_temporary_prompt_and_releases_locks(proces
             else:
                 result = agent.arun(context, prompt)
                 assert result.status is Status.FAILED
-                assert result.events == [(Status.FAILED, None)]
-                assert list(result.getTurnsIter()) == []
+                terminal, = result.events
+                assert terminal.status is Status.FAILED and terminal.turn is None and terminal.session_id is None
         assert context.turns == [prior]
         assert commands.empty()
         retry = agent.run(context, prompt)
         assert retry.status is Status.SUCCEEDED
-        assert retry.turns[0] is context.turns[1] is prompt
+        assert context.turns[1] is prompt
 
 
 def test_execution_callback_cannot_deadlock_concurrent_agent_close(process_builder):
@@ -168,7 +165,8 @@ def test_execution_callback_cannot_deadlock_concurrent_agent_close(process_build
 
     def on_output(_):
         callback_entered.set()
-        assert allow_callback_close.wait(5)
+        if not allow_callback_close.wait(5):
+            return
         try:
             agent.close()
         except Exception as error:
@@ -210,8 +208,7 @@ def test_execution_callback_cannot_deadlock_concurrent_agent_close(process_build
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
-@pytest.mark.parametrize("scenario, expected", [("cancel", Status.CANCELLED), ("duplicate", Status.FAILED)])
-def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_builder, monkeypatch, scenario, expected):
+def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_builder, monkeypatch):
     harnesses = Queue()
 
     def create_harness(config):
@@ -223,22 +220,18 @@ def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_
     context = AgentContext()
     with Agent(process_builder) as agent:
         harness = harnesses.get_nowait()
-        result = agent.arun(context, scenario)
+        result = agent.arun(context, "cancel")
         try:
             assert harness.ready.wait(5)
-            with closing(result.getTurnsIter()) as reader:
-                assert isinstance(next(reader), Prompt)
-                assert next(reader).content == "ready"
-            if scenario == "cancel":
-                os.kill(harness.pid, 0)
-                assert result.status is Status.RUNNING
-                agent.cancel()
+            os.kill(harness.pid, 0)
+            assert result.status is Status.RUNNING
+            agent.cancel()
             assert harness.draining.wait(5)
             assert harness.outcome.status is Status.CANCELLED
             assert harness.outcome.returncode == -signal.SIGKILL
             with pytest.raises(ProcessLookupError):
                 os.kill(harness.pid, 0)
-            assert all(status in (Status.RUNNING, Status.UPDATED) for status, _ in result.events)
+            assert result.status is Status.RUNNING
             with pytest.raises(RuntimeError):
                 agent.close()
             with pytest.raises(RuntimeError):
@@ -247,14 +240,138 @@ def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_
             harness.release.set()
             if not harness.draining.is_set():
                 agent.cancel()
-            turns = list(result.getTurnsIter())
+            result.join()
 
-        assert result.status is expected
-        assert result.events[-1] == (expected, None)
-        assert [turn.content for turn in turns] == [scenario, "ready", *(["drained"] if scenario == "cancel" else [])]
-        assert len(turns) == len(context.turns)
-        assert all(turn is saved for turn, saved in zip(turns, context.turns))
+        assert result.status is Status.CANCELLED
+        assert [turn.content for turn in context.turns] == ["cancel", "ready", "drained"]
 
         retry = agent.run(context, "retry")
         assert retry.status is Status.SUCCEEDED
-        assert [turn.content for turn in retry.getTurnsIter()] == ["retry", "42"]
+        assert context.turns[-1].content == "42"
+
+
+@pytest.mark.parametrize("fault_at", ["before-cancel", "after-cancel", "during-cleanup-wait"])
+def test_sync_wait_interrupt_cancels_round_and_waits_for_cleanup(process_builder, monkeypatch, fault_at):
+    entered = Event()
+    join = AgentResult.join
+    interrupt = KeyboardInterrupt()
+    waiting_on = []
+    fault_delivered = False
+
+    def product_run(self, execution, hctx, emit):
+        entered.set()
+        if not execution.waitForCancellation(timeout=5):
+            return Status.TIMEOUT
+        emit(ProcessContext(turns=[Answer("cleanup finished")]))
+        return Status.CANCELLED
+
+    def interrupt_wait(result):
+        nonlocal fault_delivered
+        if not waiting_on:
+            assert entered.wait(3)
+            waiting_on.append(result)
+            raise interrupt
+        if fault_at == "during-cleanup-wait" and not fault_delivered:
+            fault_delivered = True
+            raise KeyboardInterrupt
+        return join(result)
+
+    context, prompt = AgentContext(), Prompt("work")
+    with Agent(process_builder) as agent:
+        cancel = agent.exe.cancel
+
+        def interrupt_cancel():
+            nonlocal fault_delivered
+            if fault_at != "during-cleanup-wait" and not fault_delivered:
+                fault_delivered = True
+                if fault_at == "before-cancel":
+                    raise KeyboardInterrupt
+                cancel()
+                raise OSError
+            cancel()
+
+        with monkeypatch.context() as fault:
+            fault.setattr(ProcessHarness, "run", product_run)
+            fault.setattr(AgentResult, "join", interrupt_wait)
+            fault.setattr(agent.exe, "cancel", interrupt_cancel)
+            with pytest.raises(KeyboardInterrupt) as error:
+                agent.run(context, prompt)
+        [result] = waiting_on
+        assert fault_delivered
+        assert error.value is interrupt
+        assert result.status is Status.CANCELLED
+        assert context.turns[0] is prompt
+        assert context.turns[-1].content == "cleanup finished"
+        assert agent.run(context, "retry").status is Status.SUCCEEDED
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+def test_interrupting_join_does_not_cancel_the_round(process_builder, monkeypatch):
+    entered, release = Event(), Event()
+
+    def product_run(self, execution, hctx, emit):
+        entered.set()
+        if not release.wait(5):
+            return Status.TIMEOUT
+        emit(ProcessContext(turns=[Answer("done")]))
+        return Status.SUCCEEDED
+
+    monkeypatch.setattr(ProcessHarness, "run", product_run)
+    with Agent(process_builder) as agent:
+        context = AgentContext()
+        result = agent.arun(context, "work")
+        sender = Timer(0.05, os.kill, args=(os.getpid(), signal.SIGINT))
+        try:
+            assert entered.wait(3)
+            with pytest.raises(KeyboardInterrupt):
+                sender.start()
+                result.join()
+            assert result.status is Status.RUNNING
+        finally:
+            sender.cancel()
+            if sender.ident is not None:
+                sender.join()
+            release.set()
+            result.join()
+        assert result.status is Status.SUCCEEDED
+        assert [turn.content for turn in context.turns] == ["work", "done"]
+
+
+def test_sync_wait_interrupt_after_completion_does_not_cancel_following_round(process_builder, monkeypatch):
+    next_entered, release_next = Event(), Event()
+    following = []
+    join = AgentResult.join
+
+    def product_run(self, execution, hctx, emit):
+        if hctx.prompt == "next":
+            next_entered.set()
+            if not release_next.wait(5):
+                return Status.TIMEOUT
+        emit(ProcessContext(turns=[Answer("done")]))
+        return Status.SUCCEEDED
+
+    monkeypatch.setattr(ProcessHarness, "run", product_run)
+    with Agent(process_builder) as agent:
+        context = AgentContext()
+
+        def interrupt_after_handoff(result):
+            if not following:
+                assert join(result).status is Status.SUCCEEDED
+                following.append(agent.arun(context, "next"))
+                assert next_entered.wait(3)
+                raise KeyboardInterrupt
+            return join(result)
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(AgentResult, "join", interrupt_after_handoff)
+                with pytest.raises(KeyboardInterrupt):
+                    agent.run(context, "first")
+        finally:
+            release_next.set()
+            for result in following:
+                result.join()
+
+        [result] = following
+        assert result.status is Status.SUCCEEDED
+        assert [turn.content for turn in context.turns] == ["first", "done", "next", "done"]

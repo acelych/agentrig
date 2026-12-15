@@ -12,7 +12,7 @@ import warnings
 
 from .clits import CliTool, CliToolResult
 from .utils.configbuilder import AgentConfigBuilder
-from .utils.context import AgentContext, PersistContext, Prompt, TurnContext
+from .utils.context import AgentContext, PersistContext, Prompt
 from .utils.result import AgentResult
 from .utils.misc import Status
 from .exec.execution import Execution
@@ -163,7 +163,39 @@ class Agent:
         finally:
             self._run_lock.release()
 
-    def _start(self, context, prompt, background) -> AgentResult:
+    def run(
+        self, context: AgentContext,
+        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
+        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
+    ) -> AgentResult:
+        """Run a round and return its result after cleanup."""
+        result = self.arun(context, prompt)
+        try:
+            return result.join()
+        except KeyboardInterrupt:
+            while True:
+                try:
+                    with self._cancel_lock:
+                        # Finish and the next start share this lock with cancellation.
+                        if not result._finished and not self.exe.cancellationRequested():
+                            try:
+                                self.exe.cancel()
+                            except OSError:
+                                # Process cleanup can fail after cancellation was signalled.
+                                if not self.exe.cancellationRequested():
+                                    raise
+                    result.join()
+                except KeyboardInterrupt:
+                    continue
+                break
+            raise
+
+    def arun(
+        self, context: AgentContext,
+        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
+        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
+    ) -> AgentResult:
+        """Start a round and return its result while the worker runs."""
         if not isinstance(context, AgentContext):
             raise TypeError("Agent run requires an AgentContext")
         prompt = Prompt.fromInput(prompt)
@@ -207,32 +239,12 @@ class Agent:
                 self._run_lock.release()
             raise
 
-        invalid_notification = False
-        fatal = None
         launched = False
-
-        def observeTurn(item):
-            nonlocal invalid_notification
-            with result._condition:
-                if invalid_notification or result._finished:
-                    return
-                # The staged input occupies a context slot before it is published.
-                next_index = round_start + max(1, len(result.turns))
-                if (isinstance(item, TurnContext) and not isinstance(item, Prompt)
-                        and next_index < len(context.turns) and context.turns[next_index] is item):
-                    if result.turns:
-                        result.turns.append(item)
-                    else:
-                        result.turns.extend((prompt, item))
-                    result._publish(Status.UPDATED)
-                    return
-                invalid_notification = True
-            self.exe.cancel()
 
         def finish(status):
             with self._cancel_lock, result._condition:
                 try:
-                    if (not result.turns and round_start < len(context.turns)
+                    if (len(context.turns) == round_start + 1
                             and context.turns[round_start] is prompt):
                         del context.turns[round_start]
                     if cli_skill is not None and skills.get(_CLI_SKILL) is cli_skill:
@@ -241,10 +253,13 @@ class Agent:
                         tool._socket is not None or tool._thread is not None
                         for tool in self._cli_tools.values()
                     )
-                    if self._closing or invalid_notification:
+                    if self._closing:
                         status = Status.FAILED
                     elif status is Status.SUCCEEDED and self.exe.cancellationRequested():
                         status = Status.CANCELLED
+                except BaseException:
+                    self._closing = True
+                    status = Status.FAILED
                 finally:
                     try:
                         context.lock.release()
@@ -252,8 +267,16 @@ class Agent:
                         self._run_lock.release()
                 result._publish(status)
 
+        def workerFailure(error: BaseException) -> Status:
+            if isinstance(error, KeyboardInterrupt):
+                return Status.CANCELLED_INTERRUPT
+            if isinstance(error, SystemExit):
+                code = error.code
+                if code is None or (type(code) is int and code == 0):
+                    return Status.FAILED_EARLY_EXIT
+            return Status.FAILED
+
         def work():
-            nonlocal fatal
             # Thread.start() can be interrupted after launching the worker.
             # The caller must hand off cleanup before the worker uses the context.
             with result._condition:
@@ -302,13 +325,9 @@ class Agent:
                 if self.exe.cancellationRequested():
                     status = Status.CANCELLED
                 else:
-                    status = self._harness.run(self.exe, context, result, on_turn=observeTurn)
-            except KeyboardInterrupt:
-                status = Status.CANCELLED
+                    status = self._harness(self.exe, context, result)
             except BaseException as error:
-                status = Status.FAILED
-                if not isinstance(error, Exception) and fatal is None:
-                    fatal = error
+                status = workerFailure(error)
             finally:
                 try:
                     try:
@@ -318,32 +337,27 @@ class Agent:
                             else:
                                 broadcastCancel()
                         for name, tool in reversed(started):
+                            round_record = result.clits.get(name)
                             try:
                                 record = tool.stop()
-                                if (record is not result.clits.get(name)
-                                        or record.status not in (Status.SUCCEEDED, Status.CANCELLED)):
-                                    status = Status.FAILED
                             except BaseException as error:
+                                # stop() may raise after finalizing the shared record.
+                                record = round_record
+                                if status is not Status.FAILED:
+                                    status = workerFailure(error)
+                            if (record is None or record is not round_record
+                                    or record.status not in (Status.SUCCEEDED, Status.CANCELLED)):
                                 status = Status.FAILED
-                                if not isinstance(error, Exception) and fatal is None:
-                                    fatal = error
                     finally:
                         cleanup_done.set()
                         if cancel_worker is not None:
                             cancel_worker.join()
                     if cancel_errors:
                         status = Status.FAILED
-                    for error in cancel_errors:
-                        if not isinstance(error, Exception) and fatal is None:
-                            fatal = error
-                except BaseException as error:
+                except BaseException:
                     status = Status.FAILED
-                    if not isinstance(error, Exception) and fatal is None:
-                        fatal = error
                 finally:
                     finish(status)
-            if fatal is not None and background:
-                raise fatal
 
         launch_error = None
         with result._condition:
@@ -358,38 +372,7 @@ class Agent:
             if not isinstance(launch_error, Exception):
                 raise launch_error
 
-        if not background:
-            try:
-                with result._condition:
-                    result._condition.wait_for(lambda: result._finished)
-            except BaseException:
-                try:
-                    with self._cancel_lock:
-                        if not result._finished:
-                            self.exe.cancel()
-                finally:
-                    with result._condition:
-                        result._condition.wait_for(lambda: result._finished)
-                raise
-            if fatal is not None:
-                raise fatal
         return result
-
-    def run(
-        self, context: AgentContext,
-        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
-        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
-    ) -> AgentResult:
-        """Run a round and return its result after cleanup."""
-        return self._start(context, prompt, background=False)
-
-    def arun(
-        self, context: AgentContext,
-        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
-        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
-    ) -> AgentResult:
-        """Start a round and return its result while the worker runs."""
-        return self._start(context, prompt, background=True)
 
     def tokenUsage(self, context: AgentContext, unit: str = "tokens") -> int | None:
         if not isinstance(context, AgentContext):

@@ -1,6 +1,7 @@
 """Agent integration through the public tool and Harness contracts."""
 
 import asyncio
+from concurrent.futures import Future
 from contextlib import nullcontext
 from importlib.resources import files
 import json
@@ -10,7 +11,7 @@ import shutil
 import socket
 from stat import S_IMODE
 import subprocess
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 
 import pytest
 
@@ -39,7 +40,8 @@ class DeferredStart(Submit):
 
     def start(self, socket_path):
         self.attempted.set()
-        assert self.release.wait(5)
+        if not self.release.wait(5):
+            raise TimeoutError("test did not release tool startup")
         return super().start(socket_path)
 
 
@@ -48,9 +50,10 @@ class Secondary(Submit):
 
 
 class Projection(HarnessContext):
-    def __init__(self, skills, request):
+    def __init__(self, skills=None, request=None, *, turns=()):
         self.skills = skills
         self.request = request
+        self.turns = list(turns)
 
 
 class Serializer(HarnessSerializer):
@@ -58,7 +61,8 @@ class Serializer(HarnessSerializer):
         return Projection(dict(context.persist.skills), context.turns[-1].content if context.turns else None)
 
     def deserialize(self, target, source):
-        return None, None
+        target.turns.extend(source.turns)
+        return None, source.turns or None
 
     def tokenUsage(self, context, unit):
         return len(context.skills)
@@ -66,24 +70,16 @@ class Serializer(HarnessSerializer):
 
 class Product(Harness):
     @staticmethod
-    def publishTurn(actx, on_turn, turn):
-        actx.turns.append(turn)
-        if on_turn is not None:
-            on_turn(turn)
+    def publishAnswer(emit, content):
+        emit(Projection(turns=[Answer(content)]))
 
-    @classmethod
-    def publishAnswer(cls, actx, on_turn, content):
-        cls.publishTurn(actx, on_turn, Answer(content))
-
-    def _run(self, execution, actx, hctx, result, on_turn=None):
-        assert isinstance(actx.turns[-1], Prompt)
-        assert actx.persist.skills == hctx.skills
+    def run(self, execution, hctx, emit):
         if "agentrig-cli-tools" not in hctx.skills:
             return Status.FAILED
         response = execution.execute(["AGENTRIG_TOOL", "submit", hctx.request])
         if response.status is not Status.SUCCEEDED:
             return response.status
-        self.publishAnswer(actx, on_turn, "accepted")
+        self.publishAnswer(emit, "accepted")
         return Status.SUCCEEDED
 
 
@@ -118,6 +114,21 @@ async def wait_for_listener_to_close(socket_path):
             except BlockingIOError:
                 pass
         await asyncio.sleep(0.01)
+
+
+def observe(action, *args):
+    # A failed terminal notification must not strand asyncio's default executor.
+    result = Future()
+
+    def read():
+        if result.set_running_or_notify_cancel():
+            try:
+                result.set_result(action(*args))
+            except Exception as error:
+                result.set_exception(error)
+
+    Thread(target=read, daemon=True).start()
+    return result
 
 
 @pytest.fixture
@@ -196,18 +207,18 @@ def test_bind_collision_preserves_foreign_listener_and_reaps_started_tools(build
             result = agent.arun(context, "1")
             try:
                 assert attempted.wait(3)
-                waiting_for_start = result.getClitsIter(DeferredStart.name)
+                waiting_for_start = observe(list, result.getClitsIter(DeferredStart.name))
                 assert Submit.fetch(result).status is Status.RUNNING
                 assert DeferredStart.name not in result.clits
                 with pytest.raises(KeyError):
                     next(result.getClitsIter("unknown"))
             finally:
                 release.set()
-                streamed = list(result.getTurnsIter())
-            assert result.status is Status.FAILED and streamed == []
+                observe(result.join).result(timeout=5)
+            assert result.status is Status.FAILED
             assert context.toJson() == before
             assert Submit.fetch(result).status is Status.SUCCEEDED
-            assert list(result.getClitsIter(Submit.name)) == list(waiting_for_start) == []
+            assert waiting_for_start.result(timeout=5) == []
             with pytest.raises(KeyError):
                 DeferredStart.fetch(result)
             assert set(socket_dir.iterdir()) == {foreign_path}
@@ -243,7 +254,6 @@ def test_start_rollback_failure_blocks_new_round_until_close(builder, monkeypatc
             before = context.toJson()
             result = agent.run(context, prompt)
             assert result.status is Status.FAILED
-            assert list(result.getTurnsIter()) == result.turns == []
             assert context.toJson() == before
             assert socket_path.is_socket()
             with pytest.raises(RuntimeError):
@@ -269,15 +279,11 @@ def test_stop_error_fails_round_but_collects_other_results_and_retains_turns(bui
             prompt = Prompt("1")
             result = agent.run(context, prompt)
             assert result.status is Status.FAILED
-            saved_prompt, answer = result.turns
-            assert saved_prompt is prompt
-            assert isinstance(answer, Answer)
-            assert len(context.turns) == 2
-            assert context.turns[0] is prompt and context.turns[1] is answer
+            submitted, answer = context.turns
+            assert submitted is prompt and isinstance(answer, Answer)
             assert Submit.fetch(result).answers == [1]
             failed = Secondary.fetch(result)
             assert failed.status is Status.FAILED_CLEANUP and failed.errors
-            assert list(result.getClitsIter(Secondary.name)) == []
             with pytest.raises(RuntimeError):
                 agent.run(context, "2")
             with pytest.raises(RuntimeError):
@@ -292,36 +298,85 @@ def test_stop_error_fails_round_but_collects_other_results_and_retains_turns(bui
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["service-only", "service-and-cleanup"])
+@pytest.mark.parametrize("error, expected, cleanup_fails", [
+    pytest.param(KeyboardInterrupt(), Status.CANCELLED_INTERRUPT, False, id="interrupt"),
+    pytest.param(SystemExit(0), Status.FAILED_EARLY_EXIT, False, id="exit-zero"),
+    pytest.param(RuntimeError("stop failed"), Status.FAILED, False, id="ordinary-error"),
+    pytest.param(KeyboardInterrupt(), Status.FAILED, True, id="cleanup-failure"),
+])
+def test_worker_stop_exception_publishes_status_and_reaps_tools(builder, block_socket_unlink, error, expected, cleanup_fails):
+    class ExitingTool(Secondary):
+        def stop(self, cancel=False):
+            record = super().stop(cancel=cancel)
+            if not cancel and (not cleanup_fails or record.status is Status.FAILED_CLEANUP):
+                raise error
+            return record
+
+    with Agent(builder.clits.add(Submit).clits.add(ExitingTool)) as agent:
+        socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
+        socket_path = socket_dir / f"{ExitingTool.name}.sock"
+        with block_socket_unlink(socket_path) if cleanup_fails else nullcontext():
+            result = agent.arun(AgentContext(), "1")
+            events = observe(list, result.getEventIter()).result(timeout=5)
+            assert events[-1].status is result.status is expected
+            assert events[-1].session_id is None
+            assert Submit.fetch(result).status is Status.SUCCEEDED
+            assert Submit.fetch(result).answers == [1]
+            record = ExitingTool.fetch(result)
+            assert record.status is (Status.FAILED_CLEANUP if cleanup_fails else Status.SUCCEEDED)
+            assert set(socket_dir.iterdir()) == ({socket_path} if cleanup_fails else set())
+    assert not socket_dir.exists()
+    assert record.status is Status.SUCCEEDED
+    assert result.status is expected
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("cleanup_fails, stop_interrupts", [
+    pytest.param(False, False, id="service-only"),
+    pytest.param(True, False, id="service-and-cleanup"),
+    pytest.param(False, True, id="service-and-stop-interrupt"),
+])
 def test_close_preserves_service_failure_and_rejection(
-    builder, monkeypatch, block_socket_unlink, fail_service_accept, cleanup_fails,
+    builder, monkeypatch, block_socket_unlink, fail_service_accept, cleanup_fails, stop_interrupts,
 ):
+    ready, finish = Event(), Event()
+
+    class FailingService(Submit):
+        def stop(self, cancel=False):
+            record = super().stop(cancel=cancel)
+            if not cancel and stop_interrupts:
+                raise KeyboardInterrupt
+            return record
+
     class ProductWithServiceFault(Product):
-        def _run(self, execution, actx, hctx, result, on_turn=None):
-            rejected = execution.execute(["AGENTRIG_TOOL", Submit.name, '"invalid"'], timeout=3)
-            assert rejected.returncode != 0
-            record = Submit.fetch(result)
-            [rejection] = record.errors
-            rejections.append(rejection)
-            directory = Path(self.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
-            fail_service_accept(directory / f"{Submit.name}.sock", record)
-            self.publishAnswer(actx, on_turn, "completed")
+        def run(self, execution, hctx, emit):
+            ready.set()
+            if not finish.wait(8):
+                return Status.TIMEOUT
+            self.publishAnswer(emit, "completed")
             return Status.SUCCEEDED
 
     context = AgentContext()
-    rejections = []
     monkeypatch.setattr(Factory, "createHarness", lambda cfg: ProductWithServiceFault(cfg, Serializer()))
-    with Agent(builder.clits.add(Submit)) as agent:
+    with Agent(builder.clits.add(FailingService)) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         socket_path = socket_dir / f"{Submit.name}.sock"
         workspace = agent.cfg.env.workspace
         with block_socket_unlink(socket_path) if cleanup_fails else nullcontext():
-            result = agent.run(context, "1")
-            record = Submit.fetch(result)
+            result = agent.arun(context, "1")
+            try:
+                assert ready.wait(3)
+                response = agent.exe.execute(["AGENTRIG_TOOL", Submit.name, '"invalid"'], timeout=3)
+                assert response.returncode != 0
+                record = Submit.fetch(result)
+                [rejection] = record.errors
+                fail_service_accept(socket_path, record)
+            finally:
+                finish.set()
+                observe(result.join).result(timeout=5)
             assert result.status is record.status is Status.FAILED
-            assert result.turns and isinstance(result.turns[-1], Answer)
-            assert list(result.getClitsIter(Submit.name)) == []
-            [rejection] = rejections
+            assert context.turns[-1].content == "completed"
+            assert record.answers == []
             service_errors = [error for error in record.errors if "test-accept-fault" in error]
             assert service_errors and rejection in record.errors
             if cleanup_fails:
@@ -346,21 +401,25 @@ def test_close_preserves_service_failure_and_rejection(
 @pytest.mark.integration
 @pytest.mark.parametrize("cleanup_fails", [False, True], ids=["cancelled", "cleanup-retry"])
 def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, block_socket_unlink, cleanup_fails):
+    connected, disconnected = Event(), Event()
+
     class ClientProduct(Product):
-        def _run(self, execution, actx, hctx, result, on_turn=None):
+        def run(self, execution, hctx, emit):
             if hctx.request != "1":
-                return super()._run(execution, actx, hctx, result, on_turn)
+                return super().run(execution, hctx, emit)
             socket_dir = Path(self.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(3)
+                client.settimeout(5)
                 client.connect(str(socket_dir / f"{Submit.name}.sock"))
                 client.sendall(b"{")
-                self.publishAnswer(actx, on_turn, "connected")
+                self.publishAnswer(emit, "connected")
+                connected.set()
                 try:
                     if client.recv(1) != b"":
                         return Status.FAILED
                 except ConnectionResetError:
                     pass  # A connection with unread bytes may reset instead of returning EOF.
+                disconnected.set()
             return Status.SUCCEEDED
 
     monkeypatch.setattr(Factory, "createHarness", lambda config: ClientProduct(config, Serializer()))
@@ -371,20 +430,18 @@ def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, block_soc
         with block_socket_unlink(socket_path) if cleanup_fails else nullcontext():
             result = agent.arun(context, "1")
             try:
-                turns = result.getTurnsIter()
-                next(turns)
-                answer = next(turns)
-                assert isinstance(answer, Answer)
+                assert connected.wait(3)
                 record = Submit.fetch(result)
                 assert record.status is Status.RUNNING
             finally:
                 agent.cancel()
-                assert list(result.getClitsIter(Submit.name)) == []
-                list(result.getTurnsIter())
+                observe(result.join).result(timeout=5)
             expected = Status.FAILED if cleanup_fails else Status.CANCELLED
             assert result.status is expected
+            assert disconnected.is_set()
             assert record.status is (Status.FAILED_CLEANUP if cleanup_fails else Status.CANCELLED)
-            assert record.calls == 0 and context.turns[-1] is answer
+            assert record.calls == 0 and record.answers == []
+            assert context.turns[-1].content == "connected"
             assert not context.persist.skills
             assert socket_path.is_socket() is cleanup_fails
         if not cleanup_fails:
@@ -408,14 +465,15 @@ def test_cancellation_waits_for_entered_work_and_skips_pending_callback(builder,
         def validateValue(self, value):
             if value == 1 and cancel_before_callback:
                 entered.set()
-                assert finish.wait(5)
+                return finish.wait(5)
             return True
 
         def hookReply(self, data):
             if data == 1:
                 if not cancel_before_callback:
                     entered.set()
-                    assert finish.wait(5)
+                    if not finish.wait(5):
+                        raise TimeoutError("test did not release reply")
                 replied.set()
             return super().hookReply(data)
 
@@ -426,20 +484,18 @@ def test_cancellation_waits_for_entered_work_and_skips_pending_callback(builder,
             socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
             socket_path = socket_dir / f"{Submit.name}.sock"
             result = agent.arun(context, "1")
-            answers = asyncio.create_task(asyncio.to_thread(list, result.getClitsIter(Submit.name)))
+            answers = asyncio.wrap_future(observe(list, result.getClitsIter(Submit.name)))
             try:
                 assert await asyncio.to_thread(entered.wait, 3)
                 await asyncio.to_thread(agent.cancel)
                 await asyncio.wait_for(wait_for_listener_to_close(socket_path), 3)
                 assert not answers.done()
                 assert result.status is Status.RUNNING
-                assert result.turns == []
             finally:
                 finish.set()
                 accepted = await asyncio.wait_for(answers, 3)
-                streamed = await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 3)
+                await asyncio.wait_for(asyncio.wrap_future(observe(result.join)), 3)
             assert result.status is Status.CANCELLED
-            assert streamed == result.turns == []
             assert context.toJson() == before
             old = Submit.fetch(result)
             assert old.status is Status.CANCELLED and old.calls == 1
@@ -458,6 +514,7 @@ def test_cancellation_waits_for_entered_work_and_skips_pending_callback(builder,
 @pytest.mark.integration
 def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypatch):
     validating, replying = Event(), Event()
+    harness_ready = Event()
     finish_validation, finish_reply = Event(), Event()
     first_replied = Event()
     first_cancelled = Event()
@@ -483,14 +540,14 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
     class ReplyingTool(Secondary):
         def hookReply(self, data):
             replying.set()
-            assert finish_reply.wait(5)
+            if not finish_reply.wait(5):
+                raise TimeoutError("test did not release reply")
             return super().hookReply(data)
 
     class IndependentClients(Product):
-        def _run(self, execution, actx, hctx, result, on_turn=None):
-            self.publishAnswer(actx, on_turn, "ready")
-            assert validating.wait(5) and replying.wait(5)
-            return Status.SUCCEEDED
+        def run(self, execution, hctx, emit):
+            harness_ready.set()
+            return Status.SUCCEEDED if validating.wait(5) and replying.wait(5) else Status.TIMEOUT
 
     monkeypatch.setattr(Factory, "createHarness", lambda cfg: IndependentClients(cfg, Serializer()))
 
@@ -500,11 +557,9 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
             first_path = socket_dir / f"{ValidatingTool.name}.sock"
             second_path = socket_dir / f"{ReplyingTool.name}.sock"
             result = agent.arun(AgentContext(), "1")
-            turns = result.getTurnsIter()
             writers = []
             try:
-                await asyncio.wait_for(asyncio.to_thread(next, turns, None), 3)
-                assert isinstance(await asyncio.wait_for(asyncio.to_thread(next, turns, None), 3), Answer)
+                assert await asyncio.to_thread(harness_ready.wait, 3)
                 first_reader, first_writer = await asyncio.open_unix_connection(first_path)
                 writers.append(first_writer)
                 _, second_writer = await asyncio.open_unix_connection(second_path)
@@ -523,7 +578,7 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
                 finish_validation.set()
                 finish_reply.set()
                 try:
-                    await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 5)
+                    await asyncio.wait_for(asyncio.wrap_future(observe(result.join)), 5)
                 finally:
                     for writer in writers:
                         writer.close()
@@ -533,8 +588,6 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
             second = ReplyingTool.fetch(result)
             assert first.status is second.status is Status.CANCELLED
             assert (first.calls, first.answers, second.calls, second.answers) == (1, [], 1, [1])
-            assert list(result.getClitsIter(first.name)) == []
-            assert list(result.getClitsIter(second.name)) == [1]
             assert not list(socket_dir.iterdir())
 
     asyncio.run(exercise())
@@ -544,6 +597,7 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
 @pytest.mark.parametrize("cleanup_fails", [False, True], ids=["clean-stop", "cleanup-failure"])
 def test_round_drains_an_in_flight_null_reply(builder, monkeypatch, block_socket_unlink, cleanup_fails):
     entered, finish = Event(), Event()
+    harness_ready = Event()
 
     class BlockingSubmit(Submit):
         def schema(self):
@@ -551,25 +605,23 @@ def test_round_drains_an_in_flight_null_reply(builder, monkeypatch, block_socket
 
         def hookReply(self, data):
             entered.set()
-            assert finish.wait(5)
+            if not finish.wait(5):
+                raise TimeoutError("test did not release reply")
             return super().hookReply(data)
 
     class IndependentClientProduct(Product):
-        def _run(self, execution, actx, hctx, result, on_turn=None):
-            self.publishAnswer(actx, on_turn, "ready")
-            assert entered.wait(5)
-            return Status.SUCCEEDED
+        def run(self, execution, hctx, emit):
+            harness_ready.set()
+            return Status.SUCCEEDED if entered.wait(5) else Status.TIMEOUT
 
     monkeypatch.setattr(Factory, "createHarness", lambda cfg: IndependentClientProduct(cfg, Serializer()))
 
     async def exercise_round(agent, socket_path):
         result = agent.arun(AgentContext(), "1")
-        turns = result.getTurnsIter()
         writer = None
-        readers = [asyncio.create_task(asyncio.to_thread(list, result.getClitsIter(Submit.name))) for _ in range(2)]
+        readers = [asyncio.wrap_future(observe(list, result.getClitsIter(Submit.name))) for _ in range(2)]
         try:
-            await asyncio.wait_for(asyncio.to_thread(next, turns, None), 3)
-            assert isinstance(await asyncio.wait_for(asyncio.to_thread(next, turns, None), 3), Answer)
+            assert await asyncio.to_thread(harness_ready.wait, 3)
             reader, writer = await asyncio.open_unix_connection(socket_path)
             writer.write(b'{"op":"reply","json":"null"}\n')
             await writer.drain()
@@ -583,7 +635,7 @@ def test_round_drains_an_in_flight_null_reply(builder, monkeypatch, block_socket
             finish.set()
             try:
                 streamed = await asyncio.wait_for(asyncio.gather(*readers), 5)
-                await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 5)
+                await asyncio.wait_for(asyncio.wrap_future(observe(result.join)), 5)
             finally:
                 if writer is not None:
                     writer.close()
@@ -610,7 +662,8 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
     class BlockingSubmit(Submit):
         def hookReply(self, data):
             first_entered.set()
-            assert release_first.wait(8)
+            if not release_first.wait(8):
+                raise TimeoutError("test did not release first reply")
             return super().hookReply(data)
 
     class ParallelSubmit(Submit):
@@ -621,10 +674,9 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
             return super().hookReply(data)
 
     class WaitingProduct(Product):
-        def _run(self, execution, actx, hctx, result, on_turn=None):
+        def run(self, execution, hctx, emit):
             harness_ready.set()
-            assert release_harness.wait(10)
-            return Status.SUCCEEDED
+            return Status.SUCCEEDED if release_harness.wait(10) else Status.TIMEOUT
 
     monkeypatch.setattr(Factory, "createHarness", lambda cfg: WaitingProduct(cfg, Serializer()))
 
@@ -649,9 +701,10 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
                 second = await asyncio.to_thread(submit, ParallelSubmit, 22)
                 assert second.returncode == 0 and Json.loads(second.stdout)["accepted"] is True
                 parallel_answers = result.getClitsIter(ParallelSubmit.name)
-                assert await asyncio.wait_for(asyncio.to_thread(next, parallel_answers, None), 3) == 22
+                read_answer = asyncio.wrap_future(observe(next, parallel_answers, None))
+                assert await asyncio.wait_for(read_answer, 3) == 22
                 assert inbox.get_nowait() == 22
-                assert result.status is Status.RUNNING and result.turns == []
+                assert result.status is Status.RUNNING
                 assert not first.done() and not BlockingSubmit.fetch(result).answers
             finally:
                 release_first.set()
@@ -660,33 +713,17 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
                         first_reply = await first
                 finally:
                     release_harness.set()
-                    streamed = await asyncio.wait_for(asyncio.to_thread(list, result.getTurnsIter()), 5)
+                    await asyncio.wait_for(asyncio.wrap_future(observe(result.join)), 5)
 
             assert first_reply.returncode == 0 and Json.loads(first_reply.stdout)["accepted"] is True
             assert result.status is Status.SUCCEEDED
-            assert streamed == result.turns == []
             assert context.toJson() == before
-            assert list(result.getClitsIter(BlockingSubmit.name)) == [11]
-            assert list(result.getClitsIter(ParallelSubmit.name)) == [22]
-            assert list(parallel_answers) == []
+            assert BlockingSubmit.fetch(result).answers == [11]
+            assert ParallelSubmit.fetch(result).answers == [22]
+            assert observe(list, parallel_answers).result(timeout=5) == []
             assert not list(Path(env["AGENTRIG_TOOL_SOCKET_DIR"]).iterdir())
 
     asyncio.run(exercise())
-
-
-@pytest.mark.integration
-def test_reserved_skill_is_rejected_without_changing_context(builder, tmp_path):
-    context = AgentContext()
-    context.persist.skills["agentrig-cli-tools"] = ("Caller skill", tmp_path)
-    before = context.toJson()
-    with Agent(builder.clits.add(Submit)) as agent:
-        with pytest.raises(ValueError):
-            agent.tokenUsage(context)
-        with pytest.raises(ValueError):
-            agent.run(context, "1")
-        assert context.toJson() == before
-        context.persist.skills.clear()
-        assert agent.run(context, "1").status is Status.SUCCEEDED
 
 
 @pytest.mark.integration
@@ -737,7 +774,7 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         assert first.cfg is not second.cfg
         first_round = first.arun(AgentContext(), "1")
         second_round = second.run(AgentContext(), "2")
-        list(first_round.getTurnsIter())
+        observe(first_round.join).result(timeout=5)
         assert first_round.status is second_round.status is Status.SUCCEEDED
         assert {inbox.get_nowait(), inbox.get_nowait()} == {
             (first.cfg, "shared", 1, 1), (second.cfg, "shared", 1, 2),

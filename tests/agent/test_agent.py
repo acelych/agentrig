@@ -1,6 +1,5 @@
 """Agent lifecycle against a product-family test double."""
 
-from contextlib import closing
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -10,7 +9,7 @@ import pytest
 
 from agentrig import (
     Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, CliTool, Compaction, EnvConfigBuilder,
-    ModelSpec, Prompt, ProviderSpec, Reasoning, ReasoningState, Status,
+    ModelSpec, Prompt, ProviderSpec, Reasoning, ReasoningState, Status, SubagentToolCall,
 )
 import agentrig.agent as agent_module
 from agentrig.harness import Harness, HarnessContext, HarnessFactory, HarnessSerializer, HarnessState
@@ -21,29 +20,29 @@ pytestmark = pytest.mark.integration
 
 
 class ProductContext(HarnessContext):
-    pass
+    def __init__(self, *, prompt=None, turns=(), error=None):
+        self.prompt = prompt
+        self.turns = list(turns)
+        self.error = error
 
 
 class Serializer(HarnessSerializer):
     def serialize(self, context, workspace):
-        return ProductContext()
+        return ProductContext(prompt=context.turns[-1] if context.turns else None)
 
     def deserialize(self, target, source):
-        return None, None
+        target.turns.extend(source.turns)
+        if source.error is not None:
+            raise source.error
+        return None, source.turns or None
 
     def tokenUsage(self, context, unit):
         return 7
 
 
 class Product(Harness):
-    @staticmethod
-    def deliver(context, on_turn, turn):
-        context.turns.append(turn)
-        if on_turn is not None:
-            on_turn(turn)
-
-    def _run(self, execution, actx, hctx, result, on_turn=None):
-        self.deliver(actx, on_turn, Answer(self.cfg.env.getEnv().get("TEST_VALUE", "reply")))
+    def run(self, execution, hctx, emit):
+        emit(ProductContext(turns=[Answer("reply")]))
         return Status.SUCCEEDED
 
 
@@ -86,104 +85,95 @@ def agent(builder):
         yield instance
 
 
-def test_run_result_survives_later_round_and_agent_close(agent, tmp_path):
-    context = AgentContext()
-    agent.cfg.env.setEnv("TEST_VALUE", "first")
-    first = agent.run(context, ("hello", ["relative.txt"]))
-    assert first.status is Status.SUCCEEDED
-    prompt, answer = first.turns
-    assert isinstance(prompt, Prompt) and prompt.files == [Path("relative.txt")]
-    assert isinstance(answer, Answer) and answer.content == "first"
-    assert prompt is context.turns[0] and answer is context.turns[1]
+def test_event_readers_replay_interleaved_sessions_through_main_failure(agent, monkeypatch):
+    first_read, finish = Event(), Event()
+    context, prompt = AgentContext(), Prompt("new")
+    child_answer = Answer("child output")
+    receipt = SubagentToolCall(
+        call_id="delegate", session_id="child", status=Status.SUCCEEDED, agent_type="worker",
+        description="Delegate work", prompt="Do the work", output=child_answer.content,
+    )
+    reasoning = Reasoning(ReasoningState.FULL, "partial reasoning")
+    prefix = Answer("partial answer")
 
-    agent.cfg.env.setEnv("TEST_VALUE", "second")
-    second = agent.run(context, "again")
-    assert second.status is Status.SUCCEEDED
-    next_prompt, next_answer = second.turns
-    assert next_prompt is context.turns[2] and next_answer is context.turns[3]
-    assert next_answer.content == "second"
-    answer.content = "edited"
-    assert agent.tokenUsage(context) == 7
-    context.save(tmp_path)
-    agent.close()
-    assert AgentContext.load(context.id, tmp_path).toJson() == context.toJson()
-    original_prompt, original_answer = first.getTurnsIter()
-    assert original_prompt is prompt and original_answer is answer
-    assert original_answer.content == "edited"
+    def run(self, execution, hctx, emit):
+        if not first_read.wait(10):
+            return Status.TIMEOUT
+        emit(ProductContext(turns=[child_answer]), session_id=receipt.session_id)
+        emit(ProductContext(turns=[receipt]))
+        if not finish.wait(10):
+            return Status.TIMEOUT
+        emit(ProductContext(turns=[reasoning, prefix], error=ValueError("invalid fragment tail")))
+        return Status.SUCCEEDED
 
+    streams = [[], []]
+    child_seen = [Event(), Event()]
+    joining = Event()
+    joined = []
 
-def test_background_failure_keeps_first_reasoning_and_wakes_independent_readers(agent, monkeypatch):
-    release = Event()
-    projected, emit = Event(), Event()
-    reasoning = Reasoning(ReasoningState.FULL, "first")
-    prompt = Prompt("prompt")
-    context = AgentContext()
+    def observe(events, caught_up):
+        for event in result.getEventIter():
+            events.append(event)
+            if event.status is Status.RUNNING and event.session_id is None:
+                first_read.set()
+            if event.status is Status.SUCCEEDED and event.session_id == "child":
+                caught_up.set()
 
-    def run(self, execution, actx, hctx, result, on_turn=None):
-        assert actx is context
-        assert actx.turns[-1] is prompt
-        projected.set()
-        assert emit.wait(5)
-        self.deliver(actx, on_turn, reasoning)
-        assert release.wait(5)
-        raise RuntimeError
+    def wait_for_result():
+        joining.set()
+        joined.append(result.join())
 
-    monkeypatch.setattr(Product, "_run", run)
-    result = agent.arun(context, prompt)
-    observed = Queue()
+    early, late = [Thread(target=observe, args=pair, daemon=True) for pair in zip(streams, child_seen)]
+    waiter = Thread(target=wait_for_result, daemon=True)
+    with monkeypatch.context() as fault:
+        fault.setattr(Product, "run", run)
+        result = agent.arun(context, prompt)
+        early.start()
+        waiter.start()
+        try:
+            assert child_seen[0].wait(3)
+            late.start()
+            assert child_seen[1].wait(3) and joining.wait(3)
+            assert result.status is Status.RUNNING
+            for thread in (early, late, waiter):
+                thread.join(0.1)
+                assert thread.is_alive()
+        finally:
+            first_read.set()
+            finish.set()
+            for thread in (early, late, waiter):
+                if thread.ident is not None:
+                    thread.join(5)
 
-    def observe(reader):
-        for turn in reader:
-            observed.put((reader, turn))
-
-    readers = [result.getTurnsIter(), result.getTurnsIter()]
-    observers = [Thread(target=observe, args=(reader,), daemon=True) for reader in readers]
-    for observer in observers:
-        observer.start()
-    try:
-        assert projected.wait(3)
-        assert not result.turns
-        assert result.events == [(Status.RUNNING, None)]
-        emit.set()
-        received = {reader: [] for reader in readers}
-        for _ in range(4):
-            reader, turn = observed.get(timeout=3)
-            received[reader].append(turn)
-        assert result.events == [(Status.RUNNING, None), (Status.UPDATED, None)]
-        assert result.status is Status.RUNNING
-        for turns in received.values():
-            first, second = turns
-            assert first is prompt and second is reasoning
-        with closing(result.getTurnsIter()) as early_reader:
-            assert next(early_reader) is prompt
-        assert not agent.exe.cancellationRequested()
-    finally:
-        emit.set()
-        release.set()
-        for observer in observers:
-            observer.join(5)
-
-    assert all(not observer.is_alive() for observer in observers)
-    assert observed.empty()
+    assert all(not thread.is_alive() for thread in (early, late, waiter))
+    assert joined == [result]
     assert result.status is Status.FAILED
-    assert result.events == [(Status.RUNNING, None), (Status.UPDATED, None), (Status.FAILED, None)]
-    first, second = context.turns
-    assert first is prompt and second is reasoning
+    terminal = result.events[-1]
+    assert terminal.status is Status.FAILED and terminal.session_id is None
+    published = [id(event) for event in result.events]
+    for events in streams:
+        assert [id(event) for event in events] == published
+
+    assert context.turns == [prompt, receipt, reasoning, prefix]
+    assert [id(turn) for turn in result.getTurns()] == [id(turn) for turn in context.turns]
+
+    assert agent.run(context, "retry").status is Status.SUCCEEDED
 
 
 @pytest.mark.parametrize("entry", ["run", "arun"])
 def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkeypatch, entry):
     started, release = Event(), Event()
-    original = Product._run
+    original = Product.run
     prompt = Prompt("first")
 
-    def run(self, execution, actx, hctx, result, on_turn=None):
-        if actx.turns[-1] is prompt:
+    def run(self, execution, hctx, emit):
+        if hctx.prompt is prompt:
             started.set()
-            assert release.wait(5)
-        return original(self, execution, actx, hctx, result, on_turn)
+            if not release.wait(5):
+                return Status.TIMEOUT
+        return original(self, execution, hctx, emit)
 
-    monkeypatch.setattr(Product, "_run", run)
+    monkeypatch.setattr(Product, "run", run)
     with Agent(builder) as first, Agent(builder) as second:
         context = AgentContext()
         results = []
@@ -194,6 +184,8 @@ def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkey
             if entry == "arun":
                 worker.join(3)
                 assert not worker.is_alive() and results[0].status is Status.RUNNING
+                pending = results[0].getTurns()
+                assert pending == []
             for submit in (second.run, second.arun):
                 with pytest.raises(RuntimeError):
                     submit(context, "same context")
@@ -212,8 +204,11 @@ def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkey
             release.set()
             worker.join(5)
             if results:
-                list(results[0].getTurnsIter())
+                results[0].join()
         assert not worker.is_alive() and results[0].status is Status.SUCCEEDED
+        if entry == "arun":
+            assert pending == []
+            assert results[0].getTurns()[0] is prompt
         assert second.run(context, "handoff").status is Status.SUCCEEDED
 
 
@@ -260,15 +255,18 @@ def test_native_run_rejects_compaction_without_replaying_history(tmp_path, monke
     original_turns = tuple(context.turns)
     next_prompt = Prompt("continue")
 
+    commands = []
+
     def unexpected_execution(*args, **kwargs):
-        pytest.fail("unsupported history reached execution")
+        commands.append(args)
+        raise RuntimeError("unsupported history reached execution")
 
     with Agent(builder) as native:
         monkeypatch.setattr(native.exe, "execute", unexpected_execution)
         result = native.run(context, next_prompt)
 
     assert result.status is Status.UNSUPPORTED
-    assert list(result.getTurnsIter()) == []
+    assert not commands
     assert tuple(context.turns) == original_turns
 
 
@@ -285,127 +283,78 @@ def test_projection_failure_leaves_history_reusable(agent, monkeypatch, error, e
         fault.setattr(Serializer, "serialize", fail)
         result = agent.run(context, prompt)
     assert result.status is expected
-    assert list(result.getTurnsIter()) == [] and context.turns == [existing]
-    assert result.events[-1] == (expected, None)
+    assert context.turns == [existing]
     retry = agent.run(context, prompt)
     assert retry.status is Status.SUCCEEDED
-    assert retry.turns[0] is context.turns[1] is prompt
+    assert context.turns[1] is prompt
 
 
-def test_child_reader_finishes_before_main_and_child_output_does_not_keep_prompt(agent, monkeypatch):
+@pytest.mark.parametrize("with_child", [False, True], ids=["no-output", "child-only"])
+def test_round_without_main_output_ends_stream_and_discards_prompt(agent, monkeypatch, with_child):
     child_answer = Answer("child output")
-    emit, release = Event(), Event()
-    prior, prompt = Prompt("old"), Prompt("new")
+    prior = Prompt("old")
     context = AgentContext(turns=[prior])
 
-    def run(self, execution, actx, hctx, result, on_turn=None):
-        assert emit.wait(5)
-        child = AgentContext()
-        result.subagent_ctxs["child"] = child
-        result._publish(Status.RUNNING, "child")
-        child.turns.append(child_answer)
-        result._publish(Status.UPDATED, "child")
-        result._publish(Status.SUCCEEDED, "child")
-        result._publish(Status.UPDATED)
-        assert release.wait(5)
+    def run(self, execution, hctx, emit):
+        if with_child:
+            emit(ProductContext(turns=[child_answer]), session_id="child")
         return Status.SUCCEEDED
 
-    monkeypatch.setattr(Product, "_run", run)
-    result = agent.arun(context, prompt)
-    child_read, main_read = Queue(), Queue()
-    readers = (
-        Thread(target=lambda: child_read.put(list(result.getTurnsIter("child"))), daemon=True),
-        Thread(target=lambda: main_read.put(list(result.getTurnsIter())), daemon=True),
-    )
-    for reader in readers:
-        reader.start()
-    try:
-        emit.set()
-        turn, = child_read.get(timeout=3)
-        assert turn is child_answer
-        assert result.status is Status.RUNNING
-        assert result.turns == [] and main_read.empty()
-    finally:
-        release.set()
-        for reader in readers:
-            reader.join(5)
-
-    assert main_read.get_nowait() == []
-    assert list(result.getTurnsIter("missing")) == []
+    monkeypatch.setattr(Product, "run", run)
+    result = agent.arun(context, "new")
+    observed = Queue()
+    reader = Thread(target=lambda: observed.put(list(result.getEventIter())), daemon=True)
+    reader.start()
+    events = observed.get(timeout=5)
     assert result.status is Status.SUCCEEDED and context.turns == [prior]
+    assert result.getTurns() == []
+    expected = [(Status.RUNNING, None)]
+    if with_child:
+        expected.extend([(Status.RUNNING, "child"), (Status.UPDATED, "child")])
+        child_turn, = result.getTurns("child")
+        update, = (event for event in events if event.status is Status.UPDATED)
+        assert update.turn is child_turn is result.subagent_ctxs["child"].turns[0] is child_answer
+        assert result.getTurns("missing") == []
+    assert [(event.status, event.session_id) for event in events] == [*expected, (Status.SUCCEEDED, None)]
+    assert events[-1].turn is None
 
 
-@pytest.mark.parametrize("case", ["not_written", "history", "prompt", "wrong_order", "duplicate"])
-def test_invalid_harness_notification_preserves_observed_prefix(agent, monkeypatch, case):
-    existing, prompt = Prompt("old"), Prompt("new")
-    prefix, tail = Answer("prefix"), Answer("tail")
-    context = AgentContext(turns=[existing])
-
-    def run(self, execution, actx, hctx, result, on_turn=None):
-        self.deliver(actx, on_turn, prefix)
-        if case == "wrong_order":
-            later = Answer("later")
-            actx.turns.extend((tail, later))
-            on_turn(later)
-            on_turn(tail)
-        else:
-            on_turn({"not_written": tail, "history": existing, "prompt": prompt, "duplicate": prefix}[case])
-        return Status.SUCCEEDED
-
-    monkeypatch.setattr(Product, "_run", run)
-    result = agent.run(context, prompt)
-    assert result.status is Status.FAILED
-    submitted, kept = result.getTurnsIter()
-    assert submitted is context.turns[1] is prompt
-    assert kept is context.turns[2] is prefix
-    assert result.events == [(Status.RUNNING, None), (Status.UPDATED, None), (Status.FAILED, None)]
-
-
-@pytest.mark.parametrize("fatal", [False, True], ids=["no-output", "system-exit-after-output"])
-def test_harness_exception_releases_context_for_retry(agent, monkeypatch, fatal):
+@pytest.mark.parametrize("error, expected, with_output, background", [
+    (RuntimeError(), Status.FAILED, False, False),
+    (SystemExit(), Status.FAILED_EARLY_EXIT, True, False),
+    (SystemExit(None), Status.FAILED_EARLY_EXIT, False, False),
+    (SystemExit(0), Status.FAILED_EARLY_EXIT, False, True),
+    (SystemExit(1), Status.FAILED, False, False),
+    (SystemExit(2), Status.FAILED, False, False),
+    (SystemExit(130), Status.FAILED, False, False),
+    (SystemExit("exit"), Status.FAILED, False, False),
+    (KeyboardInterrupt(), Status.CANCELLED_INTERRUPT, True, True),
+])
+def test_worker_exception_publishes_status_and_leaves_context_reusable(agent, monkeypatch, error, expected, with_output, background):
     old, prompt, answer = Prompt("old"), Prompt("new"), Answer("partial")
     context = AgentContext(turns=[old])
 
-    def run(self, execution, actx, hctx, result, on_turn=None):
-        if fatal:
-            self.deliver(actx, on_turn, answer)
-            raise SystemExit
-        raise RuntimeError
+    def run(self, execution, hctx, emit):
+        if with_output:
+            emit(ProductContext(turns=[answer]))
+        raise error
 
     with monkeypatch.context() as fault:
-        fault.setattr(Product, "_run", run)
-        if fatal:
-            with pytest.raises(SystemExit):
-                agent.run(context, prompt)
-        else:
-            result = agent.run(context, prompt)
-            assert result.status is Status.FAILED
-            assert list(result.getTurnsIter()) == []
-    if fatal:
-        assert context.turns == [old, prompt, answer]
-        prompt = Prompt("retry")
-    else:
-        assert context.turns == [old]
-    assert agent.run(context, prompt).status is Status.SUCCEEDED
-
-
-@pytest.mark.parametrize("include_answer", [False, True], ids=["current-prompt", "earlier-answer"])
-def test_compaction_can_reference_a_turn_from_the_current_run(agent, monkeypatch, include_answer):
-    prompt = Prompt("prompt")
-    earlier = [Answer("answer")] if include_answer else []
-    summary = Compaction("summary", (earlier[0] if earlier else prompt).id)
-
-    def run(self, execution, actx, hctx, result, on_turn=None):
-        for turn in (*earlier, summary):
-            self.deliver(actx, on_turn, turn)
-        return Status.SUCCEEDED
-
-    monkeypatch.setattr(Product, "_run", run)
-    context = AgentContext()
-    result = agent.run(context, prompt)
-    assert result.status is Status.SUCCEEDED
-    assert list(result.getTurnsIter()) == context.turns == [prompt, *earlier, summary]
-    context.validate()
+        fault.setattr(Product, "run", run)
+        result = agent.arun(context, prompt).join() if background else agent.run(context, prompt)
+    assert result.status is expected
+    preserved = [prompt, answer] if with_output else []
+    assert context.turns == [old, *preserved]
+    snapshot = result.getTurns()
+    assert snapshot == preserved
+    if with_output:
+        submitted, partial = snapshot
+        assert submitted is context.turns[1] is prompt
+        assert partial is context.turns[2] is answer
+    assert agent.run(context, Prompt("retry") if with_output else prompt).status is Status.SUCCEEDED
+    assert snapshot == preserved
+    snapshot.clear()
+    assert result.getTurns() == preserved
 
 
 class Report(CliTool):
@@ -455,16 +404,16 @@ def test_cli_reader_can_subscribe_before_tool_registration(cli_builder, monkeypa
 
     def delayed_start(self, socket_path):
         starting.set()
-        assert allow_start.wait(5)
+        if not allow_start.wait(5):
+            raise TimeoutError("test did not release tool startup")
         return start(self, socket_path)
 
-    def run(self, execution, actx, hctx, result, on_turn=None):
+    def run(self, execution, hctx, emit):
         running.set()
-        assert finish.wait(5)
-        return Status.FAILED
+        return Status.FAILED if finish.wait(5) else Status.TIMEOUT
 
     monkeypatch.setattr(Report, "start", delayed_start)
-    monkeypatch.setattr(Product, "_run", run)
+    monkeypatch.setattr(Product, "run", run)
     with Agent(cli_builder) as agent:
         result = agent.arun(AgentContext(), "report")
         reader = None
@@ -493,7 +442,7 @@ def test_cli_reader_can_subscribe_before_tool_registration(cli_builder, monkeypa
         finally:
             allow_start.set()
             finish.set()
-            list(result.getTurnsIter())
+            result.join()
             if reader is not None:
                 reader.join(5)
 
@@ -520,17 +469,16 @@ def test_cli_skill_conflict_and_cleanup_after_aborted_round(cli_builder, monkeyp
             raise NotImplementedError
         return ProductContext()
 
-    def run(self, execution, actx, hctx, result, on_turn=None):
+    def run(self, execution, hctx, emit):
         running.set()
-        assert execution.waitForCancellation(timeout=5)
-        return Status.CANCELLED
+        return Status.CANCELLED if execution.waitForCancellation(timeout=5) else Status.TIMEOUT
 
     with Agent(cli_builder) as instance:
         operation = getattr(instance, entry)
         args = (context,) if entry == "tokenUsage" else (context, prompt)
         with monkeypatch.context() as fault:
             fault.setattr(Serializer, "serialize", serialize)
-            fault.setattr(Product, "_run", run)
+            fault.setattr(Product, "run", run)
             with pytest.raises(ValueError):
                 operation(*args)
             assert context.toJson() == with_conflict
@@ -543,12 +491,10 @@ def test_cli_skill_conflict_and_cleanup_after_aborted_round(cli_builder, monkeyp
                     assert running.wait(3)
                 finally:
                     instance.cancel()
-                    turns = list(observed.getTurnsIter())
-                assert turns == []
+                    observed.join()
                 assert observed.status is Status.CANCELLED
             elif entry == "run":
                 assert observed.status is Status.UNSUPPORTED
-                assert list(observed.getTurnsIter()) == []
             else:
                 assert observed is None
 

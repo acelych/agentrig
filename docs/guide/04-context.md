@@ -56,12 +56,12 @@ with Agent(builder) as agent:
 
 ## 审计本轮新增记录
 
-第二轮只是让 Agent 给出方案。它有没有顺手把连接池也改了？直接查 `r2.turns`，不用先记住第一轮结束时历史有多长：
+第二轮只是让 Agent 给出方案。它有没有顺手把连接池也改了？直接查 `r2.getTurns()`，不用先记住第一轮结束时历史有多长：
 
 ```python
 from agentrig import BashToolCall, EditToolCall, Status, ToolCall, WriteToolCall
 
-for turn in r2.turns:
+for turn in r2.getTurns():
     if isinstance(turn, EditToolCall):
         print(f"编辑 {turn.path}:{turn.line}")
     elif isinstance(turn, WriteToolCall):
@@ -72,7 +72,7 @@ for turn in r2.turns:
         print(f"工具未成功 {type(turn).__name__}: {turn.error}")
 ```
 
-`r2.turns` 的范围到第二轮结束就定了，第三轮再多跑十条命令也不会混进来。不过它和 `ctx.turns` 引用同一批对象。你若改掉某条记录的正文，从两边看到的内容都会变。
+`r2.getTurns()` 每次都返回一个新列表。第三轮再多跑十条命令，也不会混进第二轮的结果。列表里的元素和 `ctx.turns` 中的是同一批对象。你若改掉某条记录的正文，从两边看到的内容都会变。
 
 上面的 `usage` 是在 Agent 关闭前查询的上下文用量。产品无法给出准确的 token 数时，`agent.tokenUsage(ctx)` 返回 `None`。
 
@@ -83,13 +83,15 @@ for turn in r2.turns:
 ```python
 from agentrig import SubagentToolCall
 
-for call in r2.turns:
+for call in r2.getTurns():
     if isinstance(call, SubagentToolCall):
         print(call.prompt, call.output)
         child = r2.subagent_ctxs.get(call.session_id)
         if child is not None:
             print([t.command for t in child.turns if isinstance(t, BashToolCall)])
 ```
+
+为什么用 `call.session_id` 找子会话？主代理可能要求 A 接着查日志，但 OpenCode 找不到 A，另开了 B。这时 `call.requested_session_id` 仍是 A，`call.session_id` 是 B，日志检查的过程要去 B 里找。
 
 只有回执也能恢复父会话。子会话取不到，不能据此断言它没跑过命令。需要留存子代理的工作过程时，单独保存 `child`；保存父会话不会递归打包所有子会话。
 

@@ -79,7 +79,7 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext
 builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 with Agent(builder) as agent:
     result = agent.run(AgentContext(), ("从项目说明中找出示例入口", ["README.md"]))
-    print(result.status.name, len(result.turns))
+    print(result.status.name, len(result.getTurns()))
 ```
 
 这里有两个不同的选择：`default()` 决定用哪个产品和模型，`workspace(Path.cwd())` 决定从哪里读 `README.md`。全局配置不会替你选定某个仓库。

@@ -143,21 +143,22 @@ class AcmeHarness(Harness):
         return Status.SUCCEEDED
 ```
 
-回到开头那半句话：进程可以返回 `SUCCEEDED`，但缺少 `ACME_DONE`，产品会返回 `FAILED`。本例没有其他输出，所以收尾后 `result.turns` 为空，原历史里也不会多出一个孤立的问题。
+回到开头那半句话：进程可以返回 `SUCCEEDED`，但缺少 `ACME_DONE`，产品会返回 `FAILED`。本例没有其他输出，所以收尾后 `result.getTurns()` 为空，原历史里也不会多出一个孤立的问题。
 
-回答完整时，`emit(reply)` 让基类调用 `AcmeSerializer.deserialize`。它写进历史的 `Answer` 就是调用方从 `result.turns` 读到的那个对象。`return Status.SUCCEEDED` 则告诉 Agent，`acme` 已经正常结束。
+回答完整时，`emit(reply)` 让基类调用 `AcmeSerializer.deserialize`。读者会收到两条 `UPDATED` 事件，分别引用原来的 `Prompt` 和刚写入历史的 `Answer`。`return Status.SUCCEEDED` 则告诉 Agent，`acme` 已经正常结束。
 
-### 如果子代理先交了答案，稍后才结束呢？
+### 同一个子代理能再次工作吗？
 
-假设产品还能派一个子代理查日志。它先回了一句“连接池已满”，过了一会儿才发来结束消息。产品确认这两条消息属于同一个子会话后，可以分两次报告：
+假设要给上面的纯文本助手增加子代理工具。先让 A 查连接池，再让它查泄漏。需要让 Serializer 能把父会话收到的两份工具回执分别还原为 `SubagentToolCall`。它们共用 `session_id`，各有一个 `call_id`。下面用四份原生增量演示交付顺序：
 
 ```python
-emit(reply, session_id=child_id)
-# 稍后，产品确认这个子代理已经成功结束
-emit(None, session_id=child_id, status=Status.SUCCEEDED)
+emit(pool_reply, session_id=child_id)
+emit(pool_receipt)  # 父代理收到第一次调用的回执
+emit(leak_reply, session_id=child_id)
+emit(leak_receipt)  # 同一个 A，另一个 call_id
 ```
 
-第二次没有新内容，读者只收到结束通知，历史里只有一句“连接池已满”。如果回答和结束消息一起到，用一次 `emit(reply, session_id=child_id, status=Status.SUCCEEDED)` 即可。只拿到回答时就只报回答。主会话仍可继续排查是谁占满了连接池。
+`Harness` 根据每份回执的 `status` 通知读者。A 再次工作时会重新发出 `RUNNING`，内容接着写入原来的子上下文。像 OpenCode 那样先拿到父回执、再拿到一份合并的子会话导出时，只提交一次子历史，无需为了配对回执而拆分或重复发送。
 
 ## 怎样让应用选到这个产品？
 
@@ -195,7 +196,7 @@ builder = AgentConfigBuilder().harness.name("acme")
 ctx = AgentContext()
 with Agent(builder) as agent:
     result = agent.run(ctx, "三个测试都在创建同一张表时失败，先查什么？")
-    print(result.status.name, [t.content for t in result.turns if isinstance(t, Answer)])
+    print(result.status.name, [t.content for t in result.getTurns() if isinstance(t, Answer)])
 ```
 
 ---

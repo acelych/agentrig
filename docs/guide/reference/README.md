@@ -19,7 +19,7 @@
 | --- | --- | --- | ---: |
 | 一、配置构建器 | [01-builders.md](./01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`、`CliToolConfigBuilder` | 5 |
 | 二、配置值与模型规格 | [02-config-values.md](./02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` | 7 |
-| 三、运行时、执行设施与 CLI 工具 | [03-runtime.md](./03-runtime.md) | `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` | 7 |
+| 三、运行时、执行设施与 CLI 工具 | [03-runtime.md](./03-runtime.md) | `Agent`、`AgentResult`、`AgentEvent`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` | 8 |
 | 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall` | 21 |
 | 五、Harness 扩展契约与内置产品 | [05-harness-contracts.md](./05-harness-contracts.md) | `RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`、`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`、`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext` | 14 |
 
@@ -38,6 +38,6 @@
 ## 命名规则
 
 - **类名**：`PascalCase`，例如 `AgentConfigBuilder`、`BashToolCall`。
-- **字段名**：`snake_case`，例如 `owns_workspace`、`added_turn_ids`、`api_format`。
-- **方法名**：`lowerCamelCase`，例如 `getEnv()`、`selectEffort()`、`getTurnsIter()`、`getProvidedModelList()`。
+- **字段名**：`snake_case`，例如 `owns_workspace`、`session_id`、`api_format`。
+- **方法名**：`lowerCamelCase`，例如 `getEnv()`、`selectEffort()`、`getTurns()`、`getProvidedModelList()`。
 - **唯一例外**：构建器上与静态字段同名的读写方法沿用字段名，如 `env.env_vals()`。

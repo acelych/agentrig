@@ -50,20 +50,27 @@ classDiagram
         }
     }
     namespace Utils {
+        class AgentEvent {
+            <<value object>>
+            +AgentEvent(status, turn=None, session_id=None)
+            +status : Status
+            +turn : Optional~TurnContext~
+            +session_id : Optional~String~
+            +timestamp : datetime
+        }
         class AgentResult {
             +status : Status
-            +turns : List~TurnContext~
             +subagent_ctxs : Dict~String,AgentContext~
             +clits : Dict~String,CliToolResult~
-            +events : List&lt;Tuple&lt;Status, Optional&lt;String&gt;&gt;&gt;
+            +events : List~AgentEvent~
             -_condition : Condition
             -_finished : bool
             -_clits_names : Set~String~
-            -_publish(status, session_id=None)
+            -_publish(status, turn=None, session_id=None)
             +join() AgentResult
-            +getTurnsIter(session_id=None) Iterator~TurnContext~
+            +getTurns(session_id=None) List~TurnContext~
             +getClitsIter(clits_name : String) Iterator~JsonValue~
-            +getEventIter() Iterator&lt;Tuple&lt;Status, Optional&lt;String&gt;&gt;&gt;
+            +getEventIter() Iterator~AgentEvent~
         }
         class AgentConfig {
             +AgentConfig(*, harness, provider, env, builder)
@@ -271,6 +278,7 @@ classDiagram
             +agent_type : String
             +description : String
             +prompt : String
+            +requested_session_id : Optional~String~
             +output : String
             +session_id : Optional~String~
         }
@@ -511,8 +519,10 @@ classDiagram
     Agent ..> AgentContext : 暂存 Prompt／无主输出时移除
     Agent ..> AgentResult : «create»
     Agent ..> AgentConfigBuilder : 构造参数
-    AgentResult --> Status : status／events
-    AgentResult o-- "0..*" TurnContext : turns
+    AgentResult --> Status : status
+    AgentResult *-- "0..*" AgentEvent : events
+    AgentEvent --> Status : status
+    AgentEvent --> "0..1" TurnContext : turn／仅 UPDATED 引用原记录
     AgentResult o-- "0..*" AgentContext : subagent_ctxs
     AgentResult o-- "0..*" CliToolResult : clits
     CliTool --> AgentConfig : cfg
@@ -577,6 +587,7 @@ classDiagram
     CustomToolCall --|> ToolCall
     Harness ..> AgentContext : 原会话投影与增量写回
     Harness ..> AgentResult : 交付主记录／登记子会话并通知
+    Harness ..> SubagentToolCall : 按本轮父会话回执结束一次子调用
     Harness ..> Status : 返回产品执行状态
     Harness ..> TurnContext : 共享新增记录引用
     Harness ..> Execution : 传给产品 run

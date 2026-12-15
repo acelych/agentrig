@@ -17,7 +17,7 @@ with Agent(builder) as agent:
     result = agent.run(context, ("根据项目说明，列出运行第一个示例的步骤。", ["README.md"]))
 
 if result.status is Status.SUCCEEDED:
-    for turn in result.turns:
+    for turn in result.getTurns():
         if isinstance(turn, Answer):
             print(turn.content)
 else:
@@ -31,7 +31,7 @@ else:
 - `AgentConfigBuilder` 是配置草稿。可以在创建 Agent 前选择产品、模型和工作区。读取产品默认配置时可能探测本机 CLI。
 - `Agent(builder)` 在构造时创建运行配置、执行后端和命令环境；退出 `with` 时关闭服务并清理自有资源。
 - `AgentContext` 是对话记录，由你自己创建和保管。即使关闭了 `Agent`，对话内容依然留在 `context` 里，随时可以存盘，也可以交给下一个换了模型的 `Agent` 继续执行。
-- `AgentResult` 记录本轮状态、新增记录、子会话、CLI 工具结果和事件。用 `arun` 启动后，随时可以调用 `result.join()` 等本轮结束。
+- `AgentResult` 记录本轮状态、事件、子会话和 CLI 工具结果。用 `getTurns()` 取已交付的记录，`getEventIter()` 看进度，`join()` 等本轮结束。
 
 ```mermaid
 flowchart LR
@@ -72,7 +72,7 @@ flowchart LR
 | [手册目录](reference/README.md) | 建模类型的总索引、导入规则与命名约定 |
 | [01. 配置构建器](reference/01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`、`CliToolConfigBuilder` |
 | [02. 配置值与模型规格](reference/02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` |
-| [03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md) | `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` |
+| [03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md) | `Agent`、`AgentResult`、`AgentEvent`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` |
 | [04. 上下文与轮次模型](reference/04-context-turns.md) | `AgentContext`、工具声明、常驻材料、交互及工具记录 |
 | [05. Harness 扩展契约与内置产品](reference/05-harness-contracts.md) | `RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`，以及 Native 与 OpenCode 两套产品 |
 

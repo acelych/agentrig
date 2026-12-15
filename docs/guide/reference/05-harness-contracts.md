@@ -97,7 +97,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 #### 在运行中报告进展
 
-`emit(fragment, *, session_id=None, status=None) -> None` 由基类提供，仅在这次 `run` 内按顺序调用。主会话用 `emit(fragment)`。子会话指定产品的 `session_id`，已知如何结束时再带上 `status`。最后只有结束消息时，用 `emit(None, session_id=child, status=end)`；子会话须已登记，结束后不能再报告。详见[四种调用方式](../../AGENT.md#32-harness-通信契约)。
+`emit(fragment, *, session_id=None) -> None` 由基类提供，仅在这次 `run` 内按顺序调用。主会话用 `emit(fragment)`，子会话用 `emit(fragment, session_id=child)`。一次子调用的结束状态来自父会话新增的 `SubagentToolCall`。`call_id` 区分调用，`session_id` 关联可复用的子历史。详见[交付顺序](../../AGENT.md#32-harness-通信契约)。
 
 `fragment` 是原生片段。基类选定目标并调用 `deserialize`，即使后半段出错，也交付前面已经写入的记录。子会话先登记再通知，只报进展时不推断成功。产品无需接触公共历史或结果列表。
 
@@ -223,14 +223,15 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   1. **准备隔离运行目录并导入会话**：在当前 Agent 的缓存目录内创建临时 `run-*` 子目录，生成配置 overlay（含供应商、模型与权限）和导出格式会话文件，通过 `execution.execute(["opencode", "import", ...])` 导入；
   2. **执行与观测缓存**：执行 `opencode run --format json --auto ...`，通过 stdin 传入消息，在 `on_stdout` 中将事件交给 `readEvent(line)` 缓存；NDJSON 无法可靠区分回答、压缩摘要和内部用户消息，因此此时不交付 turn。
   3. **导出核对与终态裁定**：运行结束或取消收尾时调用有界 `export`，核对导入消息和已观测 part，再分类交付普通输出与 `Compaction`。坏记录之前可验证的前缀保留；真实失败优先于不支持，取消后收尾不重启模型会话。临时目录在 `finally` 清理。
-- **交付时机**：核对导出后才用 `emit` 提交本轮片段。摘要与内部续跑不进入最终答案。恢复子会话时，先核对父会话的委派记录与子导出的 `id`、`parentID`。仅当没有错误、末条是普通助手消息且 `finish="stop"`，才可报告成功。若最后一个工具仍在运行，保留此前完整的记录，不补造回执或成功通知。
+- **交付时机**：核对导出后才用 `emit` 提交本轮片段。主会话成功要求没有错误、末条是普通助手消息且 `finish="stop"`。恢复子会话时，先核对父会话的工具调用与子导出的 `id`、`parentID`。同一子会话只导出一次。子历史中途损坏时只交付此前完整的记录，调用结果仍看父代理收到的回执。没有回执时不补造结束通知。
+- **续调记录**：`SubagentToolCall.requested_session_id` 保存请求里的 `task_id`，重放时只在原请求带有该参数时写回。`session_id` 来自回执的 `metadata.sessionId`。同一子会话的多次调用按各自的 `call_id` 报告结果。如果请求指定 A，实际返回 B，事件归 B。没有返回会话编号时，只在父会话记录这次调用。带有其他无法表达的参数（如 `command`）的完整调用仍用 `CustomToolCall` 保存。
 
 ### 13. `OpenCodeSerializer`
 
 **定义位置**：`agentrig/harness/entry/opencode/serializer.py`（继承 `HarnessSerializer`）
 
 - `serialize(context, workspace) -> OpenCodeContext`：把 `persist` 和历史 `turns` 编码为 OpenCode 可导入的会话文档；若包含 OpenCode 无法表达的字段（如非空 `BashToolCall.input` 或 `stderr`），抛出 `NotImplementedError`。
-- `deserialize(actx, hctx)`：合入核验后的产品片段，压缩标记与摘要配对，引用公共 turn 身份；无法表达的结构明确拒绝。
+- `deserialize(actx, hctx)`：合入核验后的片段，压缩标记与摘要配对。完整的陌生工具用 `CustomToolCall` 保存，后面的回答照常读取。缺少工具名称、调用 ID 或必要回执时，保留此前的有效记录，后续回答不写入历史，主会话返回 `FAILED`。`completed` 的 `output` 可以是空字符串。子会话单独核对身份。
 - `standardToolState(turn, now) -> tuple[str, dict]`（类方法）：正向将 8 种标准工具调用投影为 OpenCode 原生 `(tool_name, state)`，同时供 `serialize()` 正向编码与 `standardToolCall()` 无损往返校验复用。
 - `standardToolCall(part, status, error)`：还原标准工具调用并回验无损往返，无法标准化时用 `CustomToolCall` 保留原生信息。
 - `tokenUsage(context: OpenCodeContext, unit: str) -> int | None`：当前返回 `None`。

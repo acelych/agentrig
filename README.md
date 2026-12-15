@@ -11,7 +11,7 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
 builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 with Agent(builder) as agent:
     result = agent.run(AgentContext(), ("根据项目说明总结核心模块", ["README.md"]))
-    for turn in result.turns:
+    for turn in result.getTurns():
         if isinstance(turn, Answer):
             print(turn.content)
 ```

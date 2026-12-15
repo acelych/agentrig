@@ -1,6 +1,6 @@
 # 三、运行时、执行设施与 CLI 工具
 
-本节涵盖 `Agent`、`AgentResult`、`Status`、`Execution`、`ExecutionResult`、`CliTool` 与 `CliToolResult`。
+本节涵盖 `Agent`、`AgentResult`、`AgentEvent`、`Status`、`Execution`、`ExecutionResult`、`CliTool` 与 `CliToolResult`。
 
 > `Status` 和 CLI 工具按轮起停遵循[统一执行状态契约](../../AGENT.md#31a-统一执行状态)。
 
@@ -67,10 +67,10 @@ ctx = AgentContext()
 builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 with Agent(builder) as agent:
     result = agent.arun(ctx, ("根据项目说明列出示例入口", ["README.md"]))
-    for item in result.getTurnsIter():
-        if isinstance(item, Answer):
-            print("回复:", item.content)
-    print("状态:", result.status.name, "新增轮次:", len(result.turns))
+    for event in result.getEventIter():
+        if event.session_id is None and isinstance(event.turn, Answer):
+            print("回复:", event.turn.content)
+    print("状态:", result.status.name, "主会话新增记录:", len(result.getTurns()))
 ```
 
 ### 使用约定
@@ -83,7 +83,7 @@ with Agent(builder) as agent:
 
 ## 2. `AgentResult`
 
-**入口**：`from agentrig import AgentResult`（定义于 `agentrig/utils/result.py`）
+**入口**：`from agentrig import AgentEvent, AgentResult`（定义于 `agentrig/utils/result.py`）
 
 ### 契约
 
@@ -92,15 +92,20 @@ with Agent(builder) as agent:
 - **构造方法**：`AgentResult()`，初始状态为 `Status.PENDING`。
 - **实例属性**
   - `status: Status`：合法子集与转换见[统一执行状态](../../AGENT.md#31a-统一执行状态)。
-  - `turns: list[TurnContext]`：首条有效主会话输出前为空，之后以本轮 `Prompt` 开头。元素与调用方历史里的对象相同。没有输出时 `getTurnsIter()` 在收尾后直接结束。
   - `subagent_ctxs: dict[str, AgentContext]`：按产品会话 ID 直接查找各层已取得的子上下文，包含尚未形成完整委派回执时已核验的记录。
   - `clits: dict[str, CliToolResult]`：只收录本轮已启动工具的结果。它与 `builder.clits` 使用相同的名称，后者保存装配声明。
-  - `events: list[tuple[Status, str | None]]`：按发生顺序追加的通知。主会话对应 `None`，子会话对应 `subagent_ctxs` 中的键。
+  - `events: list[AgentEvent]`：按交付顺序追加本轮主、子会话事件。调用方只读。
 - **观察方法**
   - `join() -> AgentResult`：阻塞到主终态发布，返回自身。可重复调用或同时等待，不消费记录。中断等待不会取消任务。
-  - `getTurnsIter(session_id=None) -> Iterator[TurnContext]`：默认读取主会话本轮记录。指定子会话时，收到该子会话的结束通知或本轮结束后，读完余项即退出。
+  - `getTurns(session_id=None) -> list[TurnContext]`：立即从事件筛选指定会话已交付的记录，默认主会话。每次返回新列表，记录仍是历史中的原对象。没有匹配项时返回空列表。
   - `getClitsIter(clits_name: str) -> Iterator[JsonValue]`：按接受顺序交付提交，服务退出后读完余项即结束。未知名称抛 `KeyError`；已配置但尚未启动时可以等待。
-  - `getEventIter() -> Iterator[tuple[Status, str | None]]`：从第一条开始，读到当前末尾等待。**终态事件也不关闭此迭代器**，调用方显式 `break`。有限回看直接用 `result.events`。
+  - `getEventIter() -> Iterator[AgentEvent]`：从第一条开始，读到当前末尾等待。读完主会话的终态事件后自动结束。子会话终态不影响迭代。
+
+### `AgentEvent`
+
+`AgentEvent(status, turn=None, session_id=None)` 的字段只读。`status` 是 `Status`；`turn` 在 `UPDATED` 时必须是原 `TurnContext`，其他状态只能为 `None`；`session_id` 为主会话的 `None` 或子会话的非空产品 ID。第一次交付问题和回答时，读者会依次得到两条 `UPDATED`，分别引用原 `Prompt` 和 `Answer`。
+
+`timestamp: datetime` 在创建事件时自动记录带时区的 UTC 时间，不需要传入。按 `events` 的顺序回放。一次子调用结束后，同一 `session_id` 仍可出现新的 `RUNNING`。
 
 ### 为什么这样设计
 
@@ -115,10 +120,10 @@ from agentrig import Answer, Status
 
 result = agent.run(ctx, "运行单元测试并总结失败原因")
 if result.status is Status.SUCCEEDED:
-    for answer in (t for t in result.turns if isinstance(t, Answer)):
+    for answer in (t for t in result.getTurns() if isinstance(t, Answer)):
         print(answer.content)
 elif result.status.base() is Status.CANCELLED:
-    print(f"已取消，保留了 {len(result.turns)} 条已提交轮次")
+    print(f"已取消，主会话保留了 {len(result.getTurns())} 条记录")
 else:
     print("未完成：", result.status.name)
 ```

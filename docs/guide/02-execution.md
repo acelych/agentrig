@@ -39,7 +39,7 @@ with Agent(builder) as agent:
     result = agent.run(ctx, task)
 
     if result.status is Status.SUCCEEDED:
-        for turn in result.turns:
+        for turn in result.getTurns():
             if isinstance(turn, Answer):
                 print(turn.content)
     elif result.status.base() is Status.UNSUPPORTED:
@@ -60,7 +60,10 @@ from agentrig import Agent, AgentContext, Answer, BashToolCall, ToolCall
 with Agent(builder) as agent:
     ctx = AgentContext()
     result = agent.arun(ctx, task)
-    for item in result.getTurnsIter():
+    for event in result.getEventIter():
+        if event.session_id is not None:
+            continue
+        item = event.turn
         if isinstance(item, BashToolCall):
             print(f"[命令] {item.command} -> {item.exit_code}")
         elif isinstance(item, ToolCall):
@@ -68,33 +71,30 @@ with Agent(builder) as agent:
         elif isinstance(item, Answer):
             print(f"[回复] {item.content}")
 
-print(f"[结束] {result.status.name}，新增记录 {len(result.turns)} 条")
+print(f"[结束] {result.status.name}，主会话新增 {len(result.getTurns())} 条记录")
 ```
 
-现在可以回答开头的问题了。只要那条命令已作为记录交付，面板就能看到它。每次调用 `result.getTurnsIter()` 都从本轮第一条记录读起，追上进度后再等下一条。两位读者看到的是同一批对象，互不抢占。即使谁都不读，Agent 也照常工作。
+现在可以回答开头的问题了。即使面板晚开两分钟，它也能从第一条事件读起，那条命令就保存在对应的 `event.turn` 里。每位读者都有自己的进度，追上后等待新事件。主会话收尾后，循环读完最后一条事件就自动退出。
 
-`getTurnsIter()` 等到首条有效输出后，先交付你提交的 `Prompt`，再交付输出。Native 在模型响应和工具结果可用时逐步交付。OpenCode 需要核验最终导出，才能把普通回答、压缩摘要和内部续跑提示分开。窗口里暂时没有新行，不能据此判断进程卡住了。
+首条有效输出到达时，你会先读到一条带 `Prompt` 的更新，再读到带输出的更新。Native 在模型响应和工具结果可用时逐步交付。OpenCode 需要核验最终导出，才能把普通回答、压缩摘要和内部续跑提示分开。窗口里暂时没有新行，不能据此判断进程卡住了。
 
 ### 哪个会话有了新记录？
 
 如果检查夹具和数据库连接的工作分给了不同子代理，你可以在 `arun` 返回后用下面的循环替换上例的主记录循环。事件告诉你哪份记录有更新；产品能否在运行中交付子会话，取决于何时能核验它们。例如 OpenCode 通常要等到导出时才有这些记录。
 
 ```python
-from agentrig import Status
-
-for status, session_id in result.getEventIter():
-    if session_id is not None:
-        child = result.subagent_ctxs[session_id]
-        print(session_id, status.name, len(child.turns))
-    elif status not in (Status.PENDING, Status.RUNNING, Status.UPDATED):
-        print("主会话结束：", status.name)
-        break
+for event in result.getEventIter():
+    source = event.session_id or "主会话"
+    when = event.timestamp.isoformat()
+    if event.turn is None:
+        print(when, source, event.status.name)
+    else:
+        print(when, source, type(event.turn).__name__, event.turn.id)
 ```
 
-有两个容易混淆的地方。首先，一名子代理检查完了，另一名可能刚开始，所以要看清事件属于谁。其次，事件告诉你“有更新”，你按 ID 去读时，子会话可能又多了两条记录。要逐条显示，用 `result.getTurnsIter(session_id)`；只想回看通知顺序，直接遍历 `result.events`。
+子代理 A 查完连接池后，主代理又请它查泄漏。面板上可以先看到 A 的 `SUCCEEDED`，后来又看到 A 的 `RUNNING`。前一次成功只结束那次调用，循环继续。`result.getTurns(session_id)` 能取到 A 在本轮交付的全部记录；不传 ID 就只取主会话。
 
-> [!IMPORTANT]
-> `getEventIter()` 会一直等下一条通知，看到主会话终态也不会自行退出。上例中的 `break` 是调用方选择的退出条件。别用 `list(result.getEventIter())` 读取历史。
+`timestamp` 是事件交付时的 UTC 时间。OpenCode 可能一次导出两次调用的记录，面板上两条事件的时间接近，不能用差值估算查泄漏花了多久。按收到的顺序显示即可。
 
 如果你关心的是三道计算题已经答了几题，[乘法示例](../../examples/clitool_multiplication.py) 登记的工具名是 `multiply`。用 `result.getClitsIter("multiply")` 可以逐条读取工具接受的 JSON。工具停止后仍要等主会话收尾，详见[自定义 CLI 工具](06-clitool.md)。
 
@@ -111,7 +111,8 @@ from agentrig import Agent, AgentContext, Status, ToolCall
 
 with Agent(builder) as agent:
     result = agent.arun(AgentContext(), "逐个排查失败的测试")
-    for item in result.getTurnsIter():
+    for event in result.getEventIter():
+        item = event.turn
         if isinstance(item, ToolCall) and item.status.base() is Status.FAILED:
             agent.cancel()
             break
@@ -120,7 +121,9 @@ with Agent(builder) as agent:
 print("收尾完成：", result.status.name)
 ```
 
-`cancel()` 请求停止，`break` 关掉面板，`join()` 等收尾。三件事可以分开做。停止显示后又完成的工具调用仍能在 `result.turns` 里看到。若产品到最后才交付记录，看到失败时任务可能已经结束；要响应停止按钮，可以从控制线程直接调用 `agent.cancel()`。
+`cancel()` 请求停止，`break` 关掉面板，`join()` 等收尾。上例遇到主会话或子会话的工具失败都会请求取消。停止显示后交付的记录仍能在 `result.events` 里看到。若产品到最后才交付记录，看到失败时任务可能已经结束；要响应停止按钮，可以从控制线程直接调用 `agent.cancel()`。
+
+`agent.cancel()` 停止的是调用时正在执行的任务。复用同一个 Agent 时，先撤销上一轮的停止按钮或定时器，等已经进入的回调退出，再启动下一轮。否则旧按钮的迟到请求可能停掉新任务。
 
 用 `agent.run()` 等待时按 Ctrl+C，Agent 会先取消本轮、等收尾，再把 `KeyboardInterrupt` 抛给你。自己调用 `result.join()` 时，Ctrl+C 只打断等待。若还想停掉任务，在 `with` 内捕获中断，调用 `agent.cancel()` 和 `result.join()` 后再抛出。
 
@@ -159,8 +162,10 @@ async def run_with_budget(builder):
 
 参数类型不对、`prompt.id` 重复或上下文正被占用时，调用直接抛异常，历史不变。执行开始后，看本轮有没有产生有效的主会话输出：
 
-- **没有输出**：例如投影时发现日志文件缺失，或在第一条输出前取消。收尾后 `result.turns` 为空，`ctx.turns` 与调用前相同，可以修正问题后复用原 Prompt。
-- **已有输出**：即使只有一条工具调用或推理记录，之后就失败或取消，`ctx.turns` 和 `result.turns` 也会保留本轮 Prompt 与已交付的记录。重试前先核对已完成的工作，新请求使用新的 Prompt ID。
+- **没有输出**：例如投影时发现日志文件缺失，或在第一条输出前取消。收尾后 `result.getTurns()` 为空，`ctx.turns` 与调用前相同，可以修正问题后复用原 Prompt。
+- **已有输出**：即使只有一条工具调用或推理记录，之后就失败或取消，`ctx.turns` 和 `result.getTurns()` 也能看到本轮 Prompt 与已交付的记录。重试前先核对已完成的工作，新请求使用新的 Prompt ID。
+
+例如 Native 在回答被截断时可能已经交付了部分 `Answer`。下一轮会把这段文字作为历史回答交给模型。要判断回答是否完整，还得看当轮的 `result.status`。保存 `ctx` 只保存会话内容，需要事后核对失败原因时请同时记录当轮状态。
 
 想让一次尝试只在成功后成为后续工作的起点，可以显式分支：
 
@@ -208,7 +213,7 @@ AgentRig 不内置多 Agent 编排引擎。消息总线、任务状态机与路�
    from agentrig import Answer, Status
 
    def reply(result):
-       return "\n".join(t.content for t in result.turns if isinstance(t, Answer))
+       return "\n".join(t.content for t in result.getTurns() if isinstance(t, Answer))
 
    def review_loop(coder, reviewer, coder_ctx, reviewer_ctx):
        task = "设计一个纯标准库的 TTL 缓存，说明过期键何时回收。"

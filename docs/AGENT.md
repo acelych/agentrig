@@ -61,17 +61,22 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 `AgentResult.join() -> AgentResult` 等到本轮发布主终态，返回自身。可以重复等待，也可以多人同时等待；已结束时立即返回。它与读者共用本轮的条件通知，不消费记录，不持有工作线程或执行句柄。
 
-`AgentResult` 只有五个公开字段。生产者不依赖读者推进。列表只追加，观察者只读；每个迭代器从头独立计数，读到末尾按条件等待，不持锁跨越 `yield`。`_publish` 在记录可见后追加事件并唤醒等待者。
+从根包导入 `AgentEvent`。`AgentEvent(status, turn=None, session_id=None)` 是不可变的事件记录。`status` 为 `Status`，仅 `UPDATED` 必须且只能引用一条已写入的 `TurnContext`；纯状态事件的 `turn` 为 `None`。主会话的 `session_id` 为 `None`，子会话用非空产品 ID。事件固定的是交付时的关联，后续编辑同一条记录仍可见。
+
+`timestamp` 是事件创建时自动取得的 UTC `datetime`，带时区，不作为构造参数。它记录 AgentRig 交付事件的时刻。回放按 `events` 的顺序，时间相同也不重排。OpenCode 批量导出时不能据此推算工具的实际执行时间。
+
+`AgentResult` 只维护以下四个公开字段。生产者不依赖读者推进。`_publish` 在记录可见后追加事件并唤醒等待者。
 
 | 字段 | 含义与读取方式 |
 | --- | --- |
 | `status` | 本轮状态。必要收尾结束、运行占用释放后发布主终态。清理失败时上下文仍可复用，原 Agent 只允许重试关闭。 |
-| `turns` | 本轮保留在主上下文中的同一批对象。首条有效输出到达时先交付 `Prompt`，再交付输出；没有输出时列表为空。`getTurnsIter()` 在收尾后读完剩余记录即结束。后续运行不扩展旧列表，编辑共享对象仍可见。 |
-| `subagent_ctxs` | 各层子会话按产品 session ID 扁平索引。`getTurnsIter(session_id)` 在该子会话或本轮结束后读完余项即退出；子记录不进入父历史。 |
+| `subagent_ctxs` | 各层子会话按产品 session ID 扁平索引，保留独立历史和常驻内容，子记录不进入父历史。 |
 | `clits` | 已启动工具名称到本轮 `CliToolResult` 的字典。`getClitsIter(clits_name)` 读取接受的 JSON 值（包括 null），不重复验证或复制。 |
-| `events` | 追加式 `list[tuple[Status, str 或 None]]`，主会话用 `None`，子会话用对应键。`getEventIter()` 从第一项观察，读到末尾等待，终态也不自动退出。调用方显式 break，有限回看直接遍历 `events`。 |
+| `events` | 按交付顺序追加的 `list[AgentEvent]`，是本轮逐条交付的唯一记录。观察者只读。 |
 
-主记录和 CLI 读者须能在失败、零输出、取消及部分启动时结束等待。已配置但尚未启动的工具与未知名称应区分；未知名称抛 `KeyError`。事件历史只保留状态与来源，不复刻 turn。协调字段只负责唤醒、判定收尾边界及识别待启动工具，不保存平行结果副本。
+`getTurns(session_id=None)` 按事件顺序筛选指定会话已交付的记录，默认主会话。每次立即返回新列表，元素仍是原对象；没有匹配项时返回空列表。后续追加不扩展已返回的列表，后续轮次不扩展旧结果。
+
+`getEventIter()` 从第一项开始，每位读者独立计数，追上进度后按条件等待，不持锁跨越 `yield`。主终态也是最后一条事件，交付后自然退出；子会话结束不影响读取。失败、零输出、取消和部分启动也须能结束等待。CLI 工具仍区分尚未启动与未知名称，未知名称抛 `KeyError`。
 
 ### 3.1A 统一执行状态
 
@@ -96,26 +101,28 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 **退出原因由知道它的一方解释。** 产品按自身协议把已确认的原因转成 `Status`。工作线程中未被产品处理的 `SystemExit` 由 Agent 在收尾时归类：无参、`None` 或整数 0 表示提前退出，其余原因不明的值（包括 1、字符串）归 `FAILED`。不跨线程重抛。不能仅凭数字 2 或 130 猜原因，也不能把退出码强转成 `Status`。外部命令的原始退出码仍归 `ExecutionResult.returncode`。
 
-主、子会话的终态为 `SUCCEEDED`、`FAILED`、`CANCELLED`、`TIMEOUT`、`UNSUPPORTED`、`REJECTED`，以及仅用于会话的 `FAILED_EARLY_EXIT`、`FAILED_USAGE`、`CANCELLED_INTERRUPT`。按大类处理用 `result.status.base()`；不能确定细分时直接使用相应大类。
+主会话的终态为 `SUCCEEDED`、`FAILED`、`CANCELLED`、`TIMEOUT`、`UNSUPPORTED`、`REJECTED`，以及仅用于会话的 `FAILED_EARLY_EXIT`、`FAILED_USAGE`、`CANCELLED_INTERRUPT`。子代理单次调用的终态取自 `SubagentToolCall.status`，限于前六项。按大类处理用 `result.status.base()`；不能确定细分时直接使用相应大类。
 
 ### 3.2 Harness 通信契约
 
-`Agent.arun` 独占 Agent 和原会话，校验上下文、Prompt 与 ID。受理前拒绝不写历史；受理后暂存本轮 `Prompt`，供投影和压缩引用。此时 `result.turns` 为空。
+`Agent.arun` 独占 Agent 和原会话，校验上下文、Prompt 与 ID。受理前拒绝不写历史；受理后暂存本轮 `Prompt`，供投影和压缩引用。此时 `result.getTurns()` 为空。
 
 工作线程调用 `self._harness(self.exe, context, result)`。基类 `Harness.__call__(execution, actx, result)` 检查参数和设施状态，独占设施，通过 `serialize` 得到产品输入，再调用同一实例的 `run(execution, hctx, emit) -> Status`。产品装配默认指导、工具和技能，驱动原生协议。**运行中用 `emit` 报告新内容，返回时用 `Status` 说明主会话如何结束。**
 
-`emit(fragment, *, session_id=None, status=None)` 是基类为本次调用提供的同步回调，只在产品 `run` 期间按顺序使用。`fragment` 是产品原生 `HarnessContext` 片段。产品选择新增范围和交付时机，不重复提交已导入的历史或本轮输入。
+`emit(fragment, *, session_id=None)` 是基类为本次调用提供的同步回调，只在 `run` 期间按顺序使用。`fragment` 必须是原生 `HarnessContext` 片段。只提交新增内容，不重复提交已导入的历史或本轮输入。
 
 | 产品调用 | 框架交付 |
 | --- | --- |
-| `emit(fragment)` | 将主会话增量合入 `actx`，按写入顺序把同一批记录交给 `result.turns`。 |
-| `emit(fragment, session_id=child)` | 创建或复用独立子上下文。首次取得记录时先登记到 `subagent_ctxs`，再发 `RUNNING`；有新记录再发 `UPDATED`。 |
-| `emit(fragment, session_id=child, status=end)` | 先交付子记录，再报告该子会话的结束状态。 |
-| `emit(None, session_id=child, status=end)` | 只为已登记的子会话报告结束，不调用 `deserialize`，不重复写最后一条记录。 |
+| `emit(fragment)` | 将主会话增量合入 `actx`，按写入顺序为每条新记录发布一个 `UPDATED`。 |
+| `emit(fragment, session_id=child)` | 创建或复用独立子上下文。首次取得记录时先登记到 `subagent_ctxs`，再发 `RUNNING`，然后为每条新增记录发布带该 ID 的 `UPDATED`。 |
 
-**写回与通知由基类一次完成。** 基类调用 `deserialize(target, fragment)`。即使译到一半抛错，也须先交付本次已经追加的记录，再处理错误；不能把尚未译完的片段报成成功。首条主输出到达时，先把暂存的 `Prompt` 和首条输出一起放入结果再通知。推理、完整工具交互和压缩都算主输出；子会话、CLI 提交和状态事件不算。
+**写回与通知由基类一次完成。** 基类调用 `deserialize(target, fragment)`。即使译到一半抛错，也须先交付本次已经追加的记录，再处理错误；不能把尚未译完的片段报成成功。首次主输出到达时，在同一次交付中先为暂存的 `Prompt` 发布事件，再为每条输出发布事件。推理、完整工具交互和压缩都算主输出；子会话、CLI 提交和状态事件不算。
 
-**子会话未必有结论。** `session_id` 是非空产品 ID。`status` 只接受子会话终态，未知就省略。`RUNNING` 和 `UPDATED` 由基类根据实际写入发布。未取得记录不虚构子会话，主会话结束时也不替它补结论。基类在写入前拒绝非法参数、向已结束的会话追加内容或重复报告结束。
+**结束的是一次调用。** `Harness` 从父会话本轮新增的 `SubagentToolCall` 读取 `call_id`、`session_id` 和 `status`。同一父会话中，同一次调用的回执只触发一次结束事件。子会话也可作为父会话。再次调用同一个子代理时，复用 `session_id` 对应的上下文，再发 `RUNNING`。连续提交同一次调用的片段只追加 `UPDATED`。没有回执时不根据子代理的回答猜测调用结果。
+
+**父回执和子记录可能先后到达。** 子记录先到时，收到父回执就发布相应的子调用终态。父回执先到时，先交付这条父记录，等子会话下一批记录交付后再按回执顺序报告各次调用。再次调用也遵守这个顺序。只有一份合并导出时，子记录只交付一次，不猜哪些记录属于哪次调用。已交付过记录的子会话若在 `run` 退出时还有待报告的回执，此时交付这些调用结果。回执表示父代理收到的执行结果，不保证导出的子历史完整。
+
+子会话先交付的常驻内容保留在本轮的子上下文里，直到首条记录到达才将该上下文登记到 `subagent_ctxs` 并通知读者。缺少子 ID 或始终取不到子记录时，仅保留父回执，不虚构子上下文或子事件。
 
 **收尾归 Agent。** 基类核验产品返回的会话终态，非法返回或产品未处理的普通异常按 `FAILED` 处理，退出时释放本次占用。Agent 回收工具；没有主输出就移除暂存的 Prompt，否则即使失败或取消也保留输入及已写入的记录。释放运行占用后，Agent 发布主终态，唤醒 `join()` 的等待者。
 
@@ -161,7 +168,9 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 `Json.validate(value)` 校验内存中的 JSON 值，不修改或复制输入。`Json.copy(value)` 按相同规则生成独立值，将嵌套 `Mapping` 规范化为字典。`ToolDesc.parameters` 与 `CustomToolDesc.custom` 在构造和导出时用 `Json.copy` 隔离外部数据；声明本身仍可编辑。工具记录和 CLI 回调也使用 `Json` 的通用规则，各对象负责自己的字段语义。观察已交付记录不触发复制。
 
-`SubagentToolCall` 记录父会话收到的完整工具交互，保留 `agent_type`、`description`、`prompt`、`output`、可选 `session_id` 和调用身份、状态、错误。无 `context` 字段。父会话保存、加载、重放不需子历史。子会话可在工具闭环前单独登记；不可取得时不造记录。`session_id` 对应产品原生会话（OpenCode `metadata.sessionId`），不同于 `call_id` 和 `AgentContext.id`。从历史取得 ID 并不保证还能续调或获得原有权限。
+`SubagentToolCall` 记录父会话收到的完整工具交互，保留 `agent_type`、`description`、`prompt`、`output` 和调用身份、状态、错误。无 `context` 字段。父会话保存、加载、重放不需子历史。子会话可在工具闭环前单独登记；不可取得时不造记录。
+
+父会话分别保存请求和结果中的两个可选字符串。仅限关键字的 `requested_session_id` 记录请求明确指定的会话编号，默认 `None`。`session_id` 记录实际返回的会话编号，不同于 `call_id` 和 `AgentContext.id`。两者可不同，也可独立缺省。只有 `session_id` 用于查找子历史和发布子事件，缺失时不拿请求编号补齐。从历史取得 ID 并不保证还能续调或获得原有权限。
 
 ## 5. 命令、取消与资源边界
 
@@ -171,11 +180,15 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ### 6.1 OpenCode
 
+`task` 的 `input.task_id` 和 `metadata.sessionId` 分别映射到 `SubagentToolCall.requested_session_id` 和 `session_id`。重放时仅在请求指定过编号时写入 `task_id`，即使调用失败也保留原请求。`task_id` 显式为非字符串、带有无法表达的额外请求参数，或 `metadata.parentSessionId` 与所在会话矛盾时，完整交互仍由 `CustomToolCall` 保存，不据此发布子调用结果。
+
 `import → run --format json --thinking --auto → export`。默认导入转换 `ask` 为 `allow`，保留明确拒绝并禁用 question，直接传入 `ask` 时校验拒绝。无产品导入或权限配置时默认拒绝。保持权限规则顺序及会话拒绝边界。运行临时文件仅在本轮 cache 内生成，退出清理。环境与工厂契约见[产品手册](guide/reference/05-harness-contracts.md)。
 
 NDJSON 是观测证据，不足以区分摘要与回答。核验 export 的会话、导入前缀、父子消息链接、观测 part 和真实完成态后再交付。末条必须为无错误普通 assistant 且 `finish=stop`。取消后可有界导出已完成前缀，取消不会因收尾成功变为成功。坏协议判失败，良构但不能无损表达的结构判不支持；运行失败优先。子会话仅凭可验证的产品证据索引，不保证实时可见。
 
 `Compaction` 以完成的摘要及其父标记定位替换前缀；映射到公共 turn 边界，保留可恢复的尾部与可选自动续跑提示。摘要不计作普通回答，合成续跑不计作用户输入。投影先确定有效历史，再解析附件与技能；不重新生成旧摘要，不重发失效材料。连续压缩不得复活历史；不能映射消息分组、溢出重投、未知内部消息、已裁剪工具结果等明确拒绝。禁用产品 prune，不禁用自动压缩。
+
+先核对工具名和调用 ID，再判断调用是否结束。身份完整但仍在执行的工具不能补造回执。`completed` 需要 `output`，空字符串是有效输出；`error` 需要错误信息。请求与回执完整时，`OpenCodeSerializer` 无法无损转成标准工具类型就用 `CustomToolCall` 保存，继续读取后续消息。缺少工具名、调用 ID 或必要的回执字段时，主会话为 `FAILED`，已写入的记录保留，损坏的调用和后面的回答均不写入历史。独立子会话须另行核对身份。
 
 ### 6.2 Native
 

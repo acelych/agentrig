@@ -1,11 +1,13 @@
 # 迭代交接：执行入口与 Harness 交付
 
-## 从 `5f0d18c` 迁移（设计已更新，代码待实现）
+## 从 `5f0d18c` 迁移
+
+本轮事件接口按议案 #1、#3 迁移：`result.turns` 改为 `result.getTurns()`，`getTurnsIter()` 改为读取 `getEventIter()` 中对应会话的 `event.turn`。每条更新引用一条原记录，主终态交付后迭代结束。`AgentContext.turns` 仍是完整历史。议案 #4 的 OpenCode 工具处理边界见[产品契约](AGENT.md#61-opencode)。
 
 旧版 `acme` 接入实验中，产品把回答写进历史却漏掉 `on_turn`。从空会话运行，结果是 `SUCCEEDED`、`result.turns` 为空、`ctx.turns` 只剩 `Answer`。写回与通知需要一起完成。
 
 - `Agent.arun` 接管 `_start`，去掉 `background`。`run` 调用 `arun` 后等待 `result.join()`，保留调用线程被中断时的取消与收尾。工作线程的 `SystemExit` 改用[执行状态](AGENT.md#31a-统一执行状态)表达，替换原同步重抛预期。
-- 公共流程从 `Harness.run` 移到 `__call__`。产品把 `_run` 换成 `run(execution, hctx, emit)`，用 [emit](AGENT.md#32-harness-通信契约) 交付原生片段及子会话状态。基类负责合入记录并通知，包含译到一半出错前已写入的部分。
+- 公共流程从 `Harness.run` 移到 `__call__`。产品把 `_run` 换成 `run(execution, hctx, emit)`，用 [emit](AGENT.md#32-harness-通信契约) 交付原生片段。议案 #2 方案 3 由 `Harness` 按父会话回执报告每次子调用的结果，同一个子会话可以再次运行。`AgentEvent.timestamp` 自动记录交付时刻。
 
 以下保留上一轮的设计背景和验收记录。
 

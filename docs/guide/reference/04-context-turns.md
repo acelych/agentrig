@@ -169,7 +169,7 @@ version = CustomToolDesc(
 
 #### 契约
 
-抽象基类（`ABC`），既是历史记录元素，也是 `result.getTurnsIter()` 逐项交付的对象。
+抽象基类（`ABC`）。每条 `UPDATED` 事件的 `turn` 和 `result.getTurns()` 列表中的对应元素，都引用历史中的原记录。
 
 - **构造方法**：`TurnContext(id: str | None = None)`，省略时自动生成唯一非空 ID。
 - **属性**：`id: str`。
@@ -363,9 +363,9 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 
 #### 17. `SubagentToolCall`
 - **JSON type**：`"subagent"`
-- **签名**：`SubagentToolCall(call_id, status, agent_type, description, prompt, output="", session_id=None, error=None, *, id=None)`
-- **专属字段**：`agent_type: str`、`description: str`、`prompt: str`、`output: str`、`session_id: str | None`。`call_id` 标记一次委派，`session_id` 用于查 `result.subagent_ctxs`，不等于公共 `AgentContext.id`。
-- **设计目的**：当 OpenCode 等产品内部委派子代理时，把委派指令和汇总结果留在主历史中，不变成黑盒。
+- **签名**：`SubagentToolCall(call_id, status, agent_type, description, prompt, output="", session_id=None, error=None, *, requested_session_id=None, id=None)`
+- **请求**：`agent_type: str`、`description: str`、`prompt: str`、`requested_session_id: str | None`。最后一项记录明确指定的会话编号。`None` 表示请求没有指定编号，不据此推断是否复用了历史。
+- **结果**：`output: str`、`session_id: str | None`。`call_id` 标记一次调用，实际返回的 `session_id` 用于查 `result.subagent_ctxs`，不等于公共 `AgentContext.id`。两个会话编号分别保存，失败时可能只有请求编号。
 
 #### 18. `BashToolCall`
 - **JSON type**：`"bash"`

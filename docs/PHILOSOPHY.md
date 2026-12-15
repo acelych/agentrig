@@ -41,7 +41,7 @@
 | **① 静态蓝图（Blueprint）** | 面向人的构造声明，内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 蓝图不创建或管理运行资源。可持久化配置与仅在内存中传递的工具声明共享一个配置入口。 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（聚合 `EnvConfig` / `HarnessConfig` / `ProviderConfig`，并携带蓝图快照 `builder`） | 唯一运行配置管理者；`EnvConfig` 只存生效运行态，`ProviderConfig` 只存生效单 `spec` 与 `model`，静态蓝图与多 provider 候选池统一保留在 `cfg.builder` 快照中；不受后续静态文件变更追改 |
 | **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）及可选的 `CliTool` | 每个 Agent 构造并独占自己的工具实例。实例随 Agent 存续，IPC 服务按轮起停。 |
-| **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
+| **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`AgentEvent`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
 
 这套范畴划分直接给出两条刚性的生命周期判据：
@@ -67,7 +67,7 @@
 一个事实在系统里只能有一份真相源；在别处造出第二份影子状态或缓存，必然引发失步与补丁循环。
 - **运行配置只认 `AgentConfig`**：`Agent`、`Harness`、`Execution` 全部通过同一份 `cfg` 访问配置，连运行期动态环境变量也统一归口 `cfg.env`（`getEnv()` / `setEnv` / `updateEnv` / `unsetEnv`），`Execution` 不持有任何配置状态，谁也不越级私藏 `EnvConfig`、`ProviderConfig` 或 `ModelSpec`。
 - **上下文所见即所得**：Harness 用同一 `AgentContext` 读入历史、写回已核验的增量。首条有效输出确认本轮交互，输入随之保留。没有输出时不留下孤立的 Prompt；已有推理或工具交互时，即使最终没有回答也保留这段历史。分支、备份或重试由调用方决定。
-- **谁产生事实，谁写入同一记录**：`AgentResult.turns` 只收集本轮已写入历史的对象引用。CLI 服务线程直接累积本轮 `CliToolResult`，`stop` 等线程退出后裁定并交付原对象。结果用同一公共 `Status` 词汇，各对象按自己的完成条件取合法子集；`HarnessState` 只描述设施生命周期。见[统一执行状态](AGENT.md#31a-统一执行状态)。
+- **谁产生事实，谁写入同一记录**：迟到的读者也要知道一次更新来自哪个会话、对应哪条记录。`AgentEvent` 把这三件事一起交付，直接引用历史对象。`getTurns()` 从事件筛选，无需并行维护另一份轮次列表。CLI 服务线程直接累积本轮 `CliToolResult`，`stop` 等线程退出后裁定并交付原对象。见[统一执行状态](AGENT.md#31a-统一执行状态)。
 - **取消缓存型伪本体（`ModelConfig` / `models.json` 的教训）**：远端网关此刻提供哪些模型，是外部世界瞬时的经验事实，既不属于本地静态蓝图（①），也不属于受控运行实存（②）。把它落盘成带 `stale` / `discoveredAt` / `sourceRevision` 的缓存文件，等于凭空造了一个永远可能与现实脱节的伪本体。把模型查询前移为构建前的静态操作，选定后把完整 `ModelSpec` 固定进 `AgentConfig`，运行期按网关实际响应成败处理。
 - **临时资源按实例隔离**：`HOME_CACHE`／`cfg.env.home_cache` 可承载加速提示、产品临时材料和 CLI 的 Socket 目录，不参与配置裁决。`HOME_CACHE/clits/` 下每个挂载工具的 Agent 独占一个子目录，回收服务后再删除。沙箱按实例精确授权子目录，不共享根目录的读写权限。
 - **调用方进度不进入执行状态**：AgentRig 记录调用和上下文，不替调用方保存或推进应用进度。
@@ -142,7 +142,7 @@
 
 ### 2.4 收集参数（Collecting Parameter）：共享单轮记录
 
-- **守卫的边界**：`Agent` 和 `Harness.__call__` 共享一份 `AgentResult`。产品可以多次报告主子会话的进展，却无需知道上下文存在哪里、读者如何等待。只有 Agent 知道本轮资源何时收完，因而由它发布主终态。
+- **会话可以延续，调用各有结果。** `Agent` 和 `Harness.__call__` 共享一份 `AgentResult`。同一个子会话可以多次工作，`session_id` 关联历史，父会话中每条 `SubagentToolCall` 的 `call_id` 标识一次调用。`Harness` 直接根据回执通知读者。事件时间记录交付时刻，先后以追加顺序为准。只有 Agent 知道本轮资源何时收完，因而由它发布主终态。
 - **等待属于结果，取消属于 Agent**。`arun` 启动一轮，`run` 再等这份结果的 `join()`。读者可以各自等、各自读；中断一个读者不应取消其他人正在观察的任务。结果不必持有线程，也无需为等待消耗一遍历史。
 - `CliTool.start` 创建并返回本轮结果，服务线程直接累积答案，幂等的 `stop` 返回同一对象。`stop(cancel=True)` 只发信号，跳过未进入的回调，在途回调完成后退出。清理重试可消除已解决的清理错误，保留提交拒收等历史事实。
 
@@ -172,7 +172,7 @@
 | --- | --- | --- |
 | **全局注册表 / Service Locator**（`HarnessProducts` / `implementations` 注入） | 把静态发现中心化并硬编码，将执行类型泄漏到下游配置与应用层 | `agentrig.harness.__all__` 显式导出 + `Factory.name` 精确解析 |
 | **运行期发现 + 磁盘缓存失效机**（`ModelConfig` / `models.json`） | 捏造了一个既非静态蓝图又无法保证符合外部现实的**伪本体** | 构建前静态直查（`ProviderConfigBuilder` / `HarnessFactory`），构造期固定 `ModelSpec` |
-| **平行状态词汇、结果字段或事件类** | 将记录混入运行设施，或在不同位置重复表达同一事实 | 公用 `Status` 与各自合法子集；每轮直接写原记录；`deserialize` 直出 `TurnContext`；设施生命周期保留 `HarnessState` |
+| **平行状态词汇或结果字段** | 将记录混入运行设施，或在不同位置重复表达同一事实 | 公用 `Status` 与各自合法子集；`AgentEvent` 直接引用 `TurnContext`；设施生命周期保留 `HarnessState` |
 | **万能通用容器与编辑 DSL**（`BodyManager` / `Entry` / `TurnView` / 跨产品 `Serialized`） | 用泛化容器抹平领域语义，对人难用、对事又压扁丢信息 | 显式 `PersistContext` + 普通 `list[TurnContext]` + 每产品双向 `HarnessSerializer` |
 | **无归属模块级函数、God Module、裸 `dataclass` 数据袋** | 瓦解对象边界，使状态、行为与 UML 类图彻底脱节 | 行为归属明确对象；`dataclass` 仅用于维护自身不变量的不可变值对象 |
 

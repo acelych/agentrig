@@ -31,6 +31,9 @@ class CLI:
         "complete": "完成",
     }
 
+    def __init__(self) -> None:
+        self._markdown = None
+
     def run(self, argv: list[str] | None = None) -> int:
         args = self._parser().parse_args(argv)
         try:
@@ -146,12 +149,23 @@ class CLI:
         self._printSummary(result)
         if command != "show":
             return
+        if sys.stdout.isatty():
+            from markdown_view import Markdown
+
+            self._markdown = Markdown()
         print("背景：")
-        print(indent(result["reason"], "  "))
+        self._printBody(result["reason"], "  ")
         print("最新方案：")
         for number, solution in enumerate(result["solutions"], start=1):
             self._printSolution(number, solution, chosen=number == result["choice"])
         self._printHistory(result["history"])
+
+    def _printBody(self, text: str, prefix: str) -> None:
+        if self._markdown is None:
+            print(indent(text, prefix))
+            return
+        width = max(15, min(92, os.get_terminal_size(sys.stdout.fileno()).columns - 1))
+        print("\n".join(self._markdown.rows(text, width, prefix)))
 
     def _printHistory(self, history: list[dict]) -> None:
         print("完整讨论：")
@@ -171,10 +185,10 @@ class CLI:
                     for key, label in (("title", "旧标题"), ("reason", "旧背景")):
                         if record[key] != next_snapshot[key]:
                             print(f"    {label}：")
-                            print(indent(record[key], "      "))
+                            self._printBody(record[key], "      ")
                     self._printReplacedSolutions(record["solutions"], 1, next_snapshot)
             if record.get("comment"):
-                print(indent(record["comment"], "    "))
+                self._printBody(record["comment"], "    ")
             if action == "reply" and record["solutions"]:
                 first = solution_count + 1
                 solution_count += len(record["solutions"])
@@ -186,7 +200,7 @@ class CLI:
                 print(f"    选定方案 {record['choice']}")
             if action == "complete":
                 print("    完成报告：")
-                print(indent(record["report"], "      "))
+                self._printBody(record["report"], "      ")
 
     def _printReplacedSolutions(self, solutions: list[str], first: int, next_snapshot: dict) -> None:
         next_solutions = next_snapshot["solutions"]
@@ -204,8 +218,11 @@ class CLI:
         self, number: int, solution: str, *, prefix: str = "", chosen: bool = False,
     ) -> None:
         marker = f"{prefix}  {number}. "
-        text = solution.replace("\n", "\n" + " " * len(marker))
         suffix = "（选定）" if chosen else ""
+        if self._markdown is not None:
+            self._printBody(solution, marker + suffix)
+            return
+        text = solution.replace("\n", "\n" + " " * len(marker))
         print(f"{marker}{text}{suffix}")
 
 

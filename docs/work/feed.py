@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from datetime import datetime
-import importlib.util
-from itertools import islice
 import os
-from pathlib import Path
 import re
 import select
 import sys
-import unicodedata
+
+if __package__:
+    from .markdown_view import Markdown
+else:
+    from markdown_view import Markdown
 
 
 class Feed:
@@ -34,40 +35,18 @@ class Feed:
     _outcomes = {"approve": "approved", "comment": "returned", "deny": "denied", "complete": "completed"}
     _review_notes = {"c": ("comment", "退回意见"), "d": ("deny", "拒绝理由")}
     _mouse = re.compile(rb"<([0-9]+);([0-9]+);([0-9]+)([Mm])")
-    _words = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/#-]*|.")
-    _prose_words = re.compile(rf"({_words.pattern})[，。！？、；：）】》」』]*")
-    _inline = re.compile(
-        r"(?P<code>`[^`]+`)|(?P<strong>\*\*[^*]+\*\*)|"
-        r"(?P<api>\b(?:[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*\([^()]*\)|"
-        r"(?:[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+|[A-Z][a-z]+(?:[A-Z][a-z]+)+|[A-Z][A-Z_]{2,})\b))",
-        re.ASCII,
-    )
     _keys = {b"A": "UP", b"B": "DOWN", b"H": "HOME", b"F": "END",
              b"1~": "HOME", b"4~": "END", b"5~": "PAGE_UP", b"6~": "PAGE_DOWN"}
 
     def __init__(self, board) -> None:
         self._board = board
-        self._tui = self._loadTui()
+        self._markdown = Markdown()
+        self._tui = self._markdown.tui
         self._theme = self._tui.THEME
         self._posts: list[dict] = []
         self._filter: str | None = None
         self._notice = ""
         self._pending_byte = b""
-
-    @staticmethod
-    def _loadTui():
-        path = Path(__file__).resolve().parents[2] / "scripts" / "_tui.py"
-        name = "_agentrig_work_tui"
-        if name not in sys.modules:
-            spec = importlib.util.spec_from_file_location(name, path)
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[name] = module
-            try:
-                spec.loader.exec_module(module)
-            except BaseException:
-                del sys.modules[name]
-                raise
-        return sys.modules[name]
 
     def run(self) -> None:
         if not self._tui.is_interactive_tty():
@@ -455,7 +434,8 @@ class Feed:
 
         for label, value, limit, style, keyword in fields:
             prefix = self._theme.muted(label) + "  " if label else " " * 6
-            rows = self._excerpt(value, value_width, limit)
+            rows = (self._markdown.excerpt(value, value_width, limit) if limit
+                    else list(self._markdown.wrap(value, value_width)))
             if style:
                 if keyword:
                     if rows[0].startswith(keyword):
@@ -465,19 +445,10 @@ class Feed:
             body.extend((prefix if index == 0 else " " * 6) + row for index, row in enumerate(rows))
         return title, body
 
-    def _excerpt(self, text: str, width: int, limit: int | None) -> list[str]:
-        wrapped = self._wrap(text, width)
-        if limit is None:
-            return list(wrapped)
-        rows = list(islice(wrapped, limit + 1))
-        if len(rows) > limit:
-            rows[limit - 1] = next(self._wrap(rows[limit - 1], width - 1)).rstrip() + "…"
-        return rows[:limit]
-
     def _thread(self, post: dict, revision: int, width: int) -> tuple[list[str], tuple[int, int], tuple[int, int]]:
         lines = self._postHeading(post, width)
         lines.extend(self._section("缘由"))
-        lines.extend(self._prose(post["reason"], width))
+        lines.extend(self._markdown.rows(post["reason"], width))
         lines.extend(self._section("方案"))
         for number, solution in enumerate(post["solutions"], 1):
             if number > 1:
@@ -504,10 +475,10 @@ class Feed:
                     value = record[field]
                     if previous.get(field) != value and value != post[field]:
                         body.append(self._theme.muted(f"  当时{field_label}"))
-                        body.extend(self._prose(value, width, "    "))
+                        body.extend(self._markdown.rows(value, width, "    "))
                 previous = record
             if record.get("comment"):
-                body.extend(self._prose(record["comment"], width))
+                body.extend(self._markdown.rows(record["comment"], width))
             start = len(previous_plans) if action == "reply" else 0
             for index, solution in enumerate(plans, start):
                 if index < len(previous_plans) and solution == previous_plans[index]:
@@ -519,7 +490,7 @@ class Feed:
                         body.extend(plan_label)
                 else:
                     body.extend(plan_label)
-                    body.extend(self._prose(solution, width, "    "))
+                    body.extend(self._markdown.rows(solution, width, "    "))
             if action in ("create", "update"):
                 previous_plans = plans
             elif action == "reply":
@@ -527,7 +498,7 @@ class Feed:
             if action == "approve":
                 body.extend(self._styledRows([(f"  方案 {record['choice']}", action_color)], width))
             elif action == "complete":
-                body.extend(self._prose(record["report"], width))
+                body.extend(self._markdown.rows(record["report"], width))
             if action == "create" and not body:
                 continue
             if has_entry:
@@ -564,7 +535,7 @@ class Feed:
 
     def _plan(self, text: str, number: int, width: int, mark: str = " ") -> list[str]:
         label = self._theme.bold(f"{number:02d}")
-        return self._prose(text, width, f"{mark} {label}  ")
+        return self._markdown.rows(text, width, f"{mark} {label}  ")
 
     def _choose(self, post: dict) -> int | None:
         solutions = post["solutions"]
@@ -630,7 +601,7 @@ class Feed:
         muted = self._theme.muted
         caret = self._theme.bold("▏")
         if text:
-            rows = list(self._wrap(text + "▏", inner, keep_spaces=True))
+            rows = list(self._markdown.wrap(text + "▏", inner, keep_spaces=True))
             rows[-1] = rows[-1].removesuffix("▏") + caret
         else:
             placeholder = "例：请补充兼容性依据" if note_label == "退回意见" else "例：方案与现行契约冲突"
@@ -734,82 +705,12 @@ class Feed:
     def _fits(width: int, height: int) -> bool:
         return width >= 15 and height >= 6
 
-    @staticmethod
-    def _visibleText(text: str) -> str:
-        return "".join(ascii(char)[1:-1] if unicodedata.category(char) in {"Cc", "Cf", "Cs"}
-                       else char for char in text.expandtabs(4))
-
-    def _prose(self, text: str, width: int, prefix: str = "  ") -> list[str]:
-        rows = []
-        indent = " " * self._tui.display_width(prefix)
-        for paragraph in text.replace("\r\n", "\n").split("\n"):
-            plain = self._visibleText(paragraph)
-            quote = self._theme.muted("│ ") if plain.lstrip().startswith(">") else ""
-            room = width - len(indent) - self._tui.display_width(quote)
-            tokens = iter(self._inline.finditer(plain)) if self._theme.enabled else iter(())
-            token = next(tokens, None)
-            offset = 0
-            leading_spaces = len(plain) - len(plain.lstrip(" "))
-            for line in self._wrap(plain, room, keep_spaces=True):
-                end = offset + len(line)
-                # Explicit indentation belongs to the source line. A space at a
-                # soft break already has a visual separator in the line break.
-                column = end - len(line.lstrip(" ")) if offset and offset >= leading_spaces else offset
-                parts = []
-                while token and token.start() < end:
-                    start = max(column, token.start())
-                    stop = min(end, token.end())
-                    if stop <= start:
-                        token = next(tokens, None)
-                        continue
-                    parts.append(plain[column:start])
-                    marked = plain[start:stop]
-                    if token.lastgroup == "strong":
-                        parts.append(self._theme.bold(marked))
-                    else:
-                        parts.append(f"\x1b[4m{marked}\x1b[0m")
-                    column = stop
-                    if token.end() > end:
-                        break
-                    token = next(tokens, None)
-                parts.append(plain[column:end])
-                rows.append(prefix + quote + "".join(parts))
-                prefix = indent
-                offset = end
-        return rows
-
-    def _wrap(self, text: str, width: int, *, keep_spaces: bool = False):
-        words = self._prose_words if keep_spaces else self._words
-        for paragraph in text.replace("\r\n", "\n").split("\n"):
-            line, used = [], 0
-            for match in words.finditer(paragraph.expandtabs(4)):
-                part = match[0]
-                # Display embedded controls visibly without letting content address the terminal.
-                safe = part
-                if len(part) == 1 and unicodedata.category(part) in {"Cc", "Cf", "Cs"}:
-                    safe = ascii(part)[1:-1]
-                part_width = self._tui.display_width(part) if keep_spaces and len(part) > 1 else len(part)
-                if keep_spaces and part_width > width:
-                    part_width = self._tui.display_width(match[1])
-                if 1 < len(part) and part_width <= width and used + part_width > width:
-                    row = "".join(line)
-                    yield row if keep_spaces else row.rstrip()
-                    line, used = [], 0
-                for glyph in safe:
-                    span = self._tui.display_width(glyph)
-                    if used + span > width:
-                        yield "".join(line)
-                        line, used = [], 0
-                    line.append(glyph)
-                    used += span
-            yield "".join(line)
-
     def _preview(self, text: str, width: int) -> str:
-        rows = self._wrap(text, width)
+        rows = self._markdown.wrap(text, width)
         first = next(rows)
         if next(rows, None) is None:
             return first
-        return next(self._wrap(first, width - 1)).rstrip() + "…"
+        return next(self._markdown.wrap(first, width - 1)).rstrip() + "…"
 
     def _frame(self, width: int, height: int, header: list[tuple[str, str]],
                lines: list[str], offset: int, footer: list[str], compact: str,
@@ -828,7 +729,7 @@ class Feed:
             top[0] = self._tui.pad_right(top[0], width - self._tui.display_width(label))
             top[0] += self._paint(label, color)
         tail = self._styledRows([(line, "muted") for line in footer], width)
-        notes = list(self._wrap(notice, width)) if notice else []
+        notes = list(self._markdown.wrap(notice, width)) if notice else []
         spacer = timeline or header_status is not None
         if len(top) + len(tail) + len(notes) + 3 + spacer > height:
             tail = [self._theme.muted(self._preview(compact, width))]
@@ -868,7 +769,7 @@ class Feed:
     def _styledRows(self, blocks: list[tuple[str, str]], width: int) -> list[str]:
         rows = []
         for text, style in blocks:
-            wrapped = self._wrap(text, width)
+            wrapped = self._markdown.wrap(text, width)
             if style:
                 rows.extend(self._paint(line, style) for line in wrapped)
             else:

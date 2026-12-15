@@ -12,6 +12,10 @@
 
 `f` 按议案**当前状态**筛选整串动态，`r` 刷新，`q` 退出。比如退回后已补充的议案，筛选「待审」时也能看到当初的退回意见。
 
+详情页和终端中的 `show ID` 按 Markdown 排版缘由、方案、回复、审阅意见和完成报告。可以用 `##` 分节，用 `**粗体**` 标重点，用反引号标出 API。也支持列表、引用、分隔线、链接和表格。代码块可用三个反引号围住，或每行缩进四个空格。
+
+窄屏下，表格放不下时按行列出各列的名称和值。代码左边的 `┃` 表示新的一行，`┊` 表示上一行的延续。时间线显示简短摘要。`--json` 和重定向的 `show` 输出保留 Markdown 原文。
+
 | 在待审帖详情中 | 操作 |
 | --- | --- |
 | 通过 `approve` | 按 `a`，用 `↑` / `↓` 或数字 `1` 至 `9` 选择方案。按 `Enter` 查看确认页，再按 `y` 通过。此时等待 Agent 实施。 |
@@ -70,6 +74,11 @@ classDiagram
     class Feed {
         +run()
     }
+    class Markdown {
+        +rows(text, width, prefix)
+        +excerpt(text, width, limit)
+        +wrap(text, width, *, keep_spaces)
+    }
     class Board {
         +all()
         +get(id)
@@ -84,10 +93,12 @@ classDiagram
         +complete(id, report)
     }
     CLI ..> Feed : tui
+    CLI ..> Markdown : 终端 show
+    Feed --> Markdown : 正文与摘要
     Feed --> Board : 阅读与审批
     CLI --> Board : 提交与核对
 ```
 
-- `work.py` 是统一入口。`feed.py` 使用 `scripts/_tui.py` 的主题。`Feed` 把各议案的 `history` 按时间合成一条动态流，用 `(id, rev)` 定位卡片，用 `id` 打开完整帖子。审批针对阅读时的最新版本。两者共用 `board.py` 的状态规则，不依赖 AgentRig 运行包。
+- `work.py` 是统一入口。`feed.py` 和终端中的 `show` 共用 `markdown_view.py` 排版正文，沿用 `scripts/_tui.py` 的主题和字符宽度规则。`Feed` 把各议案的 `history` 按时间合成一条动态流，用 `(id, rev)` 定位卡片，用 `id` 打开完整帖子。审批针对阅读时的最新版本。两者共用 `board.py` 的状态规则，不依赖 AgentRig 运行包。
 - `proposals.jsonl` 每行一次操作，UTF-8。`id` 是永不复用的议案编号，`rev` 是该议案的操作序号。`action`、`at` 和该次操作的内容共同记录发生了什么。通过记录从 1 开始的 `choice`；退回与拒绝记录非空 `comment`；完成记录非空 `report`。新 `deny` 记录带 `final: true`，旧版没有这个标记的 `deny` 按原意读作 `comment`，无需改写清单。
 - 审阅期间有人更新，旧页面不能批准新的内容。写入前在文件锁内重新读取并核对版本；损坏的记录要报出行号，禁止跳过后继续写。默认数据文件位置跟随脚本，可在子命令前用 `--file PATH` 指向另一份清单。

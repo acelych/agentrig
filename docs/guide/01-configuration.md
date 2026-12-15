@@ -137,7 +137,7 @@ builder = (
 
 ### 方法三：导入本机产品的默认配置
 
-开始之前，先分清 `harness.name(...)` 与 `harness.default(...)` 的区别。`harness.name(...)` 只决定最后启动哪一个 Harness，以及这份配置由哪一家工厂校验；空白构建器的初始值是 `"native"`，它不会替你填写任何默认配置。`harness.default(...)` 则多走一步：在指定目标 Harness 的同时，还会按该产品的规则把默认选项、模型与供应商一并载入。
+`harness.name(...)` 选择 Harness 并补齐非交互选项。例如选择 OpenCode 就会设置 `npmOffline=True`，但不会读取本机的模型和权限。`harness.default(...)` 还会按所选 Harness 的规则导入本机配置。
 
 如果你本机安装了 OpenCode 并且已经调好了配置，可以直接调用 `builder.harness.default(...)`，传入产品名字符串或对应的工厂类。若省略参数，它会沿用构建器当前的 `harness.name()`，空白构建器下即落到 `"native"`：
 

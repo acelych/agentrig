@@ -56,7 +56,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **类属性**：`name: str = ""`，产品唯一标识名。
 - **必须实现的类方法**
   - `validate(cls, builder: AgentConfigBuilder) -> None`：校验产品所需的选项、供应商、模型兼容度与运行环境；不符合时直接报错，且错误信息只列字段名不泄露密钥值。
-  - `default(cls, builder: AgentConfigBuilder) -> None`：向 `builder` 写入本产品的默认配置；不得改动 `builder.env` 下的字段。
+  - `setCfgBuilderOptions(cls, cfg_builder: AgentConfigBuilder, default: bool = False) -> None`：直接配置原 Builder。`False` 只补齐缺失的非交互选项，不读取本机配置；`True` 还导入本机配置。工厂先读取并校验，再写入选项、供应商和模型。不得修改环境或 CLI 工具声明。
   - `createHarness(cls, config: AgentConfig) -> Harness`：根据已冻结的 `AgentConfig` 创建对应的 `Harness`。
 - **可选覆写的类方法**
   - `getProvidedModelList(cls) -> tuple[ModelSpec, ...]`：默认返回 `()`。
@@ -141,7 +141,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 **入口**：`from agentrig.harness import NativeHarnessFactory`（定义于 `agentrig/harness/native/runtime.py`）
 
 - **`name`**：`"native"`。
-- **`default(builder)`**：将 `harness.name` 设为 `"native"`，并将 `harness.options` 设为 `{"requestTimeout": 60, "allowedTools": []}`。不读写全局 `config.json`，也不清空已有供应商。
+- **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择无需补项。`default=True` 时将 `harness.options` 设为 `{"requestTimeout": 60, "allowedTools": []}`，保留已有供应商和模型。
 - **`validate(builder)`**
   - 要求已选定 `model` 且所属 `provider` 存在；
   - `provider.api_format` 与 `model.api_format` 必须均为 `ApiFormat.OPENAI_COMPATIBLE`；
@@ -208,8 +208,9 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **支持的 `harness.options`**
   - `agent: str`：可选 OpenCode agent 名称，默认 `"build"`；
   - `promptMode: "append" | "replace"`：系统提示词注入方式，默认 `"append"`；
+  - `npmOffline: bool`：默认 `True`，npm 仅使用本地可用的依赖。需要在线安装依赖时可设置 `builder.harness.options({"npmOffline": False})`。该设置不控制模型联网或 OpenCode 版本更新；
    - `permissions: "allow" | "deny" | Mapping[str, ...]`：未导入默认且未配置时拒绝。直接传入 `"ask"` 校验失败。保持规则顺序，缺少 `*` 时前置拒绝兜底。`--auto` 处理主会话及新子会话，强制禁用 `question`。旧 `session_id` 的跨运行复用不保证重新应用权限或自动应答。
-- **`default(builder)`**：依据宿主机 `os.environ` 定位 `XDG_CONFIG_HOME/opencode`（未设置时使用 `HOME/.config/opencode`），依次合并 `config.json`、`opencode.json` 和 `opencode.jsonc`，最后应用显式 `OPENCODE_CONFIG` 文件；支持 JSONC 注释与尾逗号，不消费 `builder.env.env_vals()`。将所有 `"ask"` 权限转为 `"allow"`，保留显式拒绝，没有权限声明时采用允许默认值；强制禁用 `question`。清空 `builder.provider.providers({})` 后写入 `harness.name("opencode")`、本机默认模型（调用无参 `getProvidedModelList()` 匹配，`sandbox` 模式下跳过调用外部 `opencode`）与 `options`。
+- **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择只补齐 `npmOffline`。`default=True` 时依据宿主机 `os.environ` 定位 `XDG_CONFIG_HOME/opencode`（未设置时使用 `HOME/.config/opencode`），依次合并 `config.json`、`opencode.json` 和 `opencode.jsonc`，最后应用显式 `OPENCODE_CONFIG` 文件；支持 JSONC 注释与尾逗号，不消费 `cfg_builder.env.env_vals()`。将 `"ask"` 转为 `"allow"`，保留显式拒绝，没有权限声明时采用允许默认值；强制禁用 `question`。匹配本机模型后清空供应商表，写入模型和选项；`sandbox` 模式下跳过外部 `opencode` 探测。
 - **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射；当显式配置了 `providers` 时，要求选定 `model.effort` 属于 OpenCode overlay 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），未配置 `providers` 时由 OpenCode 按原生目录结合 `--variant` 解析。
 - **`canExecuteCommands(builder)`**：按 `resolvePermissions(options.get("permissions", "deny"), default_deny=True)` 解析后核验是否放行 `bash` 命令执行（默认 `"deny"` 时返回 `False`）。
 - **`getRequiredPaths(env_vals, home_cache)`**：返回 `getPosixRuntimePaths(executable)` 加上一个位于 `home_cache / "opencode" / "agent-<uuid>"` 的 `RequiredPath(..., writable=True, owned=True)` 独占子目录，用于承载该实例隔离的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。

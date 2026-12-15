@@ -192,7 +192,7 @@ class OpenCodeHarness(Harness):
             if private_cache and any(cache.iterdir()):
                 return Status.FAILED
             run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=cache))
-            env = {"OPENCODE_DISABLE_PRUNE": "1"}
+            env = {"OPENCODE_DISABLE_PRUNE": "1", "npm_config_offline": str(options["npmOffline"]).lower()}
             if private_cache:
                 for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                                   ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
@@ -322,7 +322,13 @@ class OpenCodeHarnessFactory(HarnessFactory):
     VERSION_PATTERN = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
     @classmethod
-    def default(cls, builder):
+    def setCfgBuilderOptions(cls, cfg_builder, default: bool = False) -> None:
+        options = {} if "npmOffline" in cfg_builder.harness.options() else {"npmOffline": True}
+        if not default:
+            if options:
+                cfg_builder.harness.options(options)
+            return
+
         def mergeConfig(target, source):
             for key, value in source.items():
                 current = target.get(key)
@@ -341,7 +347,6 @@ class OpenCodeHarnessFactory(HarnessFactory):
                 raise ValueError("OpenCode explicit configuration path is invalid")
             paths.append(Path(explicit))
 
-        options = {}
         document = {}
         for path in paths:
             try:
@@ -398,7 +403,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
         model = document.get("model")
         selected = None
         if model is not None:
-            if builder.env.mode() == "sandbox":
+            if cfg_builder.env.mode() == "sandbox":
                 warnings.warn(
                     "OpenCode model discovery is skipped during sandbox configuration",
                     stacklevel=2,
@@ -416,10 +421,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
                         selected = None
                 if selected is None:
                     warnings.warn("OpenCode default model or variant could not be matched", stacklevel=2)
-        builder.provider.providers({})
-        builder.harness.name(cls.name)
-        builder.provider.model(selected)
-        builder.harness.options(options)
+        cfg_builder.harness.options(options)
+        cfg_builder.provider.providers({}).provider.model(selected)
 
     @classmethod
     def resolvePermissions(cls, value, *, allow_ask=False, default_deny=False):
@@ -462,7 +465,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
         A provider map requires a selected model with matching provider and API
         format; without providers OpenCode may use its native configuration.
-        Options are agent (nonempty text), promptMode (append or replace), and
+        Options are npmOffline (boolean), agent (nonempty text), promptMode (append or replace), and
         permissions (allow/deny or recursively nested native objects).
         With an explicit provider, selected efforts must be one of none,
         minimal, low, medium, high, xhigh or max so the overlay can rebuild them as
@@ -474,8 +477,10 @@ class OpenCodeHarnessFactory(HarnessFactory):
         options = builder.harness.options()
         provided = ["harness.options"] if options else []
         invalid = []
-        if set(options) - {"agent", "promptMode", "permissions"}:
+        if set(options) - {"agent", "promptMode", "permissions", "npmOffline"}:
             invalid.append("harness.options")
+        if type(options.get("npmOffline")) is not bool:
+            invalid.append("harness.options.npmOffline")
         if "agent" in options and (not isinstance(options["agent"], str) or not options["agent"].strip()):
             invalid.append("harness.options.agent")
         if "promptMode" in options and options["promptMode"] not in ("append", "replace"):

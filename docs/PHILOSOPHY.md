@@ -98,10 +98,10 @@
 
 - **守卫的边界**：范畴 ⑤（`HarnessFactory`）将范畴 ①（静态蓝图）原子转换为共生的范畴 ③（`Harness`）与范畴 ⑤（无状态 `HarnessSerializer` / `HarnessContext`）。
 - **解决的张力**：OpenCode 与 Native 的差异不是单个算法函数，而是执行协议、上下文双向投影与私有上下文结构必须成套匹配的产品族。
-- **结构落点**：`HarnessFactory` 收拢构造期全部 7 项静态契约：
+- **结构落点**：`HarnessFactory` 收拢构造期的静态契约：
   - `name$`（产品匹配键）
   - `validate(builder)$`（完整静态核实；docstring 即权威配置说明书，缺项报错列出字段名但不泄露值）
-  - `default(builder)$`（显式读取该产品在本机安装的真实默认配置并同步自身 name；HarnessConfigBuilder 在候选 Builder 上执行，遵循统一覆盖语义，允许覆盖 name/options/model/provider、禁止改写 env，仅在成功后一次性提交，确保所见即所得且失败或越权修改不污染原配置）
+  - `setCfgBuilderOptions(cfg_builder, default=False)$`（直接配置调用方的 Builder。选择时只补齐非交互选项；导入本机配置时由工厂先读完并校验，再写选项、模型及供应商）
   - `getProvidedModelList()$`（产品或安装配置自有模型）
   - `getHarnessOptions()$`（是否支持下游命令工具及所需选项）
   - `getRequiredPaths(env_vals, home_cache)$`（sandbox 产品以不可变 `RequiredPath(path, writable, owned)` 声明运行所需的原路径白名单；`owned=True` 显式表示由 `EnvConfig` 独占创建并在关闭时回收，显式环境与 Builder 派生 cache 是全部输入）
@@ -120,7 +120,7 @@
   - `env.workspace(value)` / `env.paths(value)` / `env.env_vals(value)` / `env.mode(value)` ↔ `-_workspace` / `-_paths` / `-_env_vals` / `-_mode`
   - `provider.providers(value)` / `provider.model(value)` ↔ `-_providers` / `-_model`
   - `clits.add(tool_type, *args, **kwargs)`、`remove(name)`、`clear()` 编辑 `_tools` 并返回根 Builder，`tools()` 读取声明。具体类由应用直接提供，`name` 用于判重和结果查询，不用于动态导入。
-  - `harness.name(value)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 支持产品名或导出 Factory 类；`harness.default(target)` 通过候选 Builder 原子导入本机产品默认配置；`harness.resolveFactory(target)` 解析唯一导出 Factory）
+  - `harness.name(value, *, default=False)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 通过 `resolveFactory` 当场解析唯一导出的工厂；`default(target)` 复用 `name` 导入本机配置；`options` 只按顶层键更新，不调用工厂）
 - **构建瞬间定界**：子 Builder 不各自提供 `build()`；纯值校验、Factory 解析、`Factory.validate(builder)`、sandbox 下 `Factory.getRequiredPaths(env_vals, home_cache)` 的 `RequiredPath` 资源声明、owned 资源物化、授权合并、单 provider/model 收敛与蓝图快照克隆，全部在根 `AgentConfigBuilder.build()` 一次完成；host 不运行沙箱专用路径发现。
 - **蓝图快照再派生（`cfg.builder`）**：`build()` 克隆一份独立的 `AgentConfigBuilder` 挂在 `AgentConfig.builder` 上；运行态 `EnvConfig` 与 `ProviderConfig` 因此无需再为回溯蓝图而重复存储静态副本。需要派生新配置、换模型或换产品时，直接通过 `AgentConfigBuilder(cfg.builder)` 拷贝该快照即可，自然与活目录句柄、运行期动态环境变量及上一个产品的自动附加路径隔离。
 - **内存装配与文件存取分开**：内存派生和 `cfg.builder` 快照复制工具声明的容器，保留类与业务参数引用。`AgentConfigBuilder.default()` 先导入所选 Harness 的本机默认配置，再应用全局文件保存的选项、provider 和 model；`getProviderList()` 只读取全局供应商列表。`save(path)` / `load(path)` 存取独立文件中的 `env`、`harness`、`provider_config` 和 `model`，不重新导入产品默认值。两种文件都不处理 `clits`。

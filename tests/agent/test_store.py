@@ -73,7 +73,7 @@ def test_save_and_load_roundtrip_all_static_fields(tmp_path, monkeypatch):
     assert loaded.env.env_vals() == {"FOO": "bar", "EMPTY": ""}
     assert loaded.env.mode() == "sandbox"
     assert loaded.harness.name() == "opencode"
-    assert loaded.harness.options() == {"agent": "build", "nested": [1, True, None]}
+    assert loaded.harness.options() == {"npmOffline": True, "agent": "build", "nested": [1, True, None]}
     assert loaded.provider.providers() == {"vendor": _sample_provider()}
     assert loaded.provider.model() == _sample_model()
 
@@ -185,7 +185,7 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch,
     assert loaded.env.workspace() is None
     assert loaded.env.mode() == "host"
     assert loaded.harness.name() == "opencode"
-    assert loaded.harness.options() == {"permissions": {"bash": "allow", "question": "deny"}}
+    assert loaded.harness.options() == {"npmOffline": True, "permissions": {"bash": "allow", "question": "deny"}}
     assert OpenCodeHarnessFactory.canExecuteCommands(loaded)
     assert loaded.provider.model() == _sample_model()
     assert loaded.provider.providers() == {"vendor": _sample_provider()}

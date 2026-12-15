@@ -91,7 +91,7 @@ class Factory(HarnessFactory):
         pass
 
     @classmethod
-    def default(cls, builder):
+    def setCfgBuilderOptions(cls, cfg_builder, default=False):
         pass
 
     @classmethod
@@ -153,7 +153,7 @@ def test_agent_requires_builder_and_checks_permission_before_allocating(builder,
 
     monkeypatch.setattr(AgentConfigBuilder, "build", unexpected)
     monkeypatch.setattr(Submit, "hookInit", unexpected)
-    builder.harness.options({})
+    builder.harness.options({"commands": False})
     with pytest.raises(ValueError):
         Agent(builder.clits.add(Submit))
     assert not EnvConfigBuilder.HOME_CACHE.exists()

@@ -55,7 +55,8 @@ class HarnessFactory(ABC):
 
     @classmethod
     @abstractmethod
-    def default(cls, builder: AgentConfigBuilder) -> None:
+    def setCfgBuilderOptions(cls, cfg_builder: AgentConfigBuilder, default: bool = False) -> None:
+        """Fill missing unattended options; read local settings only when requested."""
         raise NotImplementedError
 
     @classmethod

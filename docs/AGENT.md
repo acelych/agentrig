@@ -36,7 +36,7 @@ flowchart LR
 
 `AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。Harness 基类把新增记录直接合入原会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。
 
-同一 Agent 和同一上下文均拒绝重入；后台启动前完成占用和取消信号复位。运行中通过结果观察，不并发编辑或保存同一上下文。`cancel()` 只请求取消当前活动，不等于已经结束。
+同一 Agent 和同一上下文均拒绝重入；后台启动前完成占用和取消信号复位。运行中通过结果观察，不并发编辑或保存同一上下文。`agent.cancel()` 只请求取消调用时的当前活动，不等于已经结束。应用若允许按任务取消，应串行处理启动与停止请求，按自己的任务编号丢弃过期请求。`AgentResult` 供观察和等待，不作为取消句柄。
 
 ### 2.2 生产调用路径
 
@@ -134,6 +134,12 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 ### 3.2.1 静态配置管理和模型取得
 
+`harness.name(value=_UNSET, *, default=False)` 无参时读取名称。设置时先由 `resolveFactory` 确认工厂唯一且已导出；未知、重名、未导出或显式传入 `None` 均在改动配置前报错。仅切换名称时清空旧选项。`harness.default(target=None)` 沿用当前名称或使用指定目标，转调 `name(..., default=True)`。
+
+`name` 调用 `HarnessFactory.setCfgBuilderOptions(cfg_builder, default)`。工厂直接配置原 `AgentConfigBuilder`，补齐非交互选项；`default=True` 时还导入本机配置。工厂负责先读取、校验再写入，不得修改环境和 CLI 声明。Builder 不保证第三方工厂抛错后自动回滚。
+
+`harness.options(mapping)` 先校验整份输入，再按顶层键更新，不调用工厂。未提供的键保留，同名值整体替换，不递归合并。`options({})` 不改变配置。复制、保存、加载和构建使用相同的有效选项。
+
 `AgentConfigBuilder` 统一提供 `env`、`harness`、`provider` 和 `clits`。前三项配置运行环境、产品和模型；`clits` 是仅在进程内使用的 CLI 工具装配声明。`build()` 冻结目录值、固定 provider 与 model，并将内存蓝图快照放入 `cfg.builder`。它不构造工具，也不在 `AgentConfig` 上另设 `clits`。详见[构建器](guide/reference/01-builders.md)与[配置值](guide/reference/02-config-values.md)。
 
 **内存复制保留声明。** 从 Builder、`AgentConfig` 或 `cfg.builder` 派生时，工具表和各项参数容器独立，工具类型与每个业务参数保留原引用。修改派生蓝图的声明不会改变源蓝图或已构造的工具。队列等业务对象仍由下游管理。
@@ -179,6 +185,8 @@ with Agent(AgentConfigBuilder.default()) as agent:
 ## 6. 产品边界
 
 ### 6.1 OpenCode
+
+选择 OpenCode 时补齐布尔选项 `npmOffline=True`。调用方可显式设为 `False`。`OpenCodeHarness.run()` 把配置中已确定的值传给 OpenCode 子进程的 `npm_config_offline`。该选项控制 npm 获取依赖的方式，不限制模型请求。沙箱为 OpenCode 的 HOME、XDG 各目录和 TMPDIR 提供本轮独立路径。
 
 `task` 的 `input.task_id` 和 `metadata.sessionId` 分别映射到 `SubagentToolCall.requested_session_id` 和 `session_id`。重放时仅在请求指定过编号时写入 `task_id`，即使调用失败也保留原请求。`task_id` 显式为非字符串、带有无法表达的额外请求参数，或 `metadata.parentSessionId` 与所在会话矛盾时，完整交互仍由 `CustomToolCall` 保存，不据此发布子调用结果。
 

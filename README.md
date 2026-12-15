@@ -81,7 +81,7 @@ dependencies = [
 python -m pytest -q
 ```
 
-`tests_e2e/agent_live/` 下的真实模型测试不包含在默认套件中，需要显式设置 `AGENTRIG_LIVE=1` 才会运行。
+端到端回归使用本地替身，无需供应商账号、个人登录插件或真实模型额度。
 
 ## 文档
 

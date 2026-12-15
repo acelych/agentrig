@@ -31,7 +31,7 @@ def test_abstract_contracts_and_factory_defaults():
     assert isabstract(Harness)
     assert Harness.__abstractmethods__ == {"run"}
     assert isabstract(HarnessFactory)
-    assert HarnessFactory.__abstractmethods__ == {"validate", "default", "createHarness"}
+    assert HarnessFactory.__abstractmethods__ == {"validate", "setCfgBuilderOptions", "createHarness"}
     assert isabstract(HarnessSerializer)
     assert HarnessSerializer.__abstractmethods__ == {"serialize", "deserialize", "tokenUsage"}
     assert issubclass(HarnessContext, object)

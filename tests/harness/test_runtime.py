@@ -61,8 +61,8 @@ def setup(tmp_path):
     home = tmp_path / "home"
     env = EnvConfig(tmp_path, home=home, home_contexts=home / "contexts",
                     home_cache=home / "cache")
-    builder = AgentConfigBuilder().harness.name("test").env.workspace(tmp_path)
-    cfg = AgentConfig(harness=HarnessConfig("test"), provider=ProviderConfig(), env=env, builder=builder)
+    builder = AgentConfigBuilder().env.workspace(tmp_path)
+    cfg = AgentConfig(harness=HarnessConfig(builder.harness.name()), provider=ProviderConfig(), env=env, builder=builder)
     return cfg, Execution(cfg), AgentContext()
 
 

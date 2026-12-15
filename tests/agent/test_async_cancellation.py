@@ -79,7 +79,7 @@ class ProcessFactory(HarnessFactory):
         pass
 
     @classmethod
-    def default(cls, builder):
+    def setCfgBuilderOptions(cls, cfg_builder, default=False):
         pass
 
     @classmethod

@@ -273,16 +273,18 @@ class HarnessConfigBuilder:
         self._name = "native"
         self._options = {}
 
-    def name(self, value=_UNSET):
+    def name(self, value=_UNSET, *, default=False):
         if value is _UNSET:
             return self._name
-        if isinstance(value, type):
-            name = self.resolveFactory(value).name
-        else:
-            name = HarnessConfig(value).name
-        if name != self._name:
+        if value is None:
+            raise ValueError("Harness name cannot be None")
+        if type(default) is not bool:
+            raise TypeError("default must be a boolean")
+        factory = self.resolveFactory(value)
+        if factory.name != self._name:
+            self._name = factory.name
             self._options = {}
-        self._name = name
+        factory.setCfgBuilderOptions(self.root, default=default)
         return self.root
 
     def options(self, value=_UNSET):
@@ -297,28 +299,11 @@ class HarnessConfigBuilder:
             return plain(self._options)
         if value is None:
             raise ValueError("Harness options must be a JSON object")
-        self._options = plain(HarnessConfig(self._name, value).options)
+        self._options.update(plain(HarnessConfig(self._name, value).options))
         return self.root
 
     def default(self, target=None):
-        factory = self.resolveFactory(target)
-        candidate = AgentConfigBuilder(self.root)
-        env = (candidate.env.workspace(), candidate.env.paths(),
-               candidate.env.env_vals(), candidate.env.mode())
-        factory.default(candidate)
-        if env != (candidate.env.workspace(), candidate.env.paths(),
-                   candidate.env.env_vals(), candidate.env.mode()):
-            raise ValueError("Harness default cannot modify environment")
-        if candidate.harness.name() != factory.name:
-            raise ValueError("Harness default must select its factory name")
-        providers = candidate.provider.providers()
-        model = candidate.provider.model()
-        harness = HarnessConfig(candidate.harness.name(), candidate.harness.options())
-        options = candidate.harness.options()
-        self.root.provider.providers(providers)
-        self.root.provider.model(model)
-        self.root.harness.name(harness.name).harness.options(options)
-        return self.root
+        return self.name(self._name if target is None else target, default=True)
 
     def resolveFactory(self, target=None):
         from .. import harness
@@ -476,17 +461,12 @@ class AgentConfigBuilder:
         if not isinstance(document["provider_config"], list):
             raise ValueError("provider_config must be an array")
         builder = cls()
-        if "default_harness" in document:
-            value = document["default_harness"]
-            builder.harness.name("native" if value is None else value)
-        builder.harness.default()
+        builder.harness.default(document.get("default_harness"))
         saved_options = document.get("default_options")
         if saved_options is not None:
             if not isinstance(saved_options, dict):
                 raise ValueError("Harness options must be a JSON object")
-            options = builder.harness.options()
-            options.update(saved_options)
-            builder.harness.options(options)
+            builder.harness.options(saved_options)
         builder.provider.providers([ProviderSpec.fromJson(item) for item in document["provider_config"]])
         if "default_model" in document:
             value = document["default_model"]

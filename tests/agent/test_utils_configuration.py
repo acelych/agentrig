@@ -24,7 +24,7 @@ def factory(monkeypatch):
             assert builder.harness.name() == "test"
 
         @classmethod
-        def default(cls, builder):
+        def setCfgBuilderOptions(cls, cfg_builder, default=False):
             pass
 
         @classmethod
@@ -109,27 +109,28 @@ def test_harness_name_owns_product_options_and_validates_before_change():
     builder = AgentConfigBuilder().harness.options({"option": [1]})
     builder.harness.name("native")
     assert builder.harness.options() == {"option": [1]}
-    with pytest.raises(ValueError):
-        builder.harness.name("")
+    for invalid in ("", "other", None):
+        with pytest.raises(ValueError):
+            builder.harness.name(invalid)
     assert builder.harness.name() == "native"
     assert builder.harness.options() == {"option": [1]}
-    builder.harness.name("other")
-    assert builder.harness.options() == {}
-    builder.harness.options({"new": True})
+    builder.harness.name("opencode")
+    assert builder.harness.options() == {"npmOffline": True}
+    builder.harness.options({"npmOffline": False})
     with pytest.raises(ValueError):
-        builder.harness.options({"invalid": object()})
-    assert builder.harness.options() == {"new": True}
+        builder.harness.options({"npmOffline": True, "invalid": object()})
+    assert builder.harness.options() == {"npmOffline": False}
     with pytest.raises(ValueError):
         builder.harness.options(None)
-    assert builder.harness.options() == {"new": True}
-    frozen = HarnessConfig("other", {"nested": [1, {"enabled": True}]})
+    assert builder.harness.options() == {"npmOffline": False}
+    frozen = HarnessConfig("opencode", {"nested": [1, {"enabled": True}]})
     builder.harness.options(frozen.options)
     copied_options = builder.harness.options()
     copied_options["nested"].append(2)
-    assert builder.harness.options() == {"nested": [1, {"enabled": True}]}
+    assert builder.harness.options() == {"npmOffline": False, "nested": [1, {"enabled": True}]}
     copied = AgentConfigBuilder(builder)
-    assert copied.harness.name() == "other"
-    assert copied.harness.options() == {"nested": [1, {"enabled": True}]}
+    assert copied.harness.name() == "opencode"
+    assert copied.harness.options() == builder.harness.options()
 
 
 @pytest.mark.integration
@@ -280,12 +281,14 @@ def test_factory_class_target_rejects_duplicate_name(monkeypatch):
 
     monkeypatch.setattr(harness, "DuplicateNative", DuplicateNative, raising=False)
     monkeypatch.setattr(harness, "__all__", [*harness.__all__, "DuplicateNative"])
-    builder = AgentConfigBuilder()
+    builder = AgentConfigBuilder().harness.name("opencode")
+    with pytest.raises(ValueError):
+        builder.harness.name("native")
     with pytest.raises(ValueError):
         builder.harness.name(harness.NativeHarnessFactory)
     with pytest.raises(ValueError):
         builder.harness.default(harness.NativeHarnessFactory)
-    assert builder.harness.name() == "native" and builder.harness.options() == {}
+    assert builder.harness.name() == "opencode" and builder.harness.options() == {"npmOffline": True}
 
 
 @pytest.mark.integration
@@ -295,11 +298,12 @@ def test_default_global_document_and_provider_list(factory, tmp_path, monkeypatc
     product_model = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "default")
     product_provider = ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://local.test/v1", "local")
 
-    def configure(cls, builder):
-        builder.harness.name(cls.name).harness.options({"product": True, "policy": {"first": True, "second": True}})
-        builder.provider.providers([product_provider]).provider.model(product_model)
+    def configure(cls, builder, default=False):
+        if default:
+            builder.harness.options({"product": True, "policy": {"first": True, "second": True}})
+            builder.provider.providers([product_provider]).provider.model(product_model)
 
-    monkeypatch.setattr(factory, "default", classmethod(configure))
+    monkeypatch.setattr(factory, "setCfgBuilderOptions", classmethod(configure))
     home = tmp_path / ".agents" / "agentrig"
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
@@ -321,7 +325,7 @@ def test_default_global_document_and_provider_list(factory, tmp_path, monkeypatc
     assert loaded.provider.model() == saved_model
     assert loaded.provider.providers() == {"vendor": saved_provider}
     loaded.harness.options({})
-    assert loaded.harness.options() == {}
+    assert loaded.harness.options() == {"product": True, "policy": {"first": False}}
     providers = AgentConfigBuilder.getProviderList()
     assert isinstance(providers, list) and providers == [loaded.provider.providers()["vendor"]]
     assert providers[0].name == "vendor" and providers[0].models == (model(),)
@@ -388,7 +392,7 @@ def test_env_config_builder_home_updates_all_path_constants(tmp_path, monkeypatc
 
 
 @pytest.mark.unit
-def test_factory_class_and_native_default(monkeypatch):
+def test_factory_class_and_native_default():
     builder = AgentConfigBuilder()
     assert builder.harness.name(harness.NativeHarnessFactory) is builder
     assert builder.harness.name(harness.OpenCodeHarnessFactory).harness.name() == "opencode"
@@ -396,15 +400,7 @@ def test_factory_class_and_native_default(monkeypatch):
     assert builder.harness.name() == "native"
     assert builder.harness.options() == {"requestTimeout": 60, "allowedTools": []}
     assert builder.provider.model() is None and builder.provider.providers() == {}
-    calls = []
-    def configure(cls, root):
-        calls.append(root)
-        root.harness.name(cls.name)
-    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(configure))
-    assert builder.harness.default(harness.OpenCodeHarnessFactory) is builder
-    assert len(calls) == 1 and calls[0] is not builder
-    assert builder.harness.name() == calls[0].harness.name() == "opencode"
-    builder.harness.default("native")
+
     class Unexported(harness.NativeHarnessFactory):
         pass
     for invalid in (Unexported, object, 123):
@@ -417,64 +413,26 @@ def test_factory_class_and_native_default(monkeypatch):
 
 
 @pytest.mark.unit
-def test_harness_default_failure_does_not_change_builder(monkeypatch):
-    builder = AgentConfigBuilder().harness.options({"requestTimeout": 1})
-    original = AgentConfigBuilder(builder)
+def test_factory_configures_original_builder_for_selection_and_import(factory, monkeypatch):
+    builder = AgentConfigBuilder()
 
-    def fail(cls, candidate):
-        candidate.harness.options({"permissions": "deny"})
-        candidate.provider.model(ModelSpec("vendor", ApiFormat.OPENAI, "model"))
-        raise ValueError("invalid local config")
+    def configure(cls, cfg_builder, default=False):
+        assert cfg_builder is builder
+        options = cfg_builder.harness.options()
+        options.setdefault("offline", True)
+        if default:
+            cfg_builder.provider.model(model())
+        cfg_builder.harness.options(options)
 
-    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(fail))
-    with pytest.raises(ValueError):
-        builder.harness.default(harness.OpenCodeHarnessFactory)
-    assert builder.harness.name() == original.harness.name()
-    assert builder.harness.options() == original.harness.options()
-    assert builder.provider.model() == original.provider.model()
-
-
-@pytest.mark.parametrize("field", ["workspace", "paths", "env_vals", "mode", "name"])
-@pytest.mark.unit
-def test_harness_default_rejects_changes_outside_its_scope(monkeypatch, tmp_path, field):
-    builder = AgentConfigBuilder().harness.options({"original": True})
-    original = AgentConfigBuilder(builder)
-
-    def change(cls, candidate):
-        candidate.harness.options({"changed": True}).provider.model(model())
-        if field == "name":
-            candidate.harness.name("native")
-        else:
-            candidate.harness.name(cls.name)
-            values = {"workspace": tmp_path,
-                      "paths": ((tmp_path, False),), "env_vals": {"A": "B"}, "mode": "sandbox"}
-            getattr(candidate.env, field)(values[field])
-
-    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(change))
-    with pytest.raises(ValueError):
-        builder.harness.default(harness.OpenCodeHarnessFactory)
-    assert (builder.env.workspace(), builder.env.paths(), builder.env.env_vals(), builder.env.mode()) == (
-        original.env.workspace(), original.env.paths(), original.env.env_vals(), original.env.mode())
-    assert builder.provider.providers() == original.provider.providers()
-    assert (builder.harness.name(), builder.harness.options(), builder.provider.model()) == (
-        original.harness.name(), original.harness.options(), original.provider.model())
-
-
-@pytest.mark.unit
-def test_harness_default_commits_overwrite_values(monkeypatch, tmp_path):
-    spec = ProviderSpec("p", ApiFormat.OPENAI, "https://example.test", "key")
-    builder = AgentConfigBuilder().env.env_vals({"A": "B"}).provider.providers([spec])
-
-    def configure(cls, candidate):
-        assert candidate.provider.providers() == {"p": spec}
-        candidate.provider.providers({})
-        candidate.harness.name(cls.name).harness.options({"enabled": True}).provider.model(model())
-
-    monkeypatch.setattr(harness.OpenCodeHarnessFactory, "default", classmethod(configure))
-    assert builder.harness.default(harness.OpenCodeHarnessFactory) is builder
-    assert (builder.harness.name(), builder.harness.options(), builder.provider.model()) == ("opencode", {"enabled": True}, model())
-    assert builder.env.env_vals() == {"A": "B"}
-    assert builder.provider.providers() == {}
+    monkeypatch.setattr(factory, "setCfgBuilderOptions", classmethod(configure))
+    builder.harness.name(factory)
+    assert builder.harness.options() == {"offline": True}
+    assert builder.provider.model() is None
+    builder.harness.options({"agent": "review"})
+    assert builder.harness.options() == {"offline": True, "agent": "review"}
+    builder.harness.options({"offline": False}).harness.default()
+    assert builder.harness.options() == {"offline": False, "agent": "review"}
+    assert builder.provider.model() == model()
 
 
 @pytest.mark.unit

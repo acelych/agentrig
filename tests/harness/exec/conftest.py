@@ -12,7 +12,7 @@ def config():
         home = workspace / "home"
         env = EnvConfig(workspace, paths, env_vals, mode, home=home,
                         home_contexts=home / "contexts", home_cache=home / "cache")
-        builder = AgentConfigBuilder().harness.name("test")
+        builder = AgentConfigBuilder()
         builder.env.workspace(workspace).env.paths(paths).env.env_vals({} if env_vals is None else env_vals).env.mode(mode)
-        return AgentConfig(harness=HarnessConfig("test"), provider=ProviderConfig(), env=env, builder=builder)
+        return AgentConfig(harness=HarnessConfig(builder.harness.name()), provider=ProviderConfig(), env=env, builder=builder)
     return create

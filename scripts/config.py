@@ -166,7 +166,12 @@ class ConfigManager:
 
     def apply_patch(self, builder: AgentConfigBuilder | None, patch: dict) -> AgentConfigBuilder | None:
         try:
-            candidate = AgentConfigBuilder(builder) if builder is not None else AgentConfigBuilder()
+            if builder is not None and "default_options" in patch:
+                # The JSON editor submits a complete replacement, including deleted keys.
+                candidate = AgentConfigBuilder().harness.name(builder.harness.name())
+                candidate.provider.providers(builder.provider.providers()).provider.model(builder.provider.model())
+            else:
+                candidate = AgentConfigBuilder(builder)
             if "provider_config" in patch:
                 providers = candidate.provider.providers()
                 for name, entry in patch["provider_config"].items():

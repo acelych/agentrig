@@ -346,7 +346,7 @@ classDiagram
             +root : AgentConfigBuilder
             -_name : String
             -_options : Dict~String,Object~
-            +name(value)
+            +name(value=_UNSET, *, default=False)
             +options(value)
             +default(target) AgentConfigBuilder
             +resolveFactory(target=None) Type~HarnessFactory~
@@ -364,7 +364,7 @@ classDiagram
             <<abstract factory>>
             +name : String$
             +validate(builder)$*
-            +default(builder)$*
+            +setCfgBuilderOptions(cfg_builder : AgentConfigBuilder, default=False)$*
             +getProvidedModelList() Tuple~ModelSpec~$
             +getHarnessOptions() Optional~Mapping~$
             +canExecuteCommands(builder) bool$

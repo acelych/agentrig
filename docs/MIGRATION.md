@@ -19,4 +19,4 @@ AgentRig 从 OpenLibr 的 `kplibr/agent/` 拆出，独立为顶层包 `agentrig`
 
 ## 测试范围说明
 
-默认测试套件保留了全部上游 Agent、Harness、Native、OpenCode 与 Execution 用例，未迁入 OpenLibr 专属的 CLI 与 workflow 结构断言。真实模型端到端测试保留在 `tests_e2e/agent_live/`，默认不执行，需显式设置 `AGENTRIG_LIVE=1` 触发。
+默认测试套件覆盖 Agent、Harness、Native、OpenCode 与 Execution，未迁入 OpenLibr 专属的 CLI 与 workflow 结构断言。端到端回归使用本地替身，不依赖个人登录凭据。

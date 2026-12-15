@@ -200,19 +200,19 @@ if models and ProviderConfigBuilder.verified(spec, models[0]):
 - **公开字段**
   - `root: AgentConfigBuilder`：所属根构建器。
 - **实例方法**
-  - `name(value: str | type[HarnessFactory] = _UNSET) -> str | AgentConfigBuilder`  
-    只规定最终启动哪一个 Harness 以及配置由哪一家工厂校验；新建 `AgentConfigBuilder()` 时初始值为 `"native"`。不传参时返回当前产品名称字符串；传入 `HarnessFactory` 子类时提取 `Factory.name`，传入字符串时要求非空且首尾无空白。**当有效产品名发生变化时，自动清空已设置的 `options`**。
+  - `name(value: str | type[HarnessFactory] = _UNSET, *, default: bool = False) -> str | AgentConfigBuilder`
+    无参返回当前名称，初始值为 `"native"`。传入名称或工厂类时立即解析唯一导出的工厂；未知、重名、未导出或 `None` 均报错，原配置不变。仅切换名称时清除旧选项。普通选择补齐非交互选项，`default=True` 还导入本机配置。
   - `options(value: Mapping[str, JsonValue] = _UNSET) -> dict[str, JsonValue] | AgentConfigBuilder`
-    不传参时返回选项的深拷贝；传参时校验键为 `str`、值为严格 JSON 值（禁止 `NaN`/`Infinity` 与 `None`），替换后返回 `root`（传 `{}` 清空）。
+    不传参时返回有效选项的深拷贝。传入映射时按顶层键更新，同名值整体替换。只传 `{"agent": "review"}` 会保留已有权限；传 `{"permissions": {"read": "allow"}}` 会替换整张权限表。`{}` 不改变配置。要撤销 OpenCode 的工具权限，显式传 `{"permissions": "deny"}`。
   - `default(target: str | type[HarnessFactory] | None = None) -> AgentConfigBuilder`  
-    在设定目标产品名称的同时，载入该产品的默认配置。`target` 省略时沿用构建器当前的 `harness.name()`（空白构建器默认为 `"native"`），随后调用目标工厂的 `default(candidate)`。操作在临时副本上执行：如果工厂试图改动 `env` 下的任何字段、未将 `harness.name` 设为自身名称，或中途报错，原 `builder` 保持不变；校验通过后才原子覆盖 `provider.providers`、`provider.model`、`harness.name` 与 `harness.options`，并返回 `root`。
+    省略 `target` 时沿用当前名称，调用 `name(..., default=True)`，成功后返回 `root`。工厂应先读完并校验，Builder 不会替第三方工厂撤销已经写入的配置。
   - `resolveFactory(target: str | type[HarnessFactory] | None = None) -> type[HarnessFactory]`  
     按产品名或工厂类（省略时取当前 `harness.name()`）从 `agentrig.harness.__all__` 精确解析唯一导出的具体 `HarnessFactory` 子类；缺失、重名或未导出时直接报错。
 
 ### 为什么这样设计
 
 - **换产品清空旧选项**：从 `"native"` 换到 `"opencode"` 时，如果旧的 `allowedTools` 留在 `options` 里，只会制造莫名其妙的校验错误。名称变化即清零 `options`，在配置期把串味挡住。
-- **副本事务保护 `env`**：导入本机 OpenCode 配置时，你只想复用它的选项和模型，绝不想它顺手改掉你的 `workspace` 或 `mode("sandbox")`。在副本上比对 `env` 前后一致，把这条边界落实成了硬约束。
+- **工厂负责配置自己的选项**：工厂直接接收原 Builder，不需要复制工作区、环境和 CLI 工具声明。
 
 ### 用法
 

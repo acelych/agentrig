@@ -19,9 +19,9 @@ class NativeHarnessFactory(HarnessFactory):
     name = "native"
 
     @classmethod
-    def default(cls, builder):
-        builder.harness.name(cls.name)
-        builder.harness.options({"requestTimeout": 60, "allowedTools": []})
+    def setCfgBuilderOptions(cls, cfg_builder, default: bool = False) -> None:
+        if default:
+            cfg_builder.harness.options({"requestTimeout": 60, "allowedTools": []})
 
     @classmethod
     def validate(cls, builder):

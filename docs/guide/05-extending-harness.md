@@ -176,9 +176,8 @@ class AcmeHarnessFactory(HarnessFactory):
             raise ValueError("Acme manages its own model")
 
     @classmethod
-    def default(cls, builder) -> None:
-        builder.harness.name(cls.name)
-        builder.harness.options({})
+    def setCfgBuilderOptions(cls, cfg_builder, default=False) -> None:
+        pass  # Acme 没有需要补齐或导入的选项
 
     @classmethod
     def createHarness(cls, config):

@@ -26,7 +26,7 @@ def test_default_overwrites_previous_provider_and_model(monkeypatch, tmp_path):
 
     builder.harness.default(OpenCodeHarnessFactory)
     assert builder.harness.name() == "opencode"
-    assert builder.harness.options() == {"permissions": {"*": "allow", "question": "deny"}, "agent": "reviewer"}
+    assert builder.harness.options() == {"npmOffline": True, "permissions": {"*": "allow", "question": "deny"}, "agent": "reviewer"}
     assert builder.provider.providers() == {}
     assert builder.provider.model() == local
     assert builder.env.env_vals() == {"RUNTIME_ONLY": "yes"}
@@ -70,6 +70,7 @@ def test_default_merges_global_jsonc_and_explicit_config(monkeypatch, tmp_path, 
 
     assert builder.provider.model() == model
     assert builder.harness.options() == {
+        "npmOffline": True,
         "agent": "explicit" if explicit else 'review "quote" \\ // /* literal */',
         "permissions": {
             "*": "deny" if explicit else "allow", "bash": "allow", "read": "allow",
@@ -77,6 +78,11 @@ def test_default_merges_global_jsonc_and_explicit_config(monkeypatch, tmp_path, 
         },
     }
     assert OpenCodeHarnessFactory.canExecuteCommands(builder)
+    builder.harness.options({"agent": "review"})
+    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
+    builder.harness.options({"permissions": {"read": "allow"}})
+    assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
+    assert builder.harness.options() == {"agent": "review", "permissions": {"read": "allow"}, "npmOffline": True}
 
 
 @pytest.mark.integration
@@ -98,7 +104,9 @@ def test_default_imports_only_selected_agent_permissions(monkeypatch, tmp_path, 
     model = ModelSpec("vendor", ApiFormat.OPENAI, "local")
     monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(lambda cls: (model,)))
 
-    builder = AgentConfigBuilder().harness.default("opencode")
+    builder = AgentConfigBuilder().harness.name("opencode").harness.options({"npmOffline": False})
+    builder.harness.default("opencode")
+    assert builder.harness.options()["npmOffline"] is False
     assert builder.harness.options().get("agent", "build") == selected
     assert builder.harness.options()["permissions"] == {"*": "allow", "bash": "deny", "question": "deny"}
     assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
@@ -113,13 +121,15 @@ def test_default_does_not_apply_malformed_jsonc(monkeypatch, tmp_path, content):
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("OPENCODE_CONFIG", raising=False)
     (directory / "opencode.jsonc").write_text(content, encoding="utf-8")
-    builder = AgentConfigBuilder()
+    builder = AgentConfigBuilder().harness.name("opencode").harness.options({"npmOffline": False, "agent": "review"})
+    previous = ModelSpec("vendor", ApiFormat.OPENAI, "previous")
+    builder.provider.model(previous)
 
     with pytest.raises(ValueError):
         builder.harness.default("opencode")
 
-    assert builder.harness.name() == "native"
-    assert builder.harness.options() == {}
+    assert builder.provider.model() is previous
+    assert builder.harness.options() == {"npmOffline": False, "agent": "review"}
 
 
 @pytest.mark.integration
@@ -136,7 +146,7 @@ def test_sandbox_default_uses_host_environment_without_model_probe(monkeypatch, 
     builder.provider.providers([provider]).provider.model(ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "previous"))
     monkeypatch.setattr("agentrig.harness.entry.opencode.runtime.subprocess.run", lambda *args, **kwargs: pytest.fail("sandbox default must not start OpenCode"))
     with pytest.warns(Warning):
-        OpenCodeHarnessFactory.default(builder)
+        builder.harness.default(OpenCodeHarnessFactory)
     assert builder.provider.model() is None
     assert builder.provider.providers() == {}
     assert "agent" not in builder.harness.options()
@@ -151,7 +161,7 @@ def test_sandbox_default_reads_host_config_but_runtime_lookup_remains_explicit(m
     monkeypatch.setenv("OPENCODE_CONFIG", str(host))
     builder = AgentConfigBuilder().env.mode("sandbox")
     with pytest.warns(Warning):
-        OpenCodeHarnessFactory.default(builder)
+        builder.harness.default(OpenCodeHarnessFactory)
     assert builder.provider.model() is None
     assert builder.harness.name() == "opencode"
     calls = []
@@ -190,6 +200,9 @@ def test_sandbox_validation_defers_version_probe(monkeypatch):
     builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals({"PATH": "/sandbox/bin"})
     OpenCodeHarnessFactory.validate(builder.harness.name("opencode"))
     assert seen == [{"PATH": "/sandbox/bin"}]
+    builder.harness.options({"npmOffline": "false"})
+    with pytest.raises(ValueError):
+        OpenCodeHarnessFactory.validate(builder)
 
 
 @pytest.mark.integration

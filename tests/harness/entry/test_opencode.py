@@ -26,7 +26,9 @@ def agentConfig(workspace, *, options=None, spec=None, model=None, mode="host",
                 paths=(), env_vals=None, owned_paths=None):
     home = workspace.parent / (workspace.name + "-agentrig")
     values = {} if env_vals is None else env_vals
-    options = {} if options is None else options
+    builder = AgentConfigBuilder().harness.name("opencode")
+    if options is not None:
+        builder.harness.options(options)
     effective_paths = tuple(paths)
     effective_owned = () if owned_paths is None else tuple(owned_paths)
     if mode == "sandbox" and owned_paths is None:
@@ -40,10 +42,10 @@ def agentConfig(workspace, *, options=None, spec=None, model=None, mode="host",
         home_cache=home / "cache",
     )
     return AgentConfig(
-        harness=HarnessConfig("opencode", options),
+        harness=HarnessConfig("opencode", builder.harness.options()),
         provider=ProviderConfig(spec, model),
         env=runtime_env,
-        builder=AgentConfigBuilder().harness.name("opencode"),
+        builder=builder,
     )
 
 
@@ -81,10 +83,10 @@ def test_default_reads_explicit_config_and_selects_model_variant(isolatedOpenCod
     monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(models))
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
 
-    OpenCodeHarnessFactory.default(builder)
+    builder.harness.default(OpenCodeHarnessFactory)
 
     assert builder.harness.name() == "opencode"
-    assert builder.harness.options() == {"agent": "build", "permissions": {"*": "allow", "question": "deny"}}
+    assert builder.harness.options() == {"npmOffline": True, "agent": "build", "permissions": {"*": "allow", "question": "deny"}}
     assert builder.provider.model() == model.selectEffort("high")
     assert calls == [True]
 
@@ -92,7 +94,7 @@ def test_default_reads_explicit_config_and_selects_model_variant(isolatedOpenCod
 @pytest.mark.integration
 def test_default_missing_config_allows_commands_without_question(isolatedOpenCodeDefaults):
     builder = isolatedOpenCodeDefaults
-    OpenCodeHarnessFactory.default(builder)
+    builder.harness.default(OpenCodeHarnessFactory)
     assert builder.harness.options()["permissions"] == {"*": "allow", "question": "deny"}
     assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert builder.provider.model() is None
@@ -105,7 +107,7 @@ def test_default_ask_permissions_allow_commands_and_validate(isolatedOpenCodeDef
     path = tmp_path / "opencode.json"
     path.write_text(json.dumps({"permission": permission}), encoding="utf-8")
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
-    OpenCodeHarnessFactory.default(builder)
+    builder.harness.default(OpenCodeHarnessFactory)
     assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert list(builder.harness.options()["permissions"].items())[-1] == ("question", "deny")
     OpenCodeHarnessFactory.validate(builder)
@@ -122,7 +124,7 @@ def test_default_invalid_permission_fails_closed(isolatedOpenCodeDefaults, monke
     path.write_text(json.dumps({"permission": permission}), encoding="utf-8")
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
     with pytest.warns(UserWarning) as recorded:
-        OpenCodeHarnessFactory.default(builder)
+        builder.harness.default(OpenCodeHarnessFactory)
     assert len(recorded) == 1
     assert builder.harness.options()["permissions"] == {"*": "deny", "question": "deny"}
     assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
@@ -133,7 +135,7 @@ def test_default_invalid_explicit_config_fails(isolatedOpenCodeDefaults, monkeyp
     builder = isolatedOpenCodeDefaults
     monkeypatch.setenv("OPENCODE_CONFIG", str(tmp_path / "missing.json"))
     with pytest.raises((ValueError, OSError)):
-        OpenCodeHarnessFactory.default(builder)
+        builder.harness.default(OpenCodeHarnessFactory)
 
 
 @pytest.mark.integration
@@ -146,8 +148,8 @@ def test_default_uses_host_xdg_and_clears_previous_model(isolatedOpenCodeDefault
                                 "permission": "deny"}), encoding="utf-8")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
     builder.provider.model(ModelSpec("old", ApiFormat.OPENAI, "old-model"))
-    OpenCodeHarnessFactory.default(builder)
-    assert builder.harness.options() == {"agent": "review", "permissions": {"*": "allow", "question": "deny"}}
+    builder.harness.default(OpenCodeHarnessFactory)
+    assert builder.harness.options() == {"npmOffline": True, "agent": "review", "permissions": {"*": "allow", "question": "deny"}}
     assert builder.provider.model() is None
 
 
@@ -915,6 +917,7 @@ def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_ev
     run, args = execution.calls[2]
     assert args["stdin"] == "question" and run[run.index("--variant") + 1] == "high"
     assert args["env"]["OPENCODE_DISABLE_PRUNE"] == "1"
+    assert all(kwargs["env"]["npm_config_offline"] == "true" for _, kwargs in execution.calls)
     assert "--thinking" in run
     assert "timeout" not in args
     assert all(call[0][0] == "/opt/opencode" for call in execution.calls)
@@ -1058,7 +1061,7 @@ def test_repeated_runs_probe_each_time_and_fail_before_import(tmp_path):
 @pytest.mark.integration
 def test_sandbox_home_defaults_and_explicit_overrides(tmp_path):
     overrides = {"XDG_DATA_HOME": "/custom/data", "TMPDIR": "/custom/tmp", "OPENCODE_CONFIG": "/custom/config", "OPENCODE_DB": "/custom/db"}
-    config = agentConfig(tmp_path, mode="sandbox", env_vals=overrides)
+    config = agentConfig(tmp_path, mode="sandbox", env_vals=overrides, options={"npmOffline": False})
     harness = OpenCodeHarnessFactory.createHarness(config)
     keys = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR")
 
@@ -1076,6 +1079,7 @@ def test_sandbox_home_defaults_and_explicit_overrides(tmp_path):
     env = kwargs["env"]
     assert execution.existing_dirs == set(keys) and all(Path(env[key]).parent == run_dir for key in keys)
     assert all(env[key] != value for key, value in overrides.items() if key in env)
+    assert env["npm_config_offline"] == "false"
     assert dict(config.env.getEnv()) == overrides
 
 

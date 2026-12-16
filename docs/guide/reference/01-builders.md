@@ -72,7 +72,7 @@ with Agent(review_builder) as agent:
 
 ### 使用约定
 
-- 蓝图以可序列化的产品名表达 Harness 选择，构建时解析对应 Factory。
+- 蓝图保存 Harness 名称。`name(value)` 立即核对工厂是否唯一且已导出，构建时再次校验当前配置。
 - `save()` 按原值保存 `api_key`，调用方负责凭据文件的访问权限与存放位置。
 - 配置调整通过派生蓝图并构建新 Agent 生效。
 

@@ -213,7 +213,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择只补齐 `npmOffline`。`default=True` 时依据宿主机 `os.environ` 定位 `XDG_CONFIG_HOME/opencode`（未设置时使用 `HOME/.config/opencode`），依次合并 `config.json`、`opencode.json` 和 `opencode.jsonc`，最后应用显式 `OPENCODE_CONFIG` 文件；支持 JSONC 注释与尾逗号，不消费 `cfg_builder.env.env_vals()`。将 `"ask"` 转为 `"allow"`，保留显式拒绝，没有权限声明时采用允许默认值；强制禁用 `question`。匹配本机模型后清空供应商表，写入模型和选项；`sandbox` 模式下跳过外部 `opencode` 探测。
 - **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射；当显式配置了 `providers` 时，要求选定 `model.effort` 属于 OpenCode overlay 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），未配置 `providers` 时由 OpenCode 按原生目录结合 `--variant` 解析。
 - **`canExecuteCommands(builder)`**：按 `resolvePermissions(options.get("permissions", "deny"), default_deny=True)` 解析后核验是否放行 `bash` 命令执行（默认 `"deny"` 时返回 `False`）。
-- **`getRequiredPaths(env_vals, home_cache)`**：返回 `getPosixRuntimePaths(executable)` 加上一个位于 `home_cache / "opencode" / "agent-<uuid>"` 的 `RequiredPath(..., writable=True, owned=True)` 独占子目录，用于承载该实例隔离的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。
+- **`getRequiredPaths(env_vals, home_cache)`**：除 `getPosixRuntimePaths(executable)` 外，还声明 `home_cache / "opencode" / "agent-<uuid>"` 独占可写子目录，用于存放本实例每轮独立的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。指定 `OPENCODE_CONFIG` 时只读授权文件及其解析路径。指定非 `:memory:` 的 `OPENCODE_DB` 时，数据库父目录须已存在、路径不经过符号链接且只含该数据库及其配套文件，整个父目录会以可写方式授权。
 - **`createHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
 
 ### 12. `OpenCodeHarness`

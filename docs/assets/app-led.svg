@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="276" viewBox="0 0 800 276" role="img" aria-labelledby="title desc">
+  <title id="title">订阅程序调用各个模块</title>
+  <desc id="desc">定时器触发订阅程序。采集器、Agent、校验器和邮件服务都是程序可以调用的模块。</desc>
+  <rect width="800" height="276" rx="16" fill="#f6f8fc"/>
+  <g fill="none" stroke="#8193ac" stroke-width="2">
+    <path d="M112 128H258"/>
+    <path d="M440 138H468Q484 138 484 122V61Q484 45 500 45H621 M490 107H621"/>
+    <path d="M468 138Q484 138 484 154V215Q484 231 500 231H621 M484 169H621"/>
+  </g>
+  <path fill="#647892" d="M264 128l-10-6v12z M626 45l-10-6v12z M626 107l-10-6v12z M485 107l10-6v12z M626 169l-10-6v12z M626 231l-10-6v12z"/>
+  <circle cx="70" cy="128" r="36" fill="#e4eaf4"/>
+  <g fill="none" stroke="#344968" stroke-width="3" stroke-linecap="round">
+    <circle cx="70" cy="128" r="18"/>
+    <path d="M70 116v12l9 5"/>
+  </g>
+  <rect x="264" y="77" width="176" height="122" rx="18" fill="#087568"/>
+  <g fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="328" y="99" width="48" height="36" rx="5"/>
+    <path d="M338 110l7 7-7 7m14 0h12"/>
+  </g>
+  <g fill="#fff" stroke="#ced8e7" stroke-width="1.5">
+    <rect x="627" y="22" width="150" height="46" rx="10"/>
+    <rect x="627" y="84" width="150" height="46" rx="10" fill="#ece9ff" stroke="#beb6fa"/>
+    <rect x="627" y="146" width="150" height="46" rx="10"/>
+    <rect x="627" y="208" width="150" height="46" rx="10"/>
+  </g>
+  <g font-family="Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" text-anchor="middle" font-size="18" fill="#1e324e">
+    <text x="70" y="193" font-weight="600">定时器</text>
+    <text x="352" y="174" font-size="22" font-weight="700" fill="#fff">订阅程序</text>
+    <g fill="#465b77" font-size="16">
+      <text x="188" y="116">触发</text>
+      <text x="555" y="37">采集</text>
+      <text x="555" y="99">推荐</text>
+      <text x="555" y="161">核对</text>
+      <text x="555" y="223">发送</text>
+    </g>
+    <text x="702" y="51">采集器</text>
+    <text x="702" y="113" fill="#5345b5" font-weight="700">Agent</text>
+    <text x="702" y="175">校验器</text>
+    <text x="702" y="237">邮件服务</text>
+  </g>
+</svg>

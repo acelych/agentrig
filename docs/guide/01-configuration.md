@@ -4,19 +4,74 @@
 
 写 Agent 程序时，配置很容易变成一团乱麻：环境变量里写了一个密钥，本地配置文件里写了一个默认模型，代码里又改了一半参数。等到线上出问题，往往连“这一次到底连向哪个网关”都要翻半天日志。
 
-`AgentConfigBuilder` 提供四个入口：`env`、`provider`、`harness` 配置可保存的值，`clits` 登记本进程内使用的 CLI 工具。普通配置项后写覆盖先写；工具按名称登记，重名时报错。
+AgentRig 用一个 `AgentConfigBuilder` 来管理这些配置。你可以从头填写，也可以读取已有的配置，在此基础上修改几个选项。等一切准备就绪，再把它交给 `Agent`。
 
-## 同一个方法，读写两用
+## 从零开始配置一个 Agent
+
+假设你刚刚安装好 AgentRig，准备使用一个兼容 OpenAI API 的模型服务。先从服务商那里拿到三样东西：
+
+- 服务地址，例如 `https://example.org/v1`。
+- API 密钥，用于身份验证。
+- 你想使用的模型名称。
+
+把下面的服务地址和 `your-model` 换成实际值。运行前，先把密钥存入环境变量 `MODEL_API_KEY`，这样就不必把它写进源码。
+
+```python
+import os
+from agentrig import AgentConfigBuilder, ApiFormat, ModelSpec, ProviderSpec
+
+# 这个模型服务在哪里，怎样连接它？
+provider = ProviderSpec(
+    "team",
+    ApiFormat.OPENAI_COMPATIBLE,
+    "https://example.org/v1",
+    os.environ["MODEL_API_KEY"],
+)
+
+# 使用这个服务提供的哪个模型？
+model = ModelSpec(provider.name, provider.api_format, "your-model")
+
+# 把它们写进配置
+builder = AgentConfigBuilder()
+builder.harness.name("native")
+builder.provider.providers([provider])
+builder.provider.model(model)
+
+builder.validate()
+```
+
+你可能注意到了，我们给这个模型服务起了个名字 `team`。这个名字由你决定。即使两个服务提供同名模型，`ModelSpec` 里的 `provider.name` 也能让 AgentRig 知道该连接哪一个。
+
+`native` 是 AgentRig 自带的执行后端。它会在服务地址后追加 `/chat/completions`，所以只需填写 API 根地址。如果你已经在使用 OpenCode，后面我们还会介绍怎样沿用它的配置。
+
+最后的 `validate()` 会检查配置是否合理。这一步不会向模型发送请求。
+
+## 认识配置构建器
+
+刚才我们只用到了 `harness` 和 `provider`。实际上，`AgentConfigBuilder` 提供了四个入口：
+
+| 入口 | 负责什么 |
+| --- | --- |
+| `env` | Agent 在哪里工作，可以访问哪些文件和环境变量 |
+| `provider` | 连接哪个模型服务，使用哪个模型 |
+| `harness` | 由哪个执行后端驱动 Agent，以及如何配置它 |
+| `clits` | 你的 Python 程序向 Agent 提供哪些自定义工具 |
+
+### 读取和修改配置项
+
+刚才我们用 `builder.provider.model(model)` 选好了模型。想确认现在选的是哪一个，调用时省略参数就行：
+
+```python
+print(builder.provider.model())  # 刚才选中的模型
+print(builder.harness.name())    # native
+```
 
 Builder 的配置项有个小默契：**空手来，就看看当前值；带着值来，就把配置改好。** 例如，`mode()` 是读取，`mode("sandbox")` 是设置：
 
 ```python
-from agentrig import AgentConfigBuilder
-
-builder = AgentConfigBuilder()
-current_mode = builder.env.mode()   # 读：默认是 "host"
-builder.env.mode("sandbox")         # 写：设为 "sandbox"
-current_mode = builder.env.mode()   # 再读：得到 "sandbox"
+print(builder.env.mode())  # 默认是 host
+builder.env.mode("sandbox")
+print(builder.env.mode())  # 现在是 sandbox
 ```
 
 这套读写方式适用于下列三个子 Builder 的配置项：
@@ -27,24 +82,26 @@ current_mode = builder.env.mode()   # 再读：得到 "sandbox"
 | `provider` | `providers`、`model` |
 | `harness` | `name`、`options` |
 
-设置完成后，方法会把你“送回”根 `builder`，方便接着配置另一部分。因此，连续设置环境时，每一步都从 `.env` 出发；想换到产品配置，接上 `.harness` 就行：
+第四个入口 `builder.clits` 管理工具声明。用 `builder.clits.add()` 登记工具类型和业务参数，用 `builder.clits.tools()` 查看已登记的工具。完整示例见[自定义 CLI 工具](06-clitool.md)。
+
+### 链式配置
+
+回头看本章第一个例子，选择执行后端、登记模型服务和选择模型写了三行。每次设置配置项，方法都会返回 `builder` 本身，所以这三步也可以连起来写：
 
 ```python
 builder = (
     AgentConfigBuilder()
-    .env.workspace("./repo")
-    .env.mode("sandbox")
     .harness.name("native")
+    .provider.providers([provider])
+    .provider.model(model)
 )
-
-workspace = builder.env.workspace()  # 读取时拿到的是路径值
 ```
 
-第四个入口 `builder.clits` 管理一组工具声明。用 `builder.clits.add(FindingTool, inbox, project="AgentRig")` 登记工具类型和业务参数，`builder.clits.tools()` 查看声明。`add()` 也返回根 Builder。完整示例见[自定义 CLI 工具](06-clitool.md)。
+这也解释了为什么要写两次 `.provider`：`providers([provider])` 返回的是整个构建器，下一步选择模型时，需要再进入一次 `provider`。读取配置项时，拿到的就是配置值，链式调用也就到此为止。
 
-记住返回值就容易读懂这种链式写法：**读取拿到值，设置拿回根 Builder。** 同理，连续配置供应商与模型写作 `builder.provider.providers([spec]).provider.model(model)`，中间的第二个 `.provider` 正是在重新进入供应商配置。
+### 清空配置项
 
-还有一个容易看漏的小区别：**空括号是“看看”，`None` 是一个明确传入的值。** 对允许清空的配置项，它表示重置选择：
+如果想取消刚才的模型选择，该怎么写？`model()` 只读取当前值，清空选择要显式传入 `None`：
 
 ```python
 selected_model = builder.provider.model()  # 看看选了哪个模型
@@ -53,11 +110,26 @@ builder.provider.model(None)              # 清除模型选择
 builder.env.workspace(None)               # 构建时自动分配临时工作区
 ```
 
-`None` 的含义由配置项决定，例如 `mode` 只接受 `"host"` 或 `"sandbox"`。另有一个类级入口 `EnvConfigBuilder.home()`：它也支持无参读、有参写，但管理的是进程级目录基线，返回 `Path`。`build()`、`save()`、`default()` 等动作方法则按各自的用途调用，下面逐一介绍。
+只有允许清空的配置项才接受 `None`。例如，运行模式 `builder.env.mode()` 只能设为 `"host"` 或 `"sandbox"`。
+
+### 执行后端选项的更新规则
+
+假设你已经允许 OpenCode 执行命令，现在只想换一个审查助手。原来的权限会保留吗？
+
+```python
+review = AgentConfigBuilder().harness.name("opencode")
+review.harness.options({"permissions": {"bash": "allow"}})
+review.harness.options({"agent": "review"})
+print(review.harness.options())  # 仍有 bash 权限和 npmOffline=True
+review.harness.options({"permissions": {"read": "allow"}})
+print(review.harness.options()["permissions"])  # 只剩 {'read': 'allow'}
+```
+
+`options()` 按顶层键更新。`{}` 什么也不改，写入 `permissions` 则替换整张权限表。要关闭工具，OpenCode 显式写 `{"permissions": "deny"}`，Native 写 `{"allowedTools": []}`。相比之下，`env_vals()`、`paths()` 和 `providers()` 写入时会替换整组值。
 
 ---
 
-## 四种准备配置的方法
+## 已有配置时，从哪里读取？
 
 为了得到一份可以传给 `Agent(builder)` 的配置，有四种常用路径，分别对应不同的使用场景。
 
@@ -66,7 +138,7 @@ builder.env.workspace(None)               # 构建时自动分配临时工作区
 | 读取全局默认配置 | `AgentConfigBuilder.default()` | `~/.agents/agentrig/config.json` | 个人开发机，已经配好默认产品和模型 |
 | 只读供应商并在线查模型 | `AgentConfigBuilder.getProviderList()` + `ProviderConfigBuilder` | 全局供应商列表 + 远端 `/models` 接口 | 服务端或多角色脚本，不想受全局默认模型影响 |
 | 导入本机产品默认配置 | `builder.harness.default(target)` | 本机已安装产品的配置，如 `opencode.json` | 想直接沿用本机调好的 OpenCode 配置或 Native 默认选项 |
-| 读写独立蓝图文件 | `builder.save(path)` / `AgentConfigBuilder.load(path)` | 任意指定路径的 JSON 文件 | 团队共享预设，按角色保存固定配置 |
+| 读写独立蓝图文件 | `builder.save(path)` / `AgentConfigBuilder.load(path)` | 任意指定路径的 JSON 文件 | 为不同角色保存私有预设，文件可能含密钥 |
 
 ### 方法一：读取全局默认配置
 
@@ -112,15 +184,10 @@ spec = providers["corp-gateway"]
 if not ProviderConfigBuilder.verified(spec):
     raise RuntimeError("供应商网关不可达")
 
-remote_models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
-if not remote_models:
-    raise RuntimeError("网关没有返回可选模型")
-selected = remote_models[0]
-
-if "high" in selected.efforts:
-    candidate = selected.selectEffort("high")
-    if ProviderConfigBuilder.verified(spec, candidate):
-        selected = candidate
+remote_models = ProviderConfigBuilder.getProvidedModelList(spec)
+selected = next((m for m in remote_models if m.name == "review-model"), None)
+if selected is None:
+    raise RuntimeError("请将 review-model 换成网关目录中实际可用的模型名")
 
 builder = (
     AgentConfigBuilder()
@@ -131,7 +198,7 @@ builder = (
 )
 ```
 
-只想列出网关上的模型时，用 `getProvidedModelList(spec)` 即可。开启 `try_efforts=True` 后，库还会为每个模型发送带无效推理档位的探测请求，尝试从错误响应中读取支持的档位。网关可能忽略该参数，不能保证请求一定在推理前被拒绝。未探测到档位时，示例保留原模型设置。
+上例假设 `corp-gateway` 是 OpenAI 兼容网关。`verified(spec, selected)` 可以核对模型是否在目录中，不能证明推理一定成功。只有确实需要发现推理档位时才传 `try_efforts=True`：它会向每个模型发送带无效档位的额外请求，网关若忽略该参数就可能计费。探测到 `"high" in selected.efforts` 时，可用 `selected.selectEffort("high")` 得到新规格。
 
 如果你想知道的是本机 OpenCode 能选哪些模型，请看下一节。它的模型目录还可能包含本机配置的声明，与单个网关返回的列表不同。
 
@@ -145,7 +212,7 @@ builder = (
 from agentrig import AgentConfigBuilder
 from agentrig.harness import OpenCodeHarnessFactory
 
-# 沿用本机 OpenCode 的全部默认配置
+# 导入本机模型与权限，按非交互规则处理
 local_oc = (
     AgentConfigBuilder()
     .env.workspace("./repo")
@@ -164,7 +231,7 @@ custom_oc = (
 
 注意第二段代码里的书写顺序：`.provider.providers(...).provider.model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。AgentRig 不等待人类审批，因此 OpenCode 默认导入会将所有 `"ask"` 转为 `"allow"`，保留显式 `"deny"`，并禁用 `question` 工具；本机没有权限声明时采用允许默认值。`AgentConfigBuilder.default()` 自动完成产品导入后，再应用 AgentRig 保存的供应商和模型。
 
-`harness.default(...)` 在临时副本上执行；如果导入抛出错误，或产品代码试图改写 `env`，原 `builder` 保持不变。OpenCode 导入只静态读取本机全局及显式指定的 JSON／JSONC 文件；host 模式下匹配默认模型时可能启动原生 CLI。无效权限会告警并回退为拒绝，默认模型无法匹配时会告警并保持未选中。
+`harness.default(...)` 直接更新当前 Builder。想保留原配置，先用 `trial = AgentConfigBuilder(builder)` 派生，再在 `trial` 上导入。OpenCode 读取本机全局及显式指定的 JSON／JSONC 文件；`host` 模式下匹配默认模型时可能启动原生 CLI。无效权限会告警并回退为拒绝，默认模型无法匹配时会告警并保持未选中。
 
 ### 方法四：保存和加载独立的预设文件
 
@@ -188,7 +255,7 @@ reviewer.save("./presets/reviewer.json")
 restored = AgentConfigBuilder.load("./presets/reviewer.json")
 ```
 
-保存时以原子方式写入，权限设为 `0600`。文件里只记录四部分：`env`、`harness`、`provider_config`、`model`，不包含本机的数据根目录常量和 `clits`。保存不会清空原 Builder 的工具声明。
+这里假定默认配置提供了 Native 兼容的模型和网关。保存时以原子方式写入，权限设为 `0600`。文件里只记录四部分：`env`、`harness`、`provider_config`、`model`，不包含本机的数据根目录常量和 `clits`。保存不会清空原 Builder 的工具声明。供应商密钥和显式环境变量会写入文件，不要把这份文件提交到项目仓库。
 
 ---
 
@@ -234,5 +301,7 @@ next_builder = (
 如果更换了产品名，`harness.name(...)` 会自动清空之前设置的 `options`，防止把 Native 的选项错误地带进 OpenCode。
 
 ---
+
+**自己验证**：把上面的 `review` 复制一份，在副本上切换为 `native`。检查原配置里的 `permissions` 是否保留、副本里是否还有 `npmOffline`。这一步不调用模型。
 
 下一篇：[02. 执行、流式输出与取消](02-execution.md) ｜ 返回：[指南首页](README.md)

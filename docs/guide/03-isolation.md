@@ -24,29 +24,36 @@ AgentRig 在隔离上坚持两条简单的原则：
 
 ### 导出临时工作区的成果
 
-假设你要让 Agent 读一份现有仓库，在别处写出 `plan.md`。下面假定当前目录里已有 `source-repo`，所选产品能在沙箱内读写文件。先取得仓库的绝对路径，把同一条路径交给沙箱和 Agent。临时工作区里不会凭空出现一个 `./source-repo`。
+假设你要让 Agent 读一份现有仓库，在别处写出 `plan.md`。下面假定当前目录里已有 `source-repo`，默认配置使用 Native 兼容网关，模型支持调用工具。把仓库的绝对路径交给沙箱和 Agent。临时工作区里不会凭空出现一个 `./source-repo`。
 
 ```python
 from pathlib import Path
 from agentrig import Agent, AgentConfigBuilder, AgentContext, Status
 
+import sys
+
 source = Path("./source-repo").resolve(strict=True)
 builder = (
     AgentConfigBuilder.default()
+    .harness.name("native")
+    .harness.options({"allowedTools": ["run_command"]})
     .env.mode("sandbox")
     .env.paths([(source, False)])
 )
 
 with Agent(builder) as agent:
-    result = agent.run(AgentContext(), f"通读 {source}，在当前工作区生成重构方案 plan.md")
+    result = agent.run(AgentContext(), f"用 {sys.executable} 阅读 {source}，在当前工作区生成重构方案 plan.md")
     if result.status is not Status.SUCCEEDED:
         raise RuntimeError(result.status.name)
-    if not (agent.cfg.env.workspace / "plan.md").is_file():
-        raise FileNotFoundError("会话完成，但工作区内没有 plan.md")
+    plan = agent.cfg.env.workspace / "plan.md"
+    if plan.is_symlink() or not plan.is_file() or not plan.stat().st_size:
+        raise ValueError("会话完成，但没有交付非空的 plan.md 文件")
     exported = agent.copyWorkspace(Path("./out/refactor-plan"))
 ```
 
-这里做了两次检查：`result.status` 告诉你会话是否正常完成，`is_file()` 确认交付物真的存在。`copyWorkspace` 会复制整个临时工作区，因此要在退出 `with` 前调用。目标与工作区重合或互相包含时会报错；显式工作区则会告警并返回 `None`。
+这里做了两次检查：`result.status` 告诉你会话是否正常完成，第二次检查确认交付的是非空的普通文件。`copyWorkspace` 会复制整个临时工作区，因此要在退出 `with` 前调用。目标与工作区重合或互相包含时会报错；显式工作区则会告警并返回 `None`。
+
+给两个 Agent 分别传入同一份 `builder`，它们各有一个可写工作区，并且都能读原仓库。导出时请给它们不同的目标目录。把仓库直接设成 `workspace` 则意味着允许写入，即使提示词写了“请只读”。
 
 ### 区分访问权限、目录所有权与自动回收
 
@@ -126,6 +133,25 @@ with Agent(builder) as agent:
 - **`host` 模式**：从当前进程 `os.environ` 的一份拷贝起步，再叠加 `env_vals`。任何修改都不会改动宿主机的 `os.environ`。
 - **`sandbox` 模式**：从空字典 `{}` 起步，应用显式声明的 `env_vals`。产品和 CLI 工具还会为自己的运行添加必要变量，例如工具连接目录。
 
+### OpenCode 到哪里找配置？
+
+在 Linux 上，OpenCode 按 [XDG 目录规范](https://specifications.freedesktop.org/basedir-spec/latest/)查找配置、数据、缓存和状态。这些环境变量名由应用约定。例如 `XDG_CONFIG_HOME` 决定 OpenCode 去哪里找配置，和 AgentRig 存放全局蓝图的 `EnvConfigBuilder.HOME` 是两件事。
+
+沙箱启动 OpenCode 时，`OpenCodeHarness` 为本轮指定独立的 `HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`、`XDG_STATE_HOME` 和 `TMPDIR`。宿主机登录成功不代表沙箱能看到同一份登录信息。要使用指定配置文件，显式提供 `OPENCODE_CONFIG`；要单独指定会话数据库，使用 `OPENCODE_DB` 并为它准备专用目录。
+
+```python
+import os
+from pathlib import Path
+from agentrig import AgentConfigBuilder
+
+config = Path("ci/opencode.json").resolve(strict=True)
+builder = (AgentConfigBuilder().harness.name("opencode")
+           .env.mode("sandbox")
+           .env.env_vals({"PATH": os.environ["PATH"], "OPENCODE_CONFIG": str(config)}))
+```
+
+`PATH` 让工厂找到可执行程序。工厂会把指定的配置文件按原路径只读授权；文件引用的外部插件及其他命令依赖仍需分别授权。**告诉程序文件在哪和允许它读取文件是两步。** 同样，沙箱限制的是子进程。`Prompt.files` 中的附件由宿主侧读取，仍会发送给模型。
+
 ### 更新常驻环境与覆盖单条命令
 
 ```python
@@ -137,7 +163,7 @@ with Agent(builder) as agent:
     agent.cfg.env.setEnv("APP_ENV", "staging")
     agent.cfg.env.updateEnv({"CI": "1", "LOG_LEVEL": "info"})
 
-    # 线程安全的只读快照
+    # 只读快照，后续 unsetEnv 不会改掉它
     snapshot = agent.cfg.env.getEnv()
 
     # 只对这一条命令生效，不会写进常驻环境

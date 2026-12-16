@@ -366,6 +366,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 - **签名**：`SubagentToolCall(call_id, status, agent_type, description, prompt, output="", session_id=None, error=None, *, requested_session_id=None, id=None)`
 - **请求**：`agent_type: str`、`description: str`、`prompt: str`、`requested_session_id: str | None`。最后一项记录明确指定的会话编号。`None` 表示请求没有指定编号，不据此推断是否复用了历史。
 - **结果**：`output: str`、`session_id: str | None`。`call_id` 标记一次调用，实际返回的 `session_id` 用于查 `result.subagent_ctxs`，不等于公共 `AgentContext.id`。两个会话编号分别保存，失败时可能只有请求编号。
+- **查找历史**：先判断 `call.session_id` 是否非空，再调用 `result.getTurns(call.session_id)`。传 `None` 会读主会话。要在另一进程恢复子会话，见[保存编号对照](../04-context.md#要把哪几份记录交给下一班)。
 
 #### 18. `BashToolCall`
 - **JSON type**：`"bash"`

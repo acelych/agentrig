@@ -56,7 +56,7 @@ with Agent(builder) as agent:
 
 ## 审计本轮新增记录
 
-第二轮只是让 Agent 给出方案。它有没有顺手把连接池也改了？直接查 `r2.getTurns()`，不用先记住第一轮结束时历史有多长：
+第二轮只是让 Agent 给出方案。它还调用了哪些工具？直接查 `r2.getTurns()`，不用先记住第一轮结束时历史有多长。文件是否真的发生变化，还要在工作区核对差异；即使没有 `EditToolCall`，一条命令也可能改写文件。
 
 ```python
 from agentrig import BashToolCall, EditToolCall, Status, ToolCall, WriteToolCall
@@ -81,11 +81,11 @@ for turn in r2.getTurns():
 假设主代理只回了一句“连接池没有改动”，检查工作由子代理完成。先看父会话里的委派请求与回执，再按会话 ID 找这次取到的独立记录：
 
 ```python
-from agentrig import SubagentToolCall
+from agentrig import BashToolCall, SubagentToolCall
 
 for call in r2.getTurns():
     if isinstance(call, SubagentToolCall):
-        print(call.prompt, call.output)
+        print(call.call_id, call.status.name, call.prompt, call.output)
         child = r2.subagent_ctxs.get(call.session_id)
         if child is not None:
             print([t.command for t in child.turns if isinstance(t, BashToolCall)])
@@ -94,6 +94,25 @@ for call in r2.getTurns():
 为什么用 `call.session_id` 找子会话？主代理可能要求 A 接着查日志，但 OpenCode 找不到 A，另开了 B。这时 `call.requested_session_id` 仍是 A，`call.session_id` 是 B，日志检查的过程要去 B 里找。
 
 只有回执也能恢复父会话。子会话取不到，不能据此断言它没跑过命令。需要留存子代理的工作过程时，单独保存 `child`；保存父会话不会递归打包所有子会话。
+
+### 要把哪几份记录交给下一班？
+
+假设主代理两次请 A 复查，A 又请 B 看日志。主会话里有两次调用 A 的回执，但只有一份 A 的历史，B 的历史也可以直接从同一个字典拿到。按会话保存一次，比遍历每条回执分别保存更合适：
+
+```python
+from pathlib import Path
+from agentrig import AgentContext, Json
+
+folder = Path("handoff") / ctx.id
+folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+children = {}
+for session_id, child in r2.subagent_ctxs.items():
+    child.save(folder / "contexts")
+    children[session_id] = child.id
+Json.writeFile(folder / "children.json", children)
+```
+
+这个例子假设子会话首次存盘。`children.json` 由交接程序管理，键是 OpenCode 的会话编号，值是 `AgentContext.load()` 需要的编号。用 `AgentContext.load(children[session_id], folder / "contexts")` 可以恢复指定子会话。文件记录了对应关系，不保证原生会话还可以续调。主会话和每轮的状态仍需另外保存。
 
 ---
 
@@ -154,15 +173,26 @@ for turn in ctx.turns:
 
 ## 跨产品接续对话
 
-下面另开一段会话。假设 `native_builder` 和 `opencode_builder` 指向同一个项目，并且已授予所需的命令权限。先用 Native 跑测试，再让 OpenCode 接着排查：
+下面另开一段会话。假设 `native_builder` 和 `opencode_builder` 指向同一个项目，并且已授予所需的命令权限。先用 Native 跑测试，再让 OpenCode 在会话分支上接着排查：
 
 ```python
+from agentrig import Agent, AgentContext, Status
+
 ctx = AgentContext()
 with Agent(native_builder) as native_agent:
     r1 = native_agent.run(ctx, "运行 pytest -q 检查测试现状")
+    if r1.status is not Status.SUCCEEDED:
+        raise RuntimeError(r1.status.name)
 
+trial = ctx.fork()
 with Agent(opencode_builder) as oc_agent:
-    r2 = oc_agent.run(ctx, "根据上面的失败输出修复代码")
+    r2 = oc_agent.run(trial, "根据上面的失败输出修复代码")
+if r2.status is Status.UNSUPPORTED:
+    print("无法重放这份历史，保留原会话，检查不兼容的记录。")
+elif r2.status is Status.SUCCEEDED:
+    ctx = trial
+else:
+    print("接续未完成：", r2.status.name)
 ```
 
 跨产品切换遵循一条硬原则：**要么无损表达，要么明确拒绝**，绝不悄悄丢字段或编造假历史：
@@ -175,4 +205,6 @@ with Agent(opencode_builder) as oc_agent:
 
 ---
 
-上一篇：[03. 工作区、环境变量与沙箱](03-isolation.md) ｜ 下一篇：[05. 接入新的 Harness 产品](05-extending-harness.md)
+**交接前自查**：同事能用编号加载主会话吗？历史引用的文件还在吗？需要的子会话是否另存了？两人共用同一个工作区时，`fork()` 只隔离对话，不会隔离文件改动。
+
+上一篇：[03. 工作区、环境变量与沙箱](03-isolation.md) ｜ 接入自己的助手：[05. 扩展 Harness](05-extending-harness.md) ｜ 给现有助手增加工具：[06. CLI 工具](06-clitool.md)

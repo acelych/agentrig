@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="276" viewBox="0 0 800 276" role="img" aria-labelledby="title desc">
+  <title id="title">交互式助手：Agent 组织工作</title>
+  <desc id="desc">开发者提出要求，Agent 选用 Skills，调用 MCP 服务和自定义工具，委派其他 Agent，再向开发者交付结果。</desc>
+  <rect width="800" height="276" rx="16" fill="#f6f8fc"/>
+  <g fill="none" stroke="#8193ac" stroke-width="2">
+    <path d="M112 116H258 M264 140H118"/>
+    <path d="M440 138H468Q484 138 484 122V61Q484 45 500 45H621 M484 107H621"/>
+    <path d="M468 138Q484 138 484 154V215Q484 231 500 231H621 M484 169H621"/>
+  </g>
+  <path fill="#647892" d="M264 116l-10-6v12z M112 140l10-6v12z M626 45l-10-6v12z M626 107l-10-6v12z M626 169l-10-6v12z M626 231l-10-6v12z"/>
+  <circle cx="70" cy="128" r="36" fill="#e4eaf4"/>
+  <g fill="none" stroke="#344968" stroke-width="3" stroke-linecap="round">
+    <circle cx="70" cy="119" r="8"/>
+    <path d="M54 144c0-17 32-17 32 0"/>
+  </g>
+  <rect x="264" y="77" width="176" height="122" rx="18" fill="#5345b5"/>
+  <path fill="#fff" d="M350 94Q352 114 372 116Q352 118 350 138Q348 118 328 116Q348 114 350 94"/>
+  <path fill="#c9c2ff" d="M369 92Q370 100 378 101Q370 102 369 110Q368 102 360 101Q368 100 369 92"/>
+  <g fill="#fff" stroke="#ced8e7" stroke-width="1.5">
+    <rect x="627" y="22" width="150" height="46" rx="10"/>
+    <rect x="627" y="84" width="150" height="46" rx="10"/>
+    <rect x="627" y="146" width="150" height="46" rx="10" fill="#dcf5ef" stroke="#92d3c4"/>
+    <rect x="627" y="208" width="150" height="46" rx="10"/>
+  </g>
+  <g font-family="Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" text-anchor="middle" font-size="18" fill="#1e324e">
+    <text x="70" y="193" font-weight="600">开发者</text>
+    <text x="352" y="174" font-size="25" font-weight="700" fill="#fff">Agent</text>
+    <g fill="#465b77" font-size="16">
+      <text x="188" y="104">提出要求</text>
+      <text x="188" y="165">交付结果</text>
+      <text x="555" y="37">选用</text>
+      <text x="555" y="99">调用</text>
+      <text x="555" y="161">调用</text>
+      <text x="555" y="223">委派</text>
+    </g>
+    <text x="702" y="51">Skills</text>
+    <text x="702" y="113">MCP 服务</text>
+    <text x="702" y="175" fill="#075e54" font-weight="600">你写的工具</text>
+    <text x="702" y="237">其他 Agent</text>
+  </g>
+</svg>

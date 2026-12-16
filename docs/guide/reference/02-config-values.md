@@ -36,11 +36,12 @@ from agentrig import Agent, AgentConfigBuilder
 base = AgentConfigBuilder.default()
 
 with Agent(base) as agent:
-    print(agent.cfg.provider.model.format())
+    selected = agent.cfg.provider.model
+    print(selected.format() if selected is not None else "由后端选择模型")
     next_builder = AgentConfigBuilder(agent.cfg.builder).env.mode("sandbox")
 
 with base.build() as cfg:
-    assert cfg.harness.name == "native"
+    assert cfg.harness.name == base.harness.name()
 ```
 
 ### 职责归属

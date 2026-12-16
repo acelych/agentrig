@@ -56,7 +56,7 @@ sequenceDiagram
 
 ## 先把对话交给命令行助手
 
-下面三个代码块按顺序放在同一个产品模块中。`AcmeContext` 表示 `acme` 认识的消息列表。`AcmeSerializer` 在公共会话和这份列表之间转换。例子只支持文本，遇到附件或工具历史会明确拒绝。
+把 `AcmeContext`、`AcmeSerializer`、`AcmeHarness` 和 `AcmeHarnessFactory` 的定义按顺序放在同一个模块中。`AcmeContext` 表示 `acme` 认识的消息列表。`AcmeSerializer` 在公共会话和这份列表之间转换。例子只支持文本，遇到附件或工具历史会明确拒绝。
 
 ```python
 from __future__ import annotations
@@ -149,7 +149,7 @@ class AcmeHarness(Harness):
 
 ### 同一个子代理能再次工作吗？
 
-假设要给上面的纯文本助手增加子代理工具。先让 A 查连接池，再让它查泄漏。需要让 Serializer 能把父会话收到的两份工具回执分别还原为 `SubagentToolCall`。它们共用 `session_id`，各有一个 `call_id`。下面用四份原生增量演示交付顺序：
+下面是可选的扩展思路，四行伪代码不放进上面的纯文本模块。假设助手先让 A 查连接池，再让它查泄漏。Serializer 要能把父会话收到的两份工具回执分别还原为 `SubagentToolCall`。它们共用 `session_id`，各有一个 `call_id`：
 
 ```python
 emit(pool_reply, session_id=child_id)
@@ -206,7 +206,17 @@ with Agent(builder) as agent:
 - **一次导出完整会话**：像 OpenCode 一样，先核对导入的历史和本轮输入，再选取增量。Serializer 不记消费进度，重复合入同一片段会重复写入或触发身份冲突。
 - **需要沙箱或命令权限**：由工厂声明依赖路径和独占缓存目录，构建器与运行配置负责创建和回收。沙箱下的命令探测也要在隔离环境内执行。要支持 CLI 工具，工厂还必须能判断当前配置是否真正授权命令执行。详见[工厂契约](reference/05-harness-contracts.md#2-harnessfactory)。
 
-验证接入时，先试完整回答，再让程序只输出半句、仍以 0 退出。两次命令的退出码相同，调用方看到的会话状态和新增历史应该不同。最后再追问一次，检查第一轮的问题有没有被重复送进历史。
+## 怎样验证接入？
+
+不必先接真实模型。让测试用的 `acme` 按下面三种方式输出，全部以 0 退出，观察 `agent.run()` 返回的结果：
+
+| 标准输出 | 预期 `result.status` | `result.getTurns()` 中应有的记录 |
+| --- | --- | --- |
+| `检查连接归还路径`，下一行 `ACME_DONE` | `SUCCEEDED` | 本轮 `Prompt` 和一个 `Answer`，回答里没有结束标记 |
+| `这三条失败都来自……`，随后退出 | `FAILED` | 空列表；原历史没有多出孤立问题 |
+| 只有 `ACME_DONE` | `FAILED` | 空列表；完成标记本身不是回答 |
+
+最后对第一种情况再追问一次，检查第二次送入 CLI 的消息里，上一轮的问题和答案各出现一次。若出现两次，先检查 `emit` 是否把已经导入的历史又交了一遍。
 
 ---
 

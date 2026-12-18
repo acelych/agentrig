@@ -144,7 +144,7 @@ def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_pat
             context.persist.tools.append(declaration)
             context.persist.instructions.append(guidance)
             with Agent(builder) as agent:
-                socket_dir = agent.cfg.env.cli_socket_dir
+                socket_dir = agent.cfg.clits.socket_dir
                 assert agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"] == str(socket_dir)
                 assert socket_dir.parent == cli_home / "cache" / "clits"
                 first_prompt = Prompt("Reserve and record a booking.")

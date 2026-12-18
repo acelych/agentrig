@@ -14,12 +14,11 @@ import re
 import secrets
 import shutil
 import sys
-import sysconfig
 from typing import TYPE_CHECKING
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .config import (AgentConfig, ApiFormat, EnvConfig,
+from .config import (AgentConfig, ApiFormat, CliToolConfig, EnvConfig,
                      HarnessConfig, ModelSpec,
                      ProviderConfig, ProviderSpec)
 from .misc import Json
@@ -117,32 +116,15 @@ class EnvConfigBuilder:
         if contexts != home / "contexts" or cache != home / "cache":
             raise ValueError("EnvConfig home directories must be children of home")
 
-    def build(self) -> EnvConfig:
+    def build(self, *, paths=None, env_vals=None) -> EnvConfig:
         self.validate()
-        workspace, paths, env_vals, mode = (self.workspace(), self.paths(),
-                                            self.env_vals(), self.mode())
+        workspace = self.workspace()
+        paths = self.paths() if paths is None else paths
+        env_vals = self.env_vals() if env_vals is None else env_vals
+        mode = self.mode()
         home, contexts, cache = map(Path, (self.HOME, self.HOME_CONTEXTS, self.HOME_CACHE))
         cache_root = cache.absolute()
         socket_root = cache_root / "clits"
-        socket_dir = None
-        names = self.root.clits.tools()
-        if names:
-            clients = Path(__file__).resolve().parents[1] / "clits"
-            socket_dir = socket_root / secrets.token_hex(4)
-            limit = 107 if sys.platform.startswith("linux") else 103
-            for name in names:
-                address = socket_dir / f"{name}.sock"
-                if len(os.fsencode(address)) > limit:
-                    raise ValueError(f"CLI tool socket path is too long ({limit} bytes maximum): {address}")
-            search_path = env_vals.get("PATH", os.environ.get("PATH", ""))
-            env_vals.update(
-                PATH=os.pathsep.join((str(clients), search_path)) if search_path else str(clients),
-                AGENTRIG_TOOL=str(clients / "AGENTRIG_TOOL"),
-                AGENTRIG_TOOL_SOCKET_DIR=str(socket_dir),
-                AGENTRIG_TOOL_PYTHON=sys.executable,
-                AGENTRIG_TOOL_CLIENT=str(clients / "client.py"),
-            )
-
         owned = ()
         if mode == "sandbox":
             factory = self.root.harness.resolveFactory()
@@ -156,22 +138,10 @@ class EnvConfigBuilder:
             if not isinstance(owned, (tuple, list)) or any(not isinstance(path, Path) for path in owned):
                 raise ValueError("HarnessFactory owned paths must contain Path values")
             owned = tuple(dict.fromkeys(owned))
-            if any(path == socket_root or path.is_relative_to(socket_root) for path in owned):
+            if any(path == cache.absolute() / "clits" or path.is_relative_to(cache.absolute() / "clits") for path in owned):
                 raise ValueError("Product owned paths must not use the CLI socket root")
-            if socket_dir is not None:
-                python = Path(sys.executable)
-                dependencies = factory.getPosixRuntimePaths(python)
-                if not isinstance(dependencies, (tuple, list)) or any(not isinstance(p, Path) for p in dependencies):
-                    raise ValueError("HarnessFactory POSIX runtime paths must contain Path values")
-                runtime = [clients, Path("/bin/sh"), python]
-                for value in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"),
-                              sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("LIBPL")):
-                    if isinstance(value, str) and value and Path(value).is_dir():
-                        runtime.append(Path(value))
-                runtime = [path for entry in runtime for path in (entry, entry.resolve())]
-                required = (*required, *((path, False) for path in (*runtime, *dependencies)))
 
-        directories = owned if socket_dir is None else (*owned, socket_dir)
+        directories = owned
         for directory in directories:
             if (not directory.is_absolute() or ".." in directory.parts or directory == cache_root
                     or not directory.is_relative_to(cache_root)
@@ -190,6 +160,8 @@ class EnvConfigBuilder:
             permissions = {}
             grants = {}
             resolved_cache, resolved_sockets = cache_root.resolve(), socket_root.resolve()
+            planned_socket = Path(env_vals["AGENTRIG_TOOL_SOCKET_DIR"]).resolve() \
+                if "AGENTRIG_TOOL_SOCKET_DIR" in env_vals else None
             mounts = paths + tuple(required)
             if workspace is not None:
                 mounts = ((workspace, True), *mounts)
@@ -197,8 +169,9 @@ class EnvConfigBuilder:
                 actual = path.resolve()
                 if resolved_cache.is_relative_to(actual):
                     raise ValueError(f"Sandbox paths must not grant the entire HOME_CACHE: {path}")
+                socket_conflict = actual.is_relative_to(resolved_sockets) and actual != planned_socket
                 if (any(directory.is_relative_to(actual) or actual.is_relative_to(directory) for directory in owned)
-                        or resolved_sockets.is_relative_to(actual) or actual.is_relative_to(resolved_sockets)):
+                        or resolved_sockets.is_relative_to(actual) or socket_conflict):
                     raise ValueError(f"Conflicting path ownership: {path}")
                 if permissions.setdefault(actual, writable) != writable:
                     raise ValueError(f"Conflicting path permissions: {path}")
@@ -238,8 +211,7 @@ class EnvConfigBuilder:
                     parent_fd = opened[directory.parent]
                     os.mkdir(directory.name, 0o700, dir_fd=parent_fd)
                     identity = os.stat(directory.name, dir_fd=parent_fd, follow_symlinks=False)
-                    remove = os.rmdir if directory == socket_dir else shutil.rmtree
-                    created_leaves.append((parent_fd, directory.name, identity, remove))
+                    created_leaves.append((parent_fd, directory.name, identity, shutil.rmtree))
                     fd = os.open(directory.name, flags, dir_fd=parent_fd)
                     descriptors.callback(os.close, fd)
                     if not os.path.samestat(identity, os.fstat(fd)):
@@ -251,7 +223,7 @@ class EnvConfigBuilder:
                             or not os.path.samestat(directory.lstat(), os.fstat(opened[directory]))):
                         raise ValueError(f"Owned cache path changed during allocation: {directory}")
                 return EnvConfig(workspace, paths, env_vals, mode, owned_paths=owned, home=home,
-                                 home_contexts=contexts, home_cache=cache, cli_socket_dir=socket_dir)
+                                 home_contexts=contexts, home_cache=cache)
             except BaseException as failure:
                 errors = []
                 for fd, name, identity, remove in reversed(created_leaves):
@@ -548,6 +520,52 @@ class CliToolConfigBuilder:
             for name, (tool_type, args, kwargs) in self._tools.items()
         }
 
+    def validate(self):
+        declarations = self.tools()
+        if not declarations:
+            return declarations
+        factory = self.root.harness.resolveFactory()
+        if not factory.canExecuteCommands(self.root):
+            raise ValueError("CLI tools require explicit Harness command execution permission")
+        return declarations
+
+    def build(self) -> CliToolConfig:
+        declarations = self.validate()
+        if not declarations:
+            return CliToolConfig({}, None, {}, ())
+        cache = EnvConfigBuilder.HOME_CACHE.absolute()
+        socket_dir = cache / "clits" / secrets.token_hex(4)
+        limit = 107 if sys.platform.startswith("linux") else 103
+        for name in declarations:
+            address = socket_dir / f"{name}.sock"
+            if len(os.fsencode(address)) > limit:
+                raise ValueError(f"CLI tool socket path is too long ({limit} bytes maximum): {address}")
+        clients = Path(__file__).resolve().parents[1] / "clits"
+        env = dict(os.environ) if self.root.env.mode() == "host" else {}
+        env.update(self.root.env.env_vals())
+        search_path = env.get("PATH", "")
+        env_vals = {
+            "PATH": os.pathsep.join((str(clients), search_path)) if search_path else str(clients),
+            "AGENTRIG_TOOL": str(clients / "AGENTRIG_TOOL"),
+            "AGENTRIG_TOOL_SOCKET_DIR": str(socket_dir),
+            "AGENTRIG_TOOL_PYTHON": sys.executable,
+            "AGENTRIG_TOOL_CLIENT": str(clients / "client.py"),
+        }
+        cli_paths = []
+        if self.root.env.mode() == "sandbox":
+            python = Path(sys.executable)
+            dependencies = self.root.harness.resolveFactory().getPosixRuntimePaths(python)
+            runtime = [clients, Path("/bin/sh"), python]
+            import sysconfig
+            for value in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"),
+                          sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("LIBPL")):
+                if isinstance(value, str) and value and Path(value).is_dir():
+                    runtime.append(Path(value))
+            cli_paths.extend((path, False) for entry in runtime for path in (entry, entry.resolve()))
+            cli_paths.extend((path, False) for path in dependencies)
+            cli_paths.append((socket_dir, True))
+        return CliToolConfig(declarations, socket_dir, env_vals, tuple(cli_paths))
+
 
 class AgentConfigBuilder:
     def __init__(self, source=None):
@@ -570,25 +588,25 @@ class AgentConfigBuilder:
         self.env.validate()
         factory = self.harness.resolveFactory()
         factory.canCfgBuilderWorks(self)
-        if self.clits.tools() and not factory.canExecuteCommands(self):
-            raise ValueError("CLI tools require explicit Harness command execution permission")
 
     def build(self) -> AgentConfig:
-        # Command permission is a cross-builder relation that must fail before
-        # EnvConfigBuilder allocates its first runtime directory.
         factory = self.harness.resolveFactory()
-        if self.clits.tools() and not factory.canExecuteCommands(self):
-            raise ValueError("CLI tools require explicit Harness command execution permission")
         harness = self.harness.build()
         provider = self.provider.build()
-        env = self.env.build()
+        clits = self.clits.build()
+        original_paths = self.env.paths()
+        original_env = self.env.env_vals()
+        merged_env = dict(original_env)
+        merged_env.update(clits.env_vals)
+        merged_paths = list(original_paths)
+        merged_paths.extend(clits.cli_paths)
         try:
             factory.canCfgBuilderWorks(self)
-            if env.cli_socket_dir is not None and not factory.canExecuteCommands(self):
-                raise ValueError("CLI tools require explicit Harness command execution permission")
-            return AgentConfig(harness=harness, provider=provider, env=env, builder=self)
+            env = self.env.build(paths=tuple(merged_paths), env_vals=merged_env)
+            return AgentConfig(harness=harness, provider=provider, env=env, builder=self, clits=clits)
         except BaseException:
-            env.close()
+            if "env" in locals():
+                env.close()
             raise
 
     @classmethod

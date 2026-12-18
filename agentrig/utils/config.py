@@ -210,9 +210,18 @@ class HarnessConfig:
         self.options = freeze(value)
 
 
+@dataclass(frozen=True)
+class CliToolConfig:
+    """Frozen CLI assembly plan; ``cli_paths`` are additions to env paths."""
+
+    tools: Mapping
+    socket_dir: Path | None
+    env_vals: Mapping[str, str]
+    cli_paths: tuple[tuple[Path, bool], ...]
+
 class EnvConfig:
     def __init__(self, workspace=None, paths=(), env_vals=None, mode="host", *,
-                 owned_paths=(), home, home_contexts, home_cache, cli_socket_dir: Path | None = None):
+                 owned_paths=(), home, home_contexts, home_cache):
         for name, value in (("home", home), ("home_contexts", home_contexts),
                             ("home_cache", home_cache)):
             if not isinstance(value, (str, Path)):
@@ -250,13 +259,6 @@ class EnvConfig:
             raise ValueError("EnvConfig owned paths must be unique writable paths")
         if not isinstance(mode, str) or mode not in {"host", "sandbox"}:
             raise ValueError("EnvConfig mode must be host or sandbox")
-        if cli_socket_dir is not None:
-            if not isinstance(cli_socket_dir, Path) or not cli_socket_dir.is_absolute():
-                raise ValueError("EnvConfig cli_socket_dir must be an absolute Path")
-            if cli_socket_dir in normalized_owned:
-                raise ValueError("EnvConfig cli_socket_dir must be separate from owned_paths")
-            if mode == "sandbox" and grants.get(cli_socket_dir) is not True:
-                raise ValueError("EnvConfig cli_socket_dir must have a writable sandbox grant")
         values = {} if env_vals is None else env_vals
         if not isinstance(values, Mapping):
             raise ValueError("Environment must be a mapping")
@@ -278,7 +280,6 @@ class EnvConfig:
         self.owns_workspace = workspace is None
         self.paths = effective_paths
         self.owned_paths = tuple(normalized_owned)
-        self.cli_socket_dir = cli_socket_dir
         self.mode = mode
         self._closed = False
         self._env_lock = env_lock
@@ -311,12 +312,6 @@ class EnvConfig:
             self._env_vals.pop(key, None)
 
     def close(self):
-        if self.cli_socket_dir is not None:
-            try:
-                self.cli_socket_dir.rmdir()
-            except FileNotFoundError:
-                pass
-            self.cli_socket_dir = None
         while self.owned_paths:
             path = self.owned_paths[-1]
             if path.exists() or path.is_symlink():
@@ -330,8 +325,7 @@ class EnvConfig:
         self._closed = True
 
     def __del__(self):
-        if (getattr(self, "cli_socket_dir", None) is not None
-                or getattr(self, "owns_workspace", False) or getattr(self, "owned_paths", ())):
+        if (getattr(self, "owns_workspace", False) or getattr(self, "owned_paths", ())):
             try:
                 self.close()
             except Exception as error:
@@ -339,7 +333,7 @@ class EnvConfig:
 
 
 class AgentConfig:
-    def __init__(self, *, harness, provider, env, builder):
+    def __init__(self, *, harness, provider, env, builder, clits=None):
         from .configbuilder import AgentConfigBuilder
         if not isinstance(harness, HarnessConfig):
             raise TypeError("AgentConfig harness must be a HarnessConfig")
@@ -347,11 +341,16 @@ class AgentConfig:
             raise TypeError("AgentConfig provider must be a ProviderConfig")
         if not isinstance(env, EnvConfig):
             raise TypeError("AgentConfig env must be an EnvConfig")
+        if clits is None:
+            clits = CliToolConfig({}, None, {}, ())
+        if not isinstance(clits, CliToolConfig):
+            raise TypeError("AgentConfig clits must be a CliToolConfig")
         if not isinstance(builder, AgentConfigBuilder):
             raise TypeError("AgentConfig builder must be an AgentConfigBuilder")
         self.harness = HarnessConfig(harness.name, harness.options)
         self.provider = ProviderConfig(provider.spec, provider.model)
         self.env = env
+        self.clits = clits
         self.builder = AgentConfigBuilder(builder)
 
     def close(self):

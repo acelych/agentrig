@@ -1,5 +1,5 @@
 """Configuration and caller-owned context values."""
-from .config import (AgentConfig,
+from .config import (AgentConfig, CliToolConfig,
                      ApiFormat, EnvConfig, HarnessConfig, ModelSpec,
                      ProviderConfig, ProviderSpec)
 from .context import (AgentContext, PersistContext, ToolDesc, CustomToolDesc,
@@ -10,7 +10,7 @@ from .context import (AgentContext, PersistContext, ToolDesc, CustomToolDesc,
 from .misc import File, FileType, Json, JsonValue, Status
 from .result import AgentEvent, AgentResult
 
-__all__ = ["AgentConfig",
+__all__ = ["AgentConfig", "CliToolConfig",
            "ApiFormat", "EnvConfig", "HarnessConfig", "ModelSpec", "ProviderConfig",
            "ProviderSpec", "AgentContext", "PersistContext", "ToolDesc",
            "CustomToolDesc", "TurnContext", "Prompt", "Reasoning", "ReasoningState",

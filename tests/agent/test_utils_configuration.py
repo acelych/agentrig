@@ -715,7 +715,7 @@ def test_partial_allocation_rolls_back_created_paths_without_adopting_a_collisio
 
 
 @pytest.mark.integration
-def test_failed_final_assembly_reclaims_workspace_product_and_cli_directories(factory, monkeypatch, tmp_path):
+def test_failed_final_assembly_reclaims_workspace_and_product_directories(factory, monkeypatch, tmp_path):
     from agentrig import CliTool
 
     class Tool(CliTool):
@@ -739,8 +739,8 @@ def test_failed_final_assembly_reclaims_workspace_product_and_cli_directories(fa
 
     def capture(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        assert self.cli_socket_dir.is_dir() and private.is_dir()
-        captured.extend((self.workspace, self.cli_socket_dir, private))
+        assert private.is_dir()
+        captured.extend((self.workspace, private))
 
     def fail_clone(self, source):
         assert source is builder
@@ -750,7 +750,7 @@ def test_failed_final_assembly_reclaims_workspace_product_and_cli_directories(fa
     monkeypatch.setattr(AgentConfigBuilder, "__init__", fail_clone)
     with pytest.raises(RuntimeError, match="snapshot construction failed"):
         builder.build()
-    assert len(captured) == 3 and all(not path.exists() for path in captured)
+    assert len(captured) == 2 and all(not path.exists() for path in captured)
     assert home.is_dir() and (home / "cache").is_dir()
 
 

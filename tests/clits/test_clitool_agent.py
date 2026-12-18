@@ -747,6 +747,7 @@ def test_sandbox_grants_exact_paths_and_rejects_permission_conflicts(builder):
         assert grants[Path("/bin/sh")] is False
         assert grants[Path(env["AGENTRIG_TOOL_PYTHON"])] is False
         assert grants[socket_dir] is True
+        assert dict(agent.cfg.clits.cli_paths)[socket_dir] is True
         assert socket_dir.parent not in grants and clits_dir.parent not in grants
         assert agent.cfg.env.home_cache not in grants
         assert agent.cfg.builder.env.paths() == ()
@@ -780,8 +781,10 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         first_dir = Path(first.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         second_dir = Path(second.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         assert first_dir.parent == second_dir.parent == EnvConfigBuilder.HOME_CACHE / "clits"
-        assert len({first_dir, second_dir, direct.env.cli_socket_dir, derived.env.cli_socket_dir}) == 4
-        assert direct.env.cli_socket_dir.is_dir() and derived.env.cli_socket_dir.is_dir()
+        assert direct.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"] == str(direct.clits.socket_dir)
+        assert derived.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"] == str(derived.clits.socket_dir)
+        assert not direct.clits.socket_dir.exists()
+        assert not derived.clits.socket_dir.exists()
         assert not direct.env.owned_paths and direct.env.paths == builder.env.paths()
         for blueprint in (builder, direct.builder, first.cfg.builder, derived.builder):
             assert blueprint.env.env_vals() == builder.env.env_vals()
@@ -804,8 +807,7 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         latest = StatefulSubmit.fetch(result)
         assert latest is not first_record and latest is not second_record
         assert [record.answers for record in (first_record, second_record, latest)] == [[1], [2], [3]]
-        direct_dir, derived_dir = direct.env.cli_socket_dir, derived.env.cli_socket_dir
-    assert all(not directory.exists() for directory in (second_dir, direct_dir, derived_dir))
+    assert not second_dir.exists()
 
 
 @pytest.mark.integration

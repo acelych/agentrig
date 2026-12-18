@@ -21,6 +21,7 @@
 | 通过 `approve` | 按 `a`，用 `↑` / `↓` 或数字 `1` 至 `9` 选择方案。按 `Enter` 查看确认页，再按 `y` 通过。此时等待 Agent 实施。 |
 | 退回 `comment` | 按 `c` 写明还需讨论或补充什么，`Enter` 提交。Agent 可在原帖补充后再次送审。 |
 | 拒绝 `deny` | 按 `d` 写明否决原因，`Enter` 提交。议案到此结束。 |
+| 已通过后退回 `return` | CLI 用 `return ID --comment TEXT` 退回尚未完成的议案，保留原通过记录；之后按退回流程修改方案并用 `reply` 重新送审。 |
 | 放弃本次操作 | 选方案、确认或写意见时按 `Esc`。 |
 
 退回和拒绝都要写非空评论。输入框固定在帖子底部，可以用滚轮、上下键或翻页键对照原文和回复。帖子有更新时，旧页面上的决定会被拒绝。首页默认隐藏已撤下议案，可用 `f` 找回历史。
@@ -39,12 +40,13 @@ stateDiagram-v2
     returned --> pending: reply 回应审阅意见
     pending --> denied: deny + 评论
     pending --> approved: approve + 方案编号
+    approved --> returned: return + 审阅版本与评论
     approved --> completed: complete + 完成报告
     pending --> deleted: delete
     returned --> deleted: delete
 ```
 
-退回后标题和缘由锁定，方案仍可编辑。通过后锁定选定方案，只能追加一次完成报告。拒绝或完成后不能再改，改变结论需另提新案。撤下后历史仍可查。工具面向同一工作区内互相信任的协作者，CLI 不提供人工审阅命令；本地文件权限仍由操作系统管理。
+退回后标题和缘由锁定，方案仍可编辑。通过后可以在完成前用 `return` 再次退回；该动作追加一条审阅记录，不删除原通过记录。退回后只能编辑方案、回复审阅意见，回复后重新进入待审。通过或退回后的方案修改都受版本保护。完成、拒绝或撤下后不能再改，改变结论需另提新案。撤下后历史仍可查。工具面向同一工作区内互相信任的协作者，本地文件权限仍由操作系统管理。
 
 ## 方案写作与自检
 
@@ -77,20 +79,8 @@ stateDiagram-v2
 | --- | --- | --- |
 | `proposal` | `list [--status STATUS]`、`show ID` | `create --title TITLE --reason TEXT`、`edit ID --title TITLE` 或 `--reason TEXT`、`delete ID`（撤下） |
 | `solution` | `list ID`、`show ID NUMBER [--body 或 --architecture]` | `add ID --body TEXT KIND`、`edit ID NUMBER`、`delete ID NUMBER` |
-| `discussion` | `list ID`、`show ID FLOOR`、`export ID` | `add ID`、`insert ID FLOOR`、`edit ID FLOOR`、`delete ID FLOOR`、`import ID --file PATH` |
 
-方案和发言都支持 `--body TEXT` 或 `--body-file PATH`，`-` 读取标准输入。`solution edit` 可以只改正文、只改类图或同时修改；显式 `--no-architecture` 清除旧差异。删除方案后重新连续编号。通过、完成、拒绝或撤下后锁定内容。
-
-发言新增和插入时指定 `--author user` 或 `--author agent`，可用 `--at` 指定实际 UTC 时间。`insert` 插到指定楼层之前，第 1 楼始终是原帖。编辑可单改作者、时间或正文。详情按楼层、时间线按时间排列。普通发言不触发退回或重新送审。
-
-```bash
-discussion insert 14 8 --author user --body '理由？' --dry-run
-discussion export 14 > discussion.json
-discussion import 14 --file discussion.json --dry-run
-discussion import 14 --file discussion.json
-```
-
-导出对象包含 `id`、`rev` 和 `entries`。按数组顺序整理普通发言，新增条目只需 `author` 和 `body`。`floor` 在写入时重排。带 `locked` 的历史事件（包括原 `comment`、`reply` 和审阅决定）是只读锚点，须逐项保留原内容和相对顺序。导入核对版本，拒绝未知字段；输入普通数组时须显式传 `--rev`。全局 `--file` 选择清单，`import` 后面的 `--file` 选择导入数据，省略时读取标准输入。
+方案支持 `--body TEXT` 或 `--body-file PATH`，`-` 读取标准输入。`solution edit` 可以只改正文、只改类图或同时修改；显式 `--no-architecture` 清除旧差异。删除方案后重新连续编号。通过、完成、拒绝或撤下后锁定内容。
 
 ### 原有入口与送审
 
@@ -101,8 +91,9 @@ discussion import 14 --file discussion.json
 | `edit ID NUMBER --solution TEXT KIND` | 按从 1 开始的编号修改一份方案，其他方案和编号不变。 |
 | `add ID --solution TEXT KIND` | 新增一份独立方案。 |
 | `reply ID --comment TEXT` | 在讨论区回复。退回帖收到回复后重新进入待审。 |
+| `return ID --comment TEXT` | 将尚未完成的已通过议案退回；按当前版本审阅，保留原通过记录。 |
 
-`KIND` 为 `--architecture-mmd PATH` 或 `--no-architecture`。`edit` 和 `add` 只允许用于待审、退回的议案，不改变审阅状态。`--json` 放在子命令前。`check` 仅在「通过」时成功，返回 `id`、`rev`、`title`、`choice` 和选中方案 `solution`，架构方案另含 `architecture_diff`。已完成的议案用 `show ID` 查看。`delete ID` 只适用于待审、退回的议案。
+`KIND` 为 `--architecture-mmd PATH` 或 `--no-architecture`。`edit` 和 `add` 只允许用于待审、退回的议案，不改变审阅状态。`--json` 放在子命令前。`return ID --comment TEXT` 只允许用于已通过、未完成的议案，并可用 `--rev N` 防止基于旧版本退回。`check` 仅在「通过」时成功，返回 `id`、`rev`、`title`、`choice` 和选中方案 `solution`，架构方案另含 `architecture_diff`。已完成的议案用 `show ID` 查看。`delete ID` 只适用于待审、退回的议案。
 
 ## 工具蓝图
 
@@ -122,8 +113,6 @@ classDiagram
     }
     class Board {
         +author(record)$
-        +discussion(post)$
-        +discuss(id, operation, floor, *, author, body, at, document)
         +solutions(id, operation, number, plan, *, body, model, clear)
         +architectureSolution(text, model)$
         +all()
@@ -136,6 +125,7 @@ classDiagram
         +delete(id)
         +approve(id, choice, rev)
         +comment(id, comment, rev)
+        +returnProposal(id, comment, rev)
         +deny(id, comment, rev)
         +check(id)
         +complete(id, report)
@@ -149,5 +139,5 @@ classDiagram
 
 - `solutions` 中每份架构方案保存为含 `solution` 和 `architecture_diff` 两个字符串字段的对象。普通方案和历史文本仍为字符串。读取时不重新计算差异，单独改动差异也使旧审阅版本失效。
 - `work.py` 是统一入口。`feed.py` 和终端中的 `show` 共用 `markdown_view.py` 排版正文，沿用 `scripts/_tui.py` 的主题和字符宽度规则。`Feed` 把各议案的 `history` 按时间合成一条动态流，用 `(id, rev)` 定位卡片，用 `id` 打开完整帖子。审批针对阅读时的最新版本。两者共用 `board.py` 的状态规则，不依赖 AgentRig 运行包。
-- `proposals.jsonl` 每行一次操作，UTF-8。`id` 是永不复用的议案编号，`rev` 是该议案的操作序号。`action`、`at` 和该次操作的内容共同记录发生了什么。通过记录从 1 开始的 `choice`；退回与拒绝记录非空 `comment`；完成记录非空 `report`。新 `deny` 记录带 `final: true`，旧版没有这个标记的 `deny` 按原意读作 `comment`，无需改写清单。
-- 方案存放在原帖，普通发言为带 `author` 与 `comment` 的 `discussion` 记录。审阅版本等于楼层数加原帖的 `edits` 偏移量，删除或修改也会使版本递增。写入在锁内重新读取并检查版本，候选清单完整回放通过才原子替换。默认清单位置跟随脚本。
+- `proposals.jsonl` 每行一次操作，UTF-8。`id` 是永不复用的议案编号，`rev` 是该议案的操作序号。`action`、`at` 和该次操作的内容共同记录发生了什么。通过记录从 1 开始的 `choice`；退回与拒绝记录非空 `comment`；完成记录非空 `report`。`return` 记录还保存发起退回时的 `reviewed_rev`，只能作用于未完成的 `approved` 议案。新 `deny` 记录带 `final: true`，旧版没有这个标记的 `deny` 按原意读作 `comment`，无需改写清单。
+- 方案存放在原帖，审阅人退回待审议案用 `comment`，审阅人退回已通过议案用 `return`，Agent 回复用 `reply`。审阅版本等于楼层数加原帖的 `edits` 偏移量。写入在锁内重新读取并检查版本，候选清单完整回放通过才原子替换。默认清单位置跟随脚本。

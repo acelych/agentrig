@@ -8,7 +8,7 @@
 
 方案在议案顶部维护。用 `solution edit ID NUMBER --body-file PATH` 改写指定方案，只有确需新增独立选项时才用 `solution add`。每条方案都是可以单独批准、直接实施、独立验收的标准。禁止用摘要和楼层引用代替正文。
 
-补录讨论用 `discussion add` 或 `discussion insert`，按真实发言主体传 `--author user` 或 `--author agent`，保留用户原话。批量整理先 `discussion export ID`，修改导出结果后用 `discussion import ID --file PATH --dry-run` 核对，再导入。不得重写整份清单来整理楼层。普通讨论不改变审阅状态；退回后修改方案再用 `reply ID --comment TEXT` 回复送审。
+保留审阅人原话和楼层顺序。退回后修改方案，再用 `reply ID --comment TEXT` 回复送审。
 
 议事厅凡涉及架构变更的方案，新增或改变架构时必须传 `--architecture-mmd PATH`（完整拟议类图，`-` 表示标准输入）。由工具对照正式 MMD 生成并单独存储 `architecture_diff`。`solution edit` 只改正文时保留原差异。正文写行为、理由、迁移与验收，不重复差异清单。新增普通方案显式传 `--no-architecture`。审阅和实施以同一方案的差异与正文为准；审批前不得改动正式类图来生成差异。
 

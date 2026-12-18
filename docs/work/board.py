@@ -21,17 +21,17 @@ class Board:
         "create": {"title", "reason", "solutions"},
         "update": {"title", "reason", "solutions"},
         "reply": {"comment", "solutions"},
-        "discussion": {"author", "comment"},
         "delete": set(),
         "approve": {"choice"},
         "comment": {"comment"},
+        "return": {"comment", "reviewed_rev"},
         "deny": {"comment", "final"},
         "complete": {"report"},
     }
     _allowed_actions = {
-        "pending": {"update", "reply", "discussion", "delete", "approve", "comment", "deny"},
-        "returned": {"reply", "discussion", "delete"},
-        "approved": {"complete"},
+        "pending": {"update", "reply", "delete", "approve", "comment", "deny"},
+        "returned": {"reply", "delete"},
+        "approved": {"complete", "return"},
     }
     _status_labels = {
         "pending": "待审",
@@ -106,6 +106,9 @@ class Board:
     def comment(self, id: int, comment: str, rev: int) -> dict:
         return self._append("comment", id, reviewed_rev=rev, comment=comment)
 
+    def returnProposal(self, id: int, comment: str, rev: int) -> dict:
+        return self._append("return", id, reviewed_rev=rev, comment=comment)
+
     def deny(self, id: int, comment: str, rev: int) -> dict:
         return self._append("deny", id, reviewed_rev=rev, comment=comment, final=True)
 
@@ -146,7 +149,7 @@ class Board:
                         raise ValueError(f"议案 {id} 不存在")
                     self._checkVersion(proposal)
                     rev = len(proposal["history"]) + 1
-                    if action in ("approve", "comment", "deny"):
+                    if action in ("approve", "comment", "deny", "return"):
                         self._positiveInt(reviewed_rev, "审阅版本")
                         if reviewed_rev != proposal["rev"]:
                             raise ValueError("审阅版本已过期，请重新读取议案")
@@ -155,6 +158,8 @@ class Board:
                                    for key, value in content.items()}
                 record = {"id": id, "rev": rev, "action": action,
                           "at": datetime.now(UTC).isoformat(), **content}
+                if action == "return" and reviewed_rev is not None:
+                    record["reviewed_rev"] = reviewed_rev
                 journal.seek(0)
                 return self._commit(journal.read(), [record], id)
         except OSError as exc:
@@ -254,74 +259,7 @@ class Board:
 
     @staticmethod
     def author(record):
-        if record["action"] == "discussion":
-            return "用户" if record["author"] == "user" else "Agent"
-        return "审阅人" if record["action"] in ("approve", "comment", "deny") else "Agent"
-
-    @staticmethod
-    def discussion(post):
-        entries = []
-        for record in post["history"][1:]:
-            action = record["action"]
-            entry = {"floor": record["rev"], "at": record["at"]}
-            if action != "discussion":
-                entry["locked"] = action
-            if "comment" in record:
-                author = "user" if action in ("comment", "deny") else "agent"
-                entry.update(author=record.get("author", author), body=record["comment"])
-            entries.append(entry)
-        return {"id": post["id"], "rev": post["rev"], "entries": entries}
-
-    def discuss(self, id, operation, floor=None, *, author=None, body=None, at=None, document=None):
-        def change(post):
-            history = post["history"]
-            if operation == "import":
-                if isinstance(document, list) and self.expected_rev is not None:
-                    incoming = document
-                elif (isinstance(document, dict) and document.keys() == {"id", "rev", "entries"}
-                      and type(document["id"]) is int and document["id"] == id
-                      and type(document["rev"]) is int and document["rev"] == post["rev"]
-                      and isinstance(document["entries"], list)):
-                    incoming = document["entries"]
-                else:
-                    raise ValueError("请使用当前议案导出的版本；直接导入数组须提供 --rev")
-                locked = [entry for entry in self.discussion(post)["entries"] if "locked" in entry]
-                if [e for e in incoming if isinstance(e, dict) and "locked" in e] != locked:
-                    raise ValueError("不得增删、修改或调换只读记录")
-                result = []
-                for entry in incoming:
-                    if not isinstance(entry, dict):
-                        raise ValueError("讨论条目必须是对象")
-                    if "locked" in entry:
-                        self._positiveInt(entry["floor"], "楼层")
-                        result.append(history[entry["floor"] - 1])
-                    elif {"author", "body"} <= entry.keys() <= {"floor", "author", "body", "at"}:
-                        result.append({"id": id, "rev": len(result) + 2, "action": "discussion",
-                                       "author": entry["author"], "comment": entry["body"],
-                                       "at": entry.get("at", datetime.now(UTC).isoformat())})
-                    else:
-                        raise ValueError("发言只允许 author、body、at 和 floor")
-                history[1:] = result
-                return
-            if operation != "add":
-                self._positiveInt(floor, "楼层")
-                if not 2 <= floor <= len(history):
-                    raise ValueError("讨论楼层不存在")
-            if operation in ("add", "insert"):
-                index = len(history) if operation == "add" else floor - 1
-                history.insert(index, {"id": id, "action": "discussion", "author": author, "comment": body,
-                                       "at": datetime.now(UTC).isoformat() if at is None else at})
-            elif history[floor - 1]["action"] != "discussion":
-                raise ValueError("该楼层为只读记录")
-            elif operation == "delete":
-                del history[floor - 1]
-            elif operation == "edit":
-                for key, value in (("author", author), ("comment", body), ("at", at)):
-                    if value is not None:
-                        history[floor - 1][key] = value
-            else:
-                raise ValueError("未知讨论操作")
-        return self._rewrite(id, change)
+        return "审阅人" if record["action"] in ("approve", "comment", "deny", "return") else "Agent"
 
     def _read(self, journal: BinaryIO) -> tuple[dict[int, dict], bool]:
         proposals = {}
@@ -354,6 +292,10 @@ class Board:
             keys.add("edits")
         if action in ("update", "reply") and "solutions" not in record:
             keys.remove("solutions")
+        # Older journals did not persist the review revision. Accept those
+        # records while requiring it for the new approved -> returned action.
+        if action in ("approve", "comment", "deny") and "reviewed_rev" in record:
+            keys.add("reviewed_rev")
         if record.keys() != keys:
             raise ValueError(f"{action} 记录的字段不完整或含有未知字段")
         id, rev = record["id"], record["rev"]
@@ -373,6 +315,8 @@ class Board:
             status = proposal["status"]
             if action not in self._allowed_actions.get(status, ()):
                 raise ValueError(f"议案当前状态为{self._status_labels[status]}（{status}），不能执行 {action}")
+            if "reviewed_rev" in record:
+                self._positiveInt(record["reviewed_rev"], "审阅版本")
 
         if action in ("create", "update"):
             if any(item["action"] == "comment" for item in proposal["history"]):
@@ -383,10 +327,6 @@ class Board:
             if "solutions" in record:
                 self._solutions(record["solutions"], allow_empty=True)
                 proposal["solutions"] = record["solutions"].copy()
-        elif action == "discussion":
-            if record["author"] not in ("user", "agent"):
-                raise ValueError("发言人必须为 user 或 agent")
-            self._text(record["comment"], "发言")
         elif action == "reply":
             # Older approvals used indices that included proposals appended in replies.
             legacy = record.get("solutions", [])
@@ -400,11 +340,13 @@ class Board:
             if choice > len(proposal["solutions"]):
                 raise ValueError("选择的方案不存在")
             proposal.update(status="approved", choice=choice)
-        elif action in ("comment", "deny"):
+        elif action in ("comment", "deny", "return"):
+            if action == "return" and "reviewed_rev" not in record:
+                raise ValueError("退回记录缺少审阅版本")
             if action == "deny" and record["final"] is not True:
                 raise ValueError("拒绝记录的 final 必须为 true")
             self._text(record["comment"], "审阅评论")
-            proposal["status"] = "returned" if action == "comment" else "denied"
+            proposal["status"] = "returned" if action in ("comment", "return") else "denied"
         elif action == "complete":
             self._text(record["report"], "完成报告")
             proposal.update(status="completed", report=record["report"])

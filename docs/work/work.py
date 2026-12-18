@@ -24,10 +24,10 @@ class CLI:
         "create": "提交",
         "update": "修订",
         "reply": "回复",
-        "discussion": "讨论",
         "delete": "撤下",
         "approve": "通过",
         "comment": "退回",
+        "return": "重新退回",
         "deny": "拒绝",
         "complete": "完成",
     }
@@ -65,8 +65,8 @@ class CLI:
                 result = {"dry_run": True, "diff": board.preview, "result": result}
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, allow_nan=False))
-            elif args.command in ("solution", "discussion") and args.op in ("list", "show", "export"):
-                self._printEntries(args, result)
+            elif args.command == "solution" and args.op in ("list", "show"):
+                self._printEntries(result)
             else:
                 self._printResult(args.op if args.command == "proposal" else args.command, result)
             return 0
@@ -92,43 +92,36 @@ class CLI:
         for group, label, operations in (
             ("proposal", "议案", "list show create edit delete"),
             ("solution", "方案", "list show add edit delete"),
-            ("discussion", "讨论", "list show add insert edit delete export import"),
         ):
             sub = commands.add_parser(group, help=label, allow_abbrev=False).add_subparsers(dest="op", required=True)
             for op in operations.split():
                 cmd = sub.add_parser(op, allow_abbrev=False)
                 cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-                if op not in ("list", "show", "export"):
+                if op not in ("list", "show"):
                     cmd.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
                     if op != "create":
                         cmd.add_argument("--rev", type=int, default=argparse.SUPPRESS)
                 if group != "proposal" or op not in ("create", "list"):
                     cmd.add_argument("id", type=int, metavar="ID")
-                if group != "proposal" and op in ("show", "insert", "edit", "delete"):
-                    cmd.add_argument("number", type=int, metavar="楼层" if group == "discussion" else "方案编号")
+                if group == "solution" and op in ("show", "edit", "delete"):
+                    cmd.add_argument("number", type=int, metavar="方案编号")
                 if group == "proposal":
                     if op in ("create", "edit"):
                         cmd.add_argument("--title", required=op == "create")
                         cmd.add_argument("--reason", required=op == "create")
                     if op == "list":
                         cmd.add_argument("--status", choices=(*self.STATUS_LABELS, "all"))
-                elif op in ("add", "insert", "edit"):
+                elif op in ("add", "edit"):
                     body = cmd.add_mutually_exclusive_group(required=op != "edit")
                     body.add_argument("--body")
                     body.add_argument("--body-file", type=Path, help="正文文件，- 表示标准输入")
-                    if group == "discussion":
-                        cmd.add_argument("--author", choices=("user", "agent"), required=op != "edit")
-                        cmd.add_argument("--at", help="补录的 UTC 时间")
-                    else:
-                        kind = cmd.add_mutually_exclusive_group(required=op == "add")
-                        kind.add_argument("--architecture-mmd", type=Path, help="完整拟议类图，- 表示标准输入")
-                        kind.add_argument("--no-architecture", action="store_true", help="普通方案，编辑时移除差异")
+                    kind = cmd.add_mutually_exclusive_group(required=op == "add")
+                    kind.add_argument("--architecture-mmd", type=Path, help="完整拟议类图，- 表示标准输入")
+                    kind.add_argument("--no-architecture", action="store_true", help="普通方案，编辑时移除差异")
                 elif group == "solution" and op == "show":
                     view = cmd.add_mutually_exclusive_group()
                     view.add_argument("--body", action="store_true")
                     view.add_argument("--architecture", action="store_true")
-                elif op == "import":
-                    cmd.add_argument("--file", dest="source", type=Path, default=Path("-"), help="讨论 JSON，默认标准输入")
 
         for name, help_text in (
             ("create", "提交议案"),
@@ -138,13 +131,14 @@ class CLI:
             ("edit", "按编号编辑方案"),
             ("add", "新增独立方案"),
             ("reply", "回复讨论"),
+            ("return", "退回已通过议案"),
             ("delete", "撤下议案"),
             ("check", "核对已通过、待实施的方案"),
             ("complete", "提交完成报告"),
             ("tui", "打开交互审阅界面（默认）"),
         ):
             command = commands.add_parser(name, help=help_text, allow_abbrev=False)
-            if name in ("show", "update", "edit", "add", "reply", "delete", "check", "complete"):
+            if name in ("show", "update", "edit", "add", "reply", "return", "delete", "check", "complete"):
                 command.add_argument("id", type=int, metavar="ID", help="议案编号")
             if name in ("create", "update"):
                 command.add_argument("--title", required=name == "create", help="标题")
@@ -158,6 +152,9 @@ class CLI:
                 kind.add_argument("--no-architecture", action="store_true", help="声明方案不变更架构")
             if name == "reply":
                 command.add_argument("--comment", required=True, help="补充说明")
+            if name == "return":
+                command.add_argument("--comment", required=True, help="退回原因")
+                command.add_argument("--rev", type=int, help="期望的议案版本")
             if name == "complete":
                 command.add_argument("--report", required=True, help="实际改动、验证结果和范围")
             if name == "list":
@@ -171,7 +168,7 @@ class CLI:
             if args.op == "create":
                 return board.create(args.title, args.reason)
             args.command = "update" if args.op == "edit" else args.op
-        if args.command in ("solution", "discussion"):
+        if args.command == "solution":
             return self._entries(board, args)
         if args.command in ("create", "edit", "add"):
             plan = args.solution
@@ -208,6 +205,8 @@ class CLI:
                 return board.add(args.id, plan)
             case "reply":
                 return board.reply(args.id, args.comment)
+            case "return":
+                return board.returnProposal(args.id, args.comment, board.get(args.id)["rev"])
             case "delete":
                 return board.delete(args.id)
             case "check":
@@ -224,42 +223,31 @@ class CLI:
     def _entries(self, board, args):
         op = args.op
         number = getattr(args, "number", None)
-        discussion = args.command == "discussion"
-        if op in ("list", "show", "export"):
+        if op in ("list", "show"):
             post = board.get(args.id)
-            if discussion:
-                data = board.discussion(post)
-            else:
-                data = {"id": args.id, "rev": post["rev"], "entries": [
-                    {"number": n, **(plan if isinstance(plan, dict) else {"solution": plan})}
-                    for n, plan in enumerate(post["solutions"], 1)]}
+            data = {"id": args.id, "rev": post["rev"], "entries": [
+                {"number": n, **(plan if isinstance(plan, dict) else {"solution": plan})}
+                for n, plan in enumerate(post["solutions"], 1)]}
             if op == "show":
-                entry = next((e for e in data["entries"] if e["floor" if discussion else "number"] == number), None)
+                entry = next((e for e in data["entries"] if e["number"] == number), None)
                 if entry is None:
                     raise ValueError("指定条目不存在")
-                if not discussion and args.architecture:
+                if args.architecture:
                     if "architecture_diff" not in entry:
                         raise ValueError("此方案没有架构差异")
                     return entry["architecture_diff"]
-                if not discussion and args.body:
+                if args.body:
                     return entry["solution"]
                 return {"id": args.id, "rev": post["rev"], **entry}
             return data
-        if op == "import":
-            document = json.loads(self._input(args.source), object_pairs_hook=Board._uniqueKeys)
-            return board.discuss(args.id, op, document=document)
         if board.expected_rev is None:
             board.expected_rev = board.get(args.id)["rev"]
         if op == "delete":
-            return (board.discuss if discussion else board.solutions)(args.id, op, number)
+            return board.solutions(args.id, op, number)
         path = getattr(args, "architecture_mmd", None)
         if path == args.body_file == Path("-"):
             raise ValueError("正文和类图不能同时读取标准输入")
         body = self._input(args.body_file) if args.body_file else args.body
-        if discussion:
-            if body is None and args.author is None and args.at is None:
-                raise ValueError("请指定发言、作者或时间")
-            return board.discuss(args.id, op, number, author=args.author, body=body, at=args.at)
         model = self._input(path) if path else None
         if op == "add":
             return board.add(args.id, board.architectureSolution(body, model) if path else body)
@@ -274,10 +262,8 @@ class CLI:
             return board.edit(args.id, number, plan)
         return board.solutions(args.id, op, number, body=body, model=model, clear=args.no_architecture)
 
-    def _printEntries(self, args, result):
-        if args.op == "export":
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-        elif isinstance(result, str):
+    def _printEntries(self, result):
+        if isinstance(result, str):
             print(result, end="" if result.endswith("\n") else "\n")
         else:
             if sys.stdout.isatty():
@@ -285,14 +271,7 @@ class CLI:
                 self._markdown = Markdown()
             print(f"#{result['id']} · 版本 {result['rev']}")
             for item in result.get("entries", [result]):
-                if args.command == "solution":
-                    self._printSolution(item["number"], item if "architecture_diff" in item else item["solution"])
-                else:
-                    label = self.ACTION_LABELS[item["locked"]] + "（只读）" if "locked" in item else "讨论"
-                    author = {"user": "用户", "agent": "Agent"}.get(item.get("author"), "")
-                    print(f"第 {item['floor']} 楼 · {author} {label} · {item['at']}")
-                    if item.get("body"):
-                        self._printBody(item["body"], "  ")
+                self._printSolution(item["number"], item if "architecture_diff" in item else item["solution"])
 
     def _printResult(self, command: str, result: list[dict] | dict) -> None:
         if isinstance(result, list):

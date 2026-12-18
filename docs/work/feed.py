@@ -32,10 +32,12 @@ class Feed:
         "create": "发起议案",
         "update": "修订原帖",
         "reply": "回复",
-        "discussion": "讨论",
         "delete": "撤下议案",
     }
-    _outcomes = {"approve": "approved", "comment": "returned", "deny": "denied", "complete": "completed"}
+    _outcomes = {
+        "approve": "approved", "comment": "returned", "return": "returned",
+        "deny": "denied", "complete": "completed",
+    }
     _review_notes = {"c": ("comment", "退回意见"), "d": ("deny", "拒绝理由")}
     _mouse = re.compile(rb"<([0-9]+);([0-9]+);([0-9]+)([Mm])")
     _keys = {b"A": "UP", b"B": "DOWN", b"H": "HOME", b"F": "END",
@@ -427,8 +429,8 @@ class Feed:
             title = f"{author} {action_label}"
             fields.append(("时间", time, None, "muted", ""))
             if record.get("comment"):
-                if action in ("comment", "deny"):
-                    field = "意见" if action == "comment" else "理由"
+                if action in ("comment", "return", "deny"):
+                    field = "理由" if action == "deny" else "意见"
                     fields.append((field, f"{action_label} · {record['comment']}", 3, color, action_label))
                 else:
                     fields.append((action_label, record["comment"], 3, "", ""))

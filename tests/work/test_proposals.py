@@ -64,57 +64,6 @@ def test_grouped_solution_edits_preserve_the_other_field(run_cli, journal):
     assert json.loads(run_cli("proposal", "list").stdout) == []
 
 
-def test_discussion_preserves_review_and_authorship(journal, run_cli):
-    board = Board(journal)
-    post = board.create("Title", "Reason", ["Plan"])
-    board.comment(1, "Please revise", post["rev"])
-    run_cli("discussion", "add", "1", "--author", "agent", "--body", "Reply")
-    run_cli("discussion", "insert", "1", "3", "--author", "user", "--body", "理由？")
-    saved = board.get(1)
-    assert saved["status"] == "returned" and saved["solutions"] == ["Plan"]
-    ui = Feed(board)
-    lines = "\n".join(ui._thread(saved, 3, 80)[0])
-    assert lines.index("用户") < lines.index("理由？") < lines.index("Reply")
-    assert "用户" in ui._card(saved["history"][2], saved["history"][0], ["Plan"], 3, "returned", 80)[0]
-    run_cli("discussion", "edit", "1", "4", "--body", "Corrected")
-    run_cli("discussion", "delete", "1", "3")
-    assert json.loads(run_cli("discussion", "show", "1", "3").stdout)["body"] == "Corrected"
-    assert board.get(1)["rev"] > saved["rev"]
-    assert run_cli("discussion", "delete", "1", "2", check=False).returncode
-    assert run_cli("discussion", "delete", "1", "3", "--rev", str(saved["rev"]), check=False).returncode
-    assert board.reply(1, "Ready")["status"] == "pending"
-
-
-def test_import_cannot_replace_review_or_overwrite_concurrent_changes(journal, run_cli, tmp_path):
-    board = Board(journal)
-    board.create("Title", "Reason", ["Plan"])
-    board.comment(1, "Review", 1)
-    board.create("Second", "Unrelated")
-    board.reply(1, "Ready")
-    initial = journal.read_bytes()
-    export = json.loads(run_cli("discussion", "export", "1").stdout)
-    command = ("discussion", "import", "1")
-    export["entries"].insert(1, {"author": "user", "body": "原话"})
-    path = tmp_path / "discussion.json"
-    path.write_text(json.dumps(export), encoding="utf-8")
-    preview = json.loads(run_cli(*command, "--file", str(path), "--dry-run").stdout)
-    assert "原话" in preview["diff"] and journal.read_bytes() == initial
-    run_cli(*command, "--file", str(path))
-    assert board.get(1)["history"][2]["comment"] == "原话"
-    assert board.get(2)["reason"] == "Unrelated"
-    after = journal.read_bytes()
-    assert run_cli(*command, "--file", str(path), check=False).returncode
-    current = run_cli("discussion", "export", "1").stdout
-    run_cli(*command, stdin=current)
-    for invalid in (current.replace("Review", "Changed"), current.replace("user", "approve"),
-                    current.replace("reply", "approve"), current.replace("原话", "")):
-        assert run_cli(*command, stdin=invalid, check=False).returncode
-    assert journal.read_bytes() == after
-    board.approve(1, 1, board.get(1)["rev"])
-    assert run_cli("discussion", "delete", "1", "3", check=False).returncode
-    assert board.check(1)["solution"] == "Plan"
-
-
 def test_atomic_replacement_failure_keeps_original(journal, monkeypatch):
     board = Board(journal)
     board.create("Title", "Reason", ["Plan"])
@@ -123,7 +72,7 @@ def test_atomic_replacement_failure_keeps_original(journal, monkeypatch):
         raise OSError("replace failed")
     monkeypatch.setattr("docs.work.board.os.replace", fail)
     with pytest.raises(OSError, match="replace failed"):
-        board.discuss(1, "add", author="user", body="Comment")
+        board.edit(1, 1, "Revised plan")
     assert journal.read_bytes() == before
     assert list(journal.parent.iterdir()) == [journal]
 
@@ -195,6 +144,49 @@ def test_proposal_can_be_returned_revised_approved_and_completed(journal, run_cl
     ]
     assert [entry["report"] for entry in saved["history"] if entry["action"] == "complete"] == [
         report,
+    ]
+
+
+def test_approved_proposal_can_be_returned_without_erasing_approval(journal, run_cli):
+    base = Path(__file__).resolve().parents[2] / "docs/mmds/agent-class-model.mmd"
+    model = journal.with_suffix(".mmd")
+    source = base.read_text(encoding="utf-8")
+    model.write_text(source.replace("direction TB", "direction LR"), encoding="utf-8")
+
+    created = json.loads(run_cli(
+        "create", "--title", "Review", "--reason", "Scope", "--solution", "Original",
+        "--architecture-mmd", str(model),
+    ).stdout)
+    board = Board(journal)
+    approved = board.approve(created["id"], 1, created["rev"])
+
+    stale = run_cli(
+        "return", str(created["id"]), "--comment", "Needs a safer design", "--rev", str(approved["rev"] - 1),
+        check=False,
+    )
+    assert stale.returncode != 0
+    assert board.get(created["id"])["status"] == "approved"
+
+    returned = json.loads(run_cli(
+        "return", str(created["id"]), "--comment", "Needs a safer design", "--rev", str(approved["rev"]),
+    ).stdout)
+    assert returned["status"] == "returned"
+    assert [entry["action"] for entry in returned["history"]] == ["create", "approve", "return"]
+
+    model.write_text(source.replace("direction TB", "direction RL"), encoding="utf-8")
+    revised = json.loads(run_cli(
+        "edit", str(created["id"]), "1", "--solution", "Safer design", "--architecture-mmd", str(model),
+    ).stdout)
+    assert revised["status"] == "returned"
+    assert revised["history"][1]["action"] == "approve"
+    assert "direction RL" in revised["solutions"][0]["architecture_diff"]
+
+    resubmitted = json.loads(run_cli(
+        "reply", str(created["id"]), "--comment", "Updated the design",
+    ).stdout)
+    assert resubmitted["status"] == "pending"
+    assert [entry["action"] for entry in resubmitted["history"]] == [
+        "create", "approve", "return", "reply",
     ]
 
 

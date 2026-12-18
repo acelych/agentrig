@@ -571,10 +571,10 @@ class OpenCodeSerializer(HarnessSerializer):
                 values = [turn.content] if isinstance(turn.content, str) else turn.content
                 for value in values:
                     if isinstance(value, File):
-                        content = self._readFile(value.path, workspace)
-                        media = media_header.match(content)
-                        if media:
-                            item = {"type": "file", "mime": media[1], "filename": value.path.name, "url": content}
+                        content, file_format = value.read()
+                        if file_format in ("image/png", "image/jpeg", "image/webp", "application/pdf"):
+                            url = value.toDataUrl()
+                            item = {"type": "file", "mime": file_format, "filename": value.path.name, "url": url}
                             if turn is current:
                                 if any(prior["type"] == "text" for prior in parts):
                                     raise NotImplementedError("OpenCode needs attachments before the current text")
@@ -639,7 +639,7 @@ class OpenCodeSerializer(HarnessSerializer):
                     if (not file.path.is_relative_to(workspace.resolve())
                             or (workspace / turn.path).resolve() != file.path):
                         raise NotImplementedError("OpenCode cannot replay this read attachment")
-                    url = self._readFile(file.path, workspace)
+                    url = file.toDataUrl()
                     media = media_header.match(url)
                     if media is None:
                         raise NotImplementedError("OpenCode read attachment changed to text")
@@ -824,7 +824,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             if not resolved.is_relative_to(source.workspace.resolve()):
                                 raise NotImplementedError("OpenCode read attachment is outside the workspace")
                             file = File(resolved)
-                            if self._readFile(file.path, source.workspace) != url:
+                            if file.toDataUrl() != url:
                                 raise NotImplementedError("OpenCode read attachment disagrees with the source file")
                             turn = ReadToolCall(part["callID"], status, path, [state["output"], file], False,
                                                 request.get("offset"), request.get("limit"), error)

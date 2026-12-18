@@ -10,7 +10,7 @@ import warnings
 
 import pytest
 
-from agentrig import Json
+from agentrig import File, Json
 from agentrig.harness.entry import OpenCodeHarnessFactory, OpenCodeSerializer
 from agentrig.harness.entry.opencode.serializer import OpenCodeContext
 from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
@@ -211,9 +211,7 @@ def test_read_attachment_cannot_reopen_a_symlink_outside_workspace(tmp_path, mon
     outside.touch()
     linked = workspace / "linked.png"
     linked.symlink_to(outside)
-    monkeypatch.setattr(OpenCodeSerializer, "_readFile", staticmethod(
-        lambda *_: pytest.fail("OpenCode tried to reopen the tool path"),
-    ))
+    monkeypatch.setattr(File, "toDataUrl", lambda *_: pytest.fail("OpenCode tried to reopen the tool path"))
     state = {
         "status": "completed", "input": {"filePath": linked.name},
         "output": "Image read successfully", "metadata": {"truncated": False},

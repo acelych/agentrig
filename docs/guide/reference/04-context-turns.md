@@ -20,6 +20,8 @@
 #### 契约
 
 - **构造方法**：`AgentContext(*, persist: PersistContext | None = None, turns: list[TurnContext] | None = None)`
+
+  传入的 `persist` 按值复制。`PersistContext` 构造及 `merge()` 时按顺序复制工具声明和嵌套参数。传入的 `turns` 保留引用；需要独立历史时调用 `fork()`。
   自动生成带毫秒时间戳前缀的唯一 `id`（格式 `"{unix_ms}-{uuid4_hex_6}"`），初始化 `revision = 0`、`persist`（默认空 `PersistContext()`）、`turns` 列表以及公开实例锁 `lock = Lock()`。
 - **属性**：`id: str`、`revision: int`、`persist: PersistContext`、`turns: list[TurnContext]`、`lock: threading.Lock`。
 - **分叉与拷贝**

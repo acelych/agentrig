@@ -247,7 +247,8 @@ def test_complete_import_and_explicit_persist_fragment_merge(tmp_path):
     assert turns is None and supplied.toJson() == persist_fragment.toJson()
     assert target.persist.system == "replacement"
     assert target.persist.instructions == ["earlier", Path("literal-path"), "literal-path"]
-    assert target.persist.tools[-1] is supplied.tools[0]
+    assert target.persist.tools[-1] is not supplied.tools[0]
+    assert target.persist.tools[-1].toJson() == supplied.tools[0].toJson()
     assert target.persist.skills == {"kept": ("cue", "body"), "new": ("cue", Path("skill"))}
 
 
@@ -822,7 +823,9 @@ def test_nested_subagent_exports_are_independent_and_deduplicated(tmp_path, unfi
     persist = PersistContext("caller guidance", ["caller instruction"])
     history = (Prompt("old"), Answer("old answer"), Prompt("go"))
     source = AgentContext(persist=persist, turns=list(history))
-    original_persist = source.persist.toJson()
+    owned_persist = source.persist
+    assert owned_persist is not persist
+    original_persist = persist.toJson()
     original_turns = [turn.toJson() for turn in history]
     scripted = NestedExecution()
     result = AgentResult()
@@ -830,7 +833,7 @@ def test_nested_subagent_exports_are_independent_and_deduplicated(tmp_path, unfi
     assert status is (Status.FAILED if unfinished else Status.SUCCEEDED)
     prompt, answer, *receipts = result.getTurns()
     assert prompt is history[-1] and isinstance(answer, Answer) and answer.content == "answer"
-    assert source.persist is persist and source.persist.toJson() == original_persist
+    assert source.persist is owned_persist and source.persist.toJson() == original_persist
     assert [turn.toJson() for turn in source.turns[:3]] == original_turns
     assert all(added is stored for added, stored in zip([*history, answer, *receipts], source.turns, strict=True))
     if unfinished:

@@ -562,7 +562,7 @@ classDiagram
     AgentContext *-- PersistContext : persist
     AgentContext o-- "0..*" TurnContext : turns／可编辑有序列表
     AgentContext ..> EnvConfigBuilder : 默认 contexts 目录
-    PersistContext --> "0..*" ToolDesc : tools／有序列表
+    PersistContext *-- "0..*" ToolDesc
     ToolDesc ..> Json : 校验与复制声明值
     CustomToolDesc --|> ToolDesc
     Prompt --|> TurnContext

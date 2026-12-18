@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from copy import deepcopy
 from enum import Enum
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ class PersistContext:
             raise ValueError("skills must be a mapping")
         self.system = system
         self.instructions = [] if instructions is None else list(instructions)
-        self.tools = [] if tools is None else list(tools)
+        self.tools: list[ToolDesc] = [] if tools is None else deepcopy(tools)
         self.skills = {} if skills is None else dict(skills)
         self.validate()
 
@@ -69,7 +70,7 @@ class PersistContext:
         if source.system is not None:
             self.system = source.system
         self.instructions.extend(source.instructions)
-        self.tools.extend(source.tools)
+        self.tools.extend(deepcopy(source.tools))
         self.skills.update(source.skills)
 
     def toJson(self):
@@ -526,7 +527,9 @@ class AgentContext:
     def __init__(self, *, persist=None, turns=None):
         self.id = f"{time_ns() // 1_000_000}-{uuid4().hex[:6]}"
         self.revision = 0
-        self.persist = PersistContext() if persist is None else persist
+        if persist is not None and not isinstance(persist, PersistContext):
+            raise ValueError("invalid context contents")
+        self.persist = PersistContext() if persist is None else deepcopy(persist)
         self.turns = [] if turns is None else turns
         self.lock = Lock()
         self.validate()
@@ -537,7 +540,7 @@ class AgentContext:
         try:
             self.validate()
             return AgentContext(
-                persist=PersistContext.fromJson(self.persist.toJson()),
+                persist=self.persist,
                 turns=[TurnContext.fromJson(turn.toJson()) for turn in self.turns],
             )
         finally:

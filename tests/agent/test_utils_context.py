@@ -81,7 +81,10 @@ def test_persist_merge_updates_existing_context_in_order():
     persist.merge(source)
     assert context.persist.system == "original"
     assert context.persist.instructions == ["first", Path("guide.md"), "last"]
-    assert context.persist.tools == [base_tool, extra_tool]
+    assert [t.toJson() for t in persist.tools] == [base_tool.toJson(), extra_tool.toJson()]
+    assert persist.tools[0] is not base_tool and source.tools[0] is not extra_tool
+    source.tools[0].custom["namespace"] = "changed"
+    assert persist.tools[1].custom["namespace"] == "workspace"
     assert context.persist.skills == {
         "local": ("keep", "body"), "shared": ("new", Path("skills/shared")), "other": ("cue", "body"),
     }

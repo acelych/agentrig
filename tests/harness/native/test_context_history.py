@@ -34,7 +34,8 @@ def test_skills_and_files_use_workspace_and_reject_unknown(tmp_path):
     target = AgentContext()
     fragment, (prompt,) = serializer.deserialize(target, native)
     assert target.persist.toJson() == fragment.toJson() == context.persist.toJson()
-    assert target.persist.tools[0] is fragment.tools[0]
+    assert target.persist.tools[0] is not fragment.tools[0]
+    assert target.persist.tools[0].toJson() == fragment.tools[0].toJson()
     assert target.turns[0] is prompt and prompt.toJson() == context.turns[0].toJson()
     context.turns.append(Prompt("bad", skills=["missing"]))
     with pytest.raises(ValueError):
@@ -84,7 +85,8 @@ def test_persist_only_fragments_merge_on_each_import(tmp_path):
     for _ in range(2):
         persist, turns = serializer.deserialize(target, projected)
         assert persist.system == "new" and turns is None
-        assert target.persist.tools[-1] is persist.tools[0]
+        assert target.persist.tools[-1] is not persist.tools[0]
+        assert target.persist.tools[-1].toJson() == persist.tools[0].toJson()
     assert target.persist.instructions == ["prior", "extra", "extra"]
     assert target.persist.skills == {"s": ("new", "body")}
 

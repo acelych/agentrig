@@ -330,8 +330,8 @@ class AgentConfig:
             raise TypeError("AgentConfig env must be an EnvConfig")
         if not isinstance(builder, AgentConfigBuilder):
             raise TypeError("AgentConfig builder must be an AgentConfigBuilder")
-        self.harness = harness
-        self.provider = provider
+        self.harness = HarnessConfig(harness.name, harness.options)
+        self.provider = ProviderConfig(provider.spec, provider.model)
         self.env = env
         self.builder = AgentConfigBuilder(builder)
 

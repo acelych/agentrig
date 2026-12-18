@@ -39,7 +39,7 @@
 | 本体范畴 | 存在方式（它本质上是什么） | 项目中的具象 | 核心不变量 |
 | --- | --- | --- | --- |
 | **① 静态蓝图（Blueprint）** | 面向人的构造声明，内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 蓝图不创建或管理运行资源。可持久化配置与仅在内存中传递的工具声明共享一个配置入口。 |
-| **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig`（聚合 `EnvConfig` / `HarnessConfig` / `ProviderConfig`，并携带蓝图快照 `builder`） | 唯一运行配置管理者；`EnvConfig` 只存生效运行态，`ProviderConfig` 只存生效单 `spec` 与 `model`，静态蓝图与多 provider 候选池统一保留在 `cfg.builder` 快照中；不受后续静态文件变更追改 |
+| **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的资源所有者；承载真实资源，但骨架与边界在构建瞬间定死 | `AgentConfig` 独占 `EnvConfig`、`HarnessConfig`、`ProviderConfig` 与蓝图快照 `builder` | `EnvConfig` 管理生效资源，`ProviderConfig` 保存生效的 `spec` 与 `model`，`cfg.builder` 保留构建声明。静态文件后续变更不影响本次运行。 |
 | **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 在时间中持续行动的主体及其执行设施 | `Agent` + `Harness` + `Execution`（`agent.exe`）及可选的 `CliTool` | 每个 Agent 构造并独占自己的工具实例。实例随 Agent 存续，IPC 服务按轮起停。 |
 | **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`AgentEvent`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
@@ -55,7 +55,7 @@
 2. **组合限定所有权，不限制外部引用。** 一个组成部分同时只能属于一个整体，聚合则允许多个整体共享同一部分。每条交互记录归一个会话所有；事件、结果和调用方可以引用原记录。`fork()` 为分支复制记录。
    - `AgentContext` 属于范畴 ④（归调用方通过 `AgentContext()` 直接创建并所有），与 `Agent` 只是依赖与运行期临时借用关系，`Agent.close()` 绝不删除或作废上下文及其磁盘文件；目录存取直接归 `AgentContext` 自身提供。省略目录时直接读取 `EnvConfigBuilder.HOME_CONTEXTS`，不实例化 Builder、不保存目录状态；显式目录仍可覆盖。
    - `HarnessFactory` 属于范畴 ⑤（构造期媒介），完成校验与产品族创建后即退场，既不写入 `AgentConfig`，也不挂在 `Agent` 上。
-   - `HarnessSerializer` 同样属于范畴 ⑤（无状态双向翻译器），不持有文件句柄或连接，因此不存在“关闭 Serializer”这种伪生命周期。
+   - 每个 `Harness` 独占自己的 `HarnessSerializer`。翻译器无状态，不持有文件句柄或连接，无需单独关闭。
 
 ---
 

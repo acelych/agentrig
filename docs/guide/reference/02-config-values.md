@@ -16,8 +16,8 @@
   - `AgentConfig(*, harness: HarnessConfig, provider: ProviderConfig, env: EnvConfig, builder: AgentConfigBuilder)`  
     四个参数全部必填；生产调用方始终经 `AgentConfigBuilder.build()` 构造，由 `build()` 独立克隆当前蓝图快照并传入 `builder`。不接受 `builder=None`，也不从运行态子配置反推静态蓝图。
 - **公开字段**（均为普通公开字段，不加 `__setattr__` 拦截或 `@property` 备份槽）
-  - `harness: HarnessConfig`：选定产品名与冻结选项树。
-  - `provider: ProviderConfig`：当前生效的单个 `spec` 与 `model`。
+  - `harness: HarnessConfig`：根据传入的产品名和选项重新构造，独立冻结选项树。
+  - `provider: ProviderConfig`：用生效的不可变 `spec` 与 `model` 建立独立配置。
   - `env: EnvConfig`：运行期生效的目录、白名单与动态环境变量对象。
   - `builder: AgentConfigBuilder`：构建期克隆的内存蓝图快照，保留原始配置、多 provider 候选池和 `clits` 声明。声明容器独立，业务参数按引用保留。`AgentConfig` 不另存工具表，实例由 Agent 创建并持有。可经 `AgentConfigBuilder(cfg.builder)` 派生新配置。
 - **资源释放**

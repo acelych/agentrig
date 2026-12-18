@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -136,7 +137,9 @@ class Harness(ABC):
         if not isinstance(serializer, HarnessSerializer):
             raise TypeError("Harness requires a HarnessSerializer")
         self.cfg = cfg
-        self.serializer = serializer
+        self.serializer: HarnessSerializer = deepcopy(serializer)
+        if self.serializer is serializer:
+            raise TypeError("Harness requires an independent serializer copy")
         self._run_lock = Lock()
         self.state = HarnessState.READY
 

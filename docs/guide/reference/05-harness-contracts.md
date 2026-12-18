@@ -85,6 +85,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 - **`HarnessState(str, Enum)`**：`READY = "ready"`、`RUNNING = "running"`、`CLOSING = "closing"`、`CLOSED = "closed"`、`FAULTED = "faulted"`。
 - **`Harness(cfg: AgentConfig, serializer: HarnessSerializer)`（`ABC`）**
+  - `cfg` 引用所属 Agent 的运行配置。传入的无状态序列化器须支持深拷贝，副本由该 Harness 独占。
   - 字段：`cfg: AgentConfig`、`state: HarnessState`、`serializer: HarnessSerializer`。
   - **基类入口 `__call__(execution: Execution, actx: AgentContext, result: AgentResult) -> Status`**
     Agent 调用 `harness(execution, actx, result)`。基类检查参数和设施状态，拒绝重入。`actx` 已经校验，末尾暂存本轮 Prompt。进入 `RUNNING` 后投影输入，无法表达时返回 `UNSUPPORTED`。基类调用产品 `run`，核验返回的会话终态，退出时恢复 `READY`。主终态由 Agent 收尾后发布。

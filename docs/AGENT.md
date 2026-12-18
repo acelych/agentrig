@@ -32,6 +32,8 @@ flowchart LR
 
 ### 2.1 生命周期与所有权
 
+构造 `AgentConfig` 时按值建立产品与供应商配置，接管专属环境。`Harness` 引用运行配置，独占序列化器副本。`AgentContext` 复制传入的常驻背景，`PersistContext` 在构造和合并时复制工具声明。`AgentContext` 接管交互记录，`AgentEvent` 和 `AgentResult.getTurns()` 引用原记录。`fork()` 为新会话深拷贝历史。
+
 `Agent(builder)` 只接收 `AgentConfigBuilder`。构造时取得一次运行配置、配套 Harness 和常驻 `exe`，按 `builder.clits` 的声明创建本 Agent 独占的工具实例。构造失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，依次关闭服务、Harness、Execution 与自有资源，完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。用户的工作区、上下文、工具的外部业务依赖和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
 
 `AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。Harness 基类把新增记录直接合入原会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。

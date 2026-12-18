@@ -8,7 +8,7 @@ import pytest
 
 from agentrig import (
     AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, CustomToolDesc,
-    EditToolCall, GlobToolCall, GrepToolCall, Json, PersistContext, Prompt, ReadToolCall,
+    EditToolCall, File, FileType, GlobToolCall, GrepToolCall, Json, PersistContext, Prompt, ReadToolCall,
     Reasoning, ReasoningState, SkillToolCall, Status, SubagentToolCall, ToolDesc,
     TurnContext, WebFetchToolCall, WriteToolCall,
 )
@@ -16,13 +16,15 @@ from agentrig import (
 pytestmark = pytest.mark.unit
 
 
-def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
+def test_context_roundtrip_preserves_order_paths_and_tool_pairs(tmp_path):
+    attachment = tmp_path / "input.md"
+    attachment.write_text("input", encoding="utf-8")
     context = AgentContext(persist=PersistContext(
         system="meta", instructions=["project", Path("../project.md")],
         skills={"skill": ("cue", Path("~/skill"))},
     ))
     context.turns.extend([
-        Prompt.fromInput(("work", ["./input.md"], ["skill"])),
+        Prompt.fromInput(["work", attachment, {"skill"}]),
         Reasoning(ReasoningState.SUMMARY, "thinking"), Answer("answer"),
         ReadToolCall("read", Status.SUCCEEDED, "src/a", "body", False),
         EditToolCall("edit", Status.SUCCEEDED, "src/a", 1, "a", "b"),
@@ -40,7 +42,7 @@ def test_context_roundtrip_preserves_order_paths_and_tool_pairs():
     assert restored.toJson() == document
     assert restored.persist.instructions == ["project", Path("../project.md")]
     assert restored.persist.skills == {"skill": ("cue", Path("~/skill"))}
-    assert restored.turns[0].skills == ["skill"]
+    assert restored.turns[0].content == ["work", File(attachment), {"skill"}]
     assert restored.turns[-3].matches == (Path("a.py"),)
     assert restored.turns[4].call_id == restored.turns[5].call_id
     restored.turns.reverse()
@@ -61,10 +63,76 @@ def test_defaults_and_prompt_input():
     assert second.persist.skills == {}
     prompt = Prompt.fromInput("hello")
     assert Prompt.fromInput(prompt) is prompt
-    assert Prompt.fromInput(("hello", ["~/file"])).files == [Path("~/file")]
-    for invalid in (None, ["x", []], ("x", None), ("x", [42]), ("x", None, []), ("x", [], None), ("x", [], [""])):
-        with pytest.raises((TypeError, ValueError)):
+    assert Prompt.fromInput("~/file").content == "~/file"
+    for invalid in (None, [], ["x", []], ("x", []), ("x", [], ["skill"]), [set()], [{" "}], [{42}]):
+        with pytest.raises(ValueError):
             Prompt.fromInput(invalid)
+
+
+@pytest.mark.parametrize(("name", "kind"), [
+    ("image.PNG", FileType.IMAGE), ("manual.PDF", FileType.PDF),
+    ("diagram.svg", FileType.TEXT), ("unknown.bin", FileType.UNKNOWN),
+])
+def test_file_classifies_by_suffix_without_reading_bytes(tmp_path, monkeypatch, name, kind):
+    target = tmp_path / name
+    target.touch()
+    monkeypatch.chdir(tmp_path)
+    prompt = Prompt.fromInput([Path(name)])
+    monkeypatch.chdir(tmp_path.parent)
+    assert prompt.content[0].path == target
+    assert prompt.content[0].type is kind
+    with pytest.raises(FileNotFoundError):
+        File(tmp_path / "missing")
+    with pytest.raises(ValueError, match="regular file"):
+        File(tmp_path)
+
+
+def test_prompt_copies_lists_and_sets_and_keeps_skill_groups_in_place(tmp_path):
+    target = tmp_path / "existing.png"
+    target.touch()
+    skills = {"zeta", "alpha"}
+    entry = File(target)
+    input_parts = ["before", skills, entry, {"omega"}, "after"]
+    prompt = Prompt(input_parts)
+    input_parts.clear()
+    skills.clear()
+    document = prompt.toJson()
+    assert document["content"] == [
+        {"type": "text", "text": "before"}, {"type": "skills", "names": ["alpha", "zeta"]},
+        {"type": "file", "path": str(target)}, {"type": "skills", "names": ["omega"]},
+        {"type": "text", "text": "after"},
+    ]
+    assert TurnContext.fromJson(document).content == ["before", {"alpha", "zeta"}, entry, {"omega"}, "after"]
+
+
+@pytest.mark.parametrize("part", [
+    {"type": "file", "path": "relative.png"}, {"type": "unknown"},
+    {"type": "text", "text": 1}, {"type": "skills", "names": ["x", "x"]},
+])
+def test_prompt_rejects_invalid_tagged_document(part):
+    with pytest.raises(ValueError):
+        TurnContext.fromJson({"type": "prompt", "id": "prompt", "content": [part]})
+
+
+def test_read_content_keeps_request_path_and_ordered_tool_material(tmp_path):
+    target = tmp_path / "report.pdf"
+    target.touch()
+    attachment = File(target)
+    source = ["header", attachment, "tail"]
+    call = ReadToolCall("read", Status.SUCCEEDED, "report.pdf", source, True, offset=2, limit=4)
+    source.clear()
+    document = call.toJson()
+    assert document["content"] == [
+        {"type": "text", "text": "header"}, {"type": "file", "path": str(target)},
+        {"type": "text", "text": "tail"},
+    ]
+    restored = TurnContext.fromJson(document)
+    assert restored.content == ["header", attachment, "tail"]
+    assert (restored.path, restored.offset, restored.limit, restored.truncated) == (Path("report.pdf"), 2, 4, True)
+    with pytest.raises(ValueError):
+        ReadToolCall("read", Status.SUCCEEDED, "report.pdf", [target], False)
+    with pytest.raises(ValueError):
+        TurnContext.fromJson(document | {"content": [{"type": "skills", "names": ["x"]}]})
 
 
 def test_persist_merge_updates_existing_context_in_order():
@@ -112,7 +180,7 @@ def test_strict_documents_and_mutable_list_validation():
     with pytest.raises(ValueError):
         TurnContext.fromJson({"type": "unknown"})
     document = Prompt("one").toJson()
-    document["skills"] = None
+    document.update(files=[], skills=[])
     with pytest.raises(ValueError):
         TurnContext.fromJson(document)
 
@@ -248,6 +316,7 @@ def test_tool_status_requires_terminal_status_member(tmp_path):
     for invalid in (
         Status.PENDING, Status.RUNNING, Status.UPDATED, Status.FAILED_CLEANUP,
         Status.FAILED_EARLY_EXIT, Status.FAILED_USAGE, Status.CANCELLED_INTERRUPT,
+        Status.UNSUPPORTED_IMAGE, Status.UNSUPPORTED_PDF,
     ):
         with pytest.raises(ValueError):
             ReadToolCall("read", invalid, "a", "", False)
@@ -289,6 +358,8 @@ def test_context_adopts_records_but_owns_its_history_list():
 
 
 def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
+    attachment = tmp_path / "input.md"
+    attachment.touch()
     context = AgentContext(
         persist=PersistContext(
             system="meta", instructions=["project", Path("AGENTS.md")],
@@ -296,7 +367,7 @@ def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
             skills={"skill": ("cue", Path("~/skill"))},
         ),
         turns=[
-            Prompt.fromInput(("work", ["./input.md"], ["skill"])),
+            Prompt.fromInput(["work", attachment, {"skill"}]),
             GrepToolCall("g1", Status.SUCCEEDED, "pat", [{"line": 1}], False),
             CustomToolCall("c1", Status.SUCCEEDED, "native", "tool", {"nested": [1]}, {"ok": True}),
             Answer("done"),
@@ -320,8 +391,8 @@ def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
     forked.persist.instructions.extend(["branch note", Path("EXTRA.md")])
     forked.persist.tools[0].custom["extra"]["items"].append(2)
     forked.persist.tools[0].parameters["type"] = "array"
-    forked.turns[0].files.append(Path("extra.txt"))
-    forked.turns[0].skills.append("extra")
+    forked.turns[0].content.append("extra")
+    forked.turns[0].content[2].add("extra")
     forked.turns[1].matches[0]["line"] = 99
     forked.turns[2].request["nested"].append(2)
     forked.turns.append(Answer("branch"))
@@ -332,8 +403,7 @@ def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
     assert context.persist.tools[0].custom == {"extra": {"items": [1]}}
     assert context.persist.tools[0].parameters == {"type": "object"}
     assert len(context.turns) == 4
-    assert context.turns[0].files == [Path("./input.md")]
-    assert context.turns[0].skills == ["skill"]
+    assert context.turns[0].content == ["work", File(attachment), {"skill"}]
     assert context.turns[1].matches[0]["line"] == 1
     assert context.turns[2].request["nested"] == [1]
 

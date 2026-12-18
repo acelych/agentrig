@@ -76,8 +76,17 @@ if __name__ == "__main__":
             content = response.read().decode("utf-8")
         result = {"ok": True, "body": content}
     except HTTPError as error:
-        error.close()
-        result = {"ok": False, "error": f"HTTP request failed with status {error.code}"}
+        body = None
+        with error:
+            if error.code in (400, 415, 422):
+                try:
+                    content = error.read(65537)
+                    if len(content) <= 65536:
+                        body = content.decode("utf-8")
+                except (OSError, UnicodeError):
+                    pass
+        result = {"ok": False, "error": f"HTTP request failed with status {error.code}",
+                  "http_status": error.code, "body": body}
     except URLError as error:
         reason = error.reason
         message = "HTTP request timed out" if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower() else f"Network request failed: {type(reason).__name__}"

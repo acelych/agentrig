@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from agentrig import AgentEvent, Answer, Status
+from agentrig import AgentEvent, AgentResult, Answer, Status
 
 pytestmark = pytest.mark.unit
 
@@ -14,6 +14,8 @@ pytestmark = pytest.mark.unit
     (102, Status.FAILED_EARLY_EXIT, Status.FAILED),
     (103, Status.FAILED_USAGE, Status.FAILED),
     (201, Status.CANCELLED_INTERRUPT, Status.CANCELLED),
+    (401, Status.UNSUPPORTED_IMAGE, Status.UNSUPPORTED),
+    (402, Status.UNSUPPORTED_PDF, Status.UNSUPPORTED),
     (0, Status.SUCCEEDED, Status.SUCCEEDED),
 ])
 def test_status_codes_and_base_categories(code, status, base):
@@ -58,3 +60,15 @@ def test_agent_event_cannot_be_rebound():
 def test_agent_event_rejects_invalid_fields(args, error):
     with pytest.raises(error):
         AgentEvent(*args)
+
+
+@pytest.mark.parametrize("status", [Status.UNSUPPORTED_IMAGE, Status.UNSUPPORTED_PDF])
+def test_modality_terminal_status_survives_result_delivery(status):
+    result = AgentResult()
+    with pytest.raises(ValueError):
+        result._publish(status, session_id="child")
+    result._publish(Status.RUNNING)
+    result._publish(status)
+    assert result.join() is result
+    assert result.status is status
+    assert [event.status for event in result.getEventIter()] == [Status.RUNNING, status]

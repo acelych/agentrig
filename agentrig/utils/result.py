@@ -37,6 +37,8 @@ class AgentEvent:
             raise ValueError("only UPDATED can carry a turn")
         if self.session_id is not None and (not isinstance(self.session_id, str) or not self.session_id):
             raise ValueError("session_id must be a nonempty string or None")
+        if self.session_id is not None and self.status is not self.status.base():
+            raise ValueError("child session events cannot carry a specialized terminal status")
 
 
 class AgentResult:

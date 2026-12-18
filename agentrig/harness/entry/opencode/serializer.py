@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ from ....utils.context import (
     PersistContext, ReadToolCall, Reasoning, ReasoningState, SkillToolCall, SubagentToolCall, ToolCall,
     WebFetchToolCall, WriteToolCall,
 )
-from ....utils.misc import Json, Status
+from ....utils.misc import File, Json, Status
 
 
 class OpenCodeContext(HarnessContext):
@@ -166,7 +167,14 @@ class OpenCodeSerializer(HarnessSerializer):
                 request["offset"] = turn.offset
             if turn.limit is not None:
                 request["limit"] = turn.limit
-            output, title = turn.content, str(turn.path)
+            if isinstance(turn.content, list):
+                if (turn.status is not Status.SUCCEEDED or turn.truncated or len(turn.content) != 2
+                        or not isinstance(turn.content[0], str) or not isinstance(turn.content[1], File)):
+                    raise NotImplementedError("OpenCode cannot replay this read attachment")
+                output = turn.content[0]
+            else:
+                output = turn.content
+            title = str(turn.path)
             metadata = {"truncated": turn.truncated}
             empty_result = not turn.content and not turn.truncated
         elif isinstance(turn, EditToolCall):
@@ -512,17 +520,18 @@ class OpenCodeSerializer(HarnessSerializer):
                 prior_compaction = index
         history = history[boundary + 1:]
 
-        def prompt(turn):
-            files = [
-                json.dumps({"path": str(path), "content": self._readFile(path, workspace)}, ensure_ascii=False)
-                for path in turn.files
-            ]
-            selected = self._resolveSkills(persist.skills, workspace, turn.skills)
-            return turn.content + ("\n\nOpenCode context files (JSON):\n" + "\n".join(files) if files else "") + ("\n\nReferenced skills (JSON):\n" + json.dumps(selected, ensure_ascii=False) if selected else "")
-
-        instructions = [entry if isinstance(entry, str) else
-                        {"path": str(entry), "content": self._readFile(entry, workspace)}
-                        for entry in persist.instructions]
+        instructions = []
+        for entry in persist.instructions:
+            if isinstance(entry, str):
+                instructions.append(entry)
+                continue
+            source = entry if entry.is_absolute() else workspace / entry
+            if not source.is_file():
+                raise ValueError(f"Context file is missing or not a regular file: {source}")
+            text = source.read_text(encoding="utf-8")
+            if text.startswith("%PDF-") or "\0" in text:
+                raise ValueError(f"Context instruction must be UTF-8 text: {source}")
+            instructions.append({"path": str(entry), "content": text})
         tools = [{key: value for key, value in tool.toJson().items() if value is not None}
                  for tool in persist.tools]
         skills = self._resolveSkills(persist.skills, workspace)
@@ -554,7 +563,36 @@ class OpenCodeSerializer(HarnessSerializer):
         def assistant(info, parent):
             info.update({"role": "assistant", "parentID": parent, "modelID": "", "providerID": "", "mode": "build", "agent": "build", "path": {"cwd": str(workspace), "root": str(workspace)}, "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}})
 
-        for turn in history:
+        message = None
+        media_header = re.compile(r"data:(image/(?:png|jpeg|webp)|application/pdf);base64,")
+        for turn in history if current is None else [*history, current]:
+            if isinstance(turn, Prompt):
+                parts = []
+                values = [turn.content] if isinstance(turn.content, str) else turn.content
+                for value in values:
+                    if isinstance(value, File):
+                        content = self._readFile(value.path, workspace)
+                        media = media_header.match(content)
+                        if media:
+                            item = {"type": "file", "mime": media[1], "filename": value.path.name, "url": content}
+                            if turn is current:
+                                if any(prior["type"] == "text" for prior in parts):
+                                    raise NotImplementedError("OpenCode needs attachments before the current text")
+                                item["path"] = str(value.path)
+                            parts.append(item)
+                            continue
+                        value = json.dumps({"path": str(value.path), "content": content}, ensure_ascii=False)
+                    elif isinstance(value, set):
+                        selected = self._resolveSkills(persist.skills, workspace, value)
+                        value = "Referenced skills (JSON):\n" + json.dumps(selected, ensure_ascii=False)
+                    parts.append({"type": "text", "text": value})
+                if turn is current:
+                    files = [item for item in parts if item["type"] == "file"]
+                    text = "\n\n".join(item["text"] for item in parts if item["type"] == "text")
+                    if files and not text.strip():
+                        raise NotImplementedError("OpenCode requires text after the current attachments")
+                    message = [*files, {"type": "text", "text": text}] if files else text
+                    break
             start = len(document["messages"])
             info, part = newMessage()
             if isinstance(turn, Compaction):
@@ -583,7 +621,10 @@ class OpenCodeSerializer(HarnessSerializer):
                                  "time": {"start": created, "end": created}})
             elif isinstance(turn, Prompt):
                 previous_user = user(info)
-                part.update({"type": "text", "text": prompt(turn)})
+                document["messages"][-1]["parts"] = [
+                    {**part, **content, "id": f"{part['id']}-{index}"}
+                    for index, content in enumerate(parts)
+                ]
             else:
                 assistant(info, previous_user)
                 if isinstance(turn, Answer):
@@ -592,6 +633,19 @@ class OpenCodeSerializer(HarnessSerializer):
                     if turn.state != ReasoningState.FULL or turn.content is None:
                         raise NotImplementedError("OpenCode only supports full reasoning with text")
                     part.update({"type": "reasoning", "text": turn.content, "time": {"start": now}})
+                elif isinstance(turn, ReadToolCall) and isinstance(turn.content, list):
+                    tool, state = self.standardToolState(turn, now)
+                    file = turn.content[1]
+                    if (not file.path.is_relative_to(workspace.resolve())
+                            or (workspace / turn.path).resolve() != file.path):
+                        raise NotImplementedError("OpenCode cannot replay this read attachment")
+                    url = self._readFile(file.path, workspace)
+                    media = media_header.match(url)
+                    if media is None:
+                        raise NotImplementedError("OpenCode read attachment changed to text")
+                    state["attachments"] = [{"id": part["id"] + "-file", "sessionID": session,
+                                             "messageID": info["id"], "type": "file", "mime": media[1], "url": url}]
+                    part.update(type="tool", callID=turn.call_id, tool=tool, state=state)
                 elif isinstance(turn, (ReadToolCall, WriteToolCall, EditToolCall, GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall, SubagentToolCall, SkillToolCall)):
                     tool, state = self.standardToolState(turn, now)
                     part.update({"type": "tool", "callID": turn.call_id,
@@ -609,7 +663,9 @@ class OpenCodeSerializer(HarnessSerializer):
                 elif isinstance(turn, CustomToolCall) and turn.harness_name == "opencode":
                     response = turn.response
                     state = deepcopy(response.get("state"))
-                    if not isinstance(state, dict) or not OpenCodeContext.jsonEqual(state.get("input"), turn.request) or set(response) - {"state", "metadata", "extra"}:
+                    if (not isinstance(state, dict) or state.get("attachments", []) != []
+                            or not OpenCodeContext.jsonEqual(state.get("input"), turn.request)
+                            or set(response) - {"state", "metadata", "extra"}):
                         raise NotImplementedError("OpenCode custom tool response is not replayable")
                     wire_status = state.get("status")
                     expected = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
@@ -636,7 +692,6 @@ class OpenCodeSerializer(HarnessSerializer):
                         raise NotImplementedError("OpenCode pruned tool results cannot be replayed")
             for item in document["messages"][start:]:
                 message_turn_ids[item["info"]["id"]] = [turn.id]
-        message = None if current is None else prompt(current)
         return OpenCodeContext(document, message, guidance, workspace,
                                prompt_id=None if current is None else current.id,
                                message_turn_ids=message_turn_ids)
@@ -739,7 +794,46 @@ class OpenCodeSerializer(HarnessSerializer):
                         error = state.get("error") if status is Status.FAILED else None
                         if status is Status.FAILED and (not isinstance(error, str) or not error):
                             raise ValueError("Invalid OpenCode tool error")
-                        turn = self.standardToolCall(part, status, error)
+                        if state.get("attachments", []) != []:
+                            attachments = state["attachments"]
+                            if not isinstance(attachments, list):
+                                raise ValueError("Invalid OpenCode tool attachments")
+                            request, metadata = state["input"], state.get("metadata")
+                            if (part["tool"] != "read" or status is not Status.SUCCEEDED or len(attachments) != 1
+                                    or set(part) - {"id", "sessionID", "messageID", "type", "tool", "callID", "state"}
+                                    or set(state) - {"status", "input", "output", "title", "metadata", "time", "attachments"}
+                                    or set(request) - {"filePath", "offset", "limit"}
+                                    or not isinstance(request.get("filePath"), str) or not request["filePath"]
+                                    or not isinstance(metadata, dict) or metadata.get("truncated") is not False
+                                    or metadata.get("loaded", []) or set(metadata) - {"truncated", "preview", "loaded"}
+                                    or metadata.get("preview", state["output"]) != state["output"]):
+                                raise NotImplementedError("Cannot associate OpenCode tool attachments with a read source")
+                            attachment = attachments[0]
+                            if (not isinstance(attachment, dict) or attachment.get("type") != "file"
+                                    or not isinstance(attachment.get("mime"), str) or not isinstance(attachment.get("url"), str)
+                                    or any(attachment.get(key, part[key]) != part[key] for key in ("messageID", "sessionID"))):
+                                raise ValueError("Invalid OpenCode read attachment")
+                            url, mime = attachment["url"], attachment["mime"]
+                            if (set(attachment) - {"id", "messageID", "sessionID", "type", "mime", "url"}
+                                    or mime not in ("image/png", "image/jpeg", "image/webp", "application/pdf")
+                                    or not url.startswith(f"data:{mime};base64,")):
+                                raise NotImplementedError("Unsupported OpenCode read attachment")
+                            base64.b64decode(url.split(",", 1)[1], validate=True)
+                            path = Path(request["filePath"])
+                            resolved = (source.workspace / path).resolve()
+                            if not resolved.is_relative_to(source.workspace.resolve()):
+                                raise NotImplementedError("OpenCode read attachment is outside the workspace")
+                            file = File(resolved)
+                            if self._readFile(file.path, source.workspace) != url:
+                                raise NotImplementedError("OpenCode read attachment disagrees with the source file")
+                            turn = ReadToolCall(part["callID"], status, path, [state["output"], file], False,
+                                                request.get("offset"), request.get("limit"), error)
+                        else:
+                            if part["tool"] == "read" and state.get("output") in (
+                                "Image read successfully", "PDF read successfully",
+                            ):
+                                raise NotImplementedError("OpenCode read omitted its attachment")
+                            turn = self.standardToolCall(part, status, error)
                         if turn is None:
                             response = {"state": deepcopy(state)}
                             if "metadata" in part:
@@ -840,10 +934,30 @@ class OpenCodeSerializer(HarnessSerializer):
             for part in prompt["parts"]:
                 checkPart(prompt, part)
             checkBoundary((index, len(prompt["parts"])))
-            if (prompt["info"]["role"] != "user" or len(prompt["parts"]) != 1
-                    or prompt["parts"][0].get("type") != "text"
-                    or prompt["parts"][0].get("synthetic") or prompt["parts"][0].get("ignored")
-                    or continuation(prompt) is not None or prompt["parts"][0].get("text") != source.message):
+            if prompt["info"]["role"] != "user" or continuation(prompt) is not None:
+                raise ValueError("First new OpenCode message does not match the current prompt")
+            parts, expected = prompt["parts"], source.message
+            files = expected[:-1] if isinstance(expected, list) else []
+            if len(parts) != 3 * len(files) + 1:
+                if files:
+                    raise NotImplementedError("OpenCode did not export all current attachments")
+                raise ValueError("First new OpenCode message does not match the current prompt")
+            for index_file, file in enumerate(files):
+                call, receipt, attachment = parts[3 * index_file:3 * index_file + 3]
+                prefix = "Called the Read tool with the following input: "
+                if (any(part.get("synthetic") is not True or part.get("ignored") for part in (call, receipt, attachment))
+                        or call.get("type") != "text" or not isinstance(call.get("text"), str)
+                        or not call["text"].startswith(prefix) or receipt.get("type") != "text"):
+                    raise NotImplementedError("OpenCode did not confirm the source of a current attachment")
+                expected_receipt = "PDF read successfully" if file["mime"] == "application/pdf" else "Image read successfully"
+                if (receipt.get("text") != expected_receipt
+                        or Json.loads(call["text"][len(prefix):]) != {"filePath": file["path"]}
+                        or any(attachment.get(key) != file[key] for key in ("type", "filename", "mime", "url"))):
+                    raise NotImplementedError("OpenCode replaced or reordered a current attachment")
+            expected_text = expected[-1]["text"] if files else expected
+            text = parts[-1]
+            if (text.get("type") != "text" or text.get("synthetic") or text.get("ignored")
+                    or text.get("text") != expected_text):
                 raise ValueError("First new OpenCode message does not match the current prompt")
             mapped[prompt["info"]["id"]] = [source.prompt_id]
             expected_parent = prompt["info"]["id"]

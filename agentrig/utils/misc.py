@@ -1,13 +1,48 @@
-"""Shared execution status and JSON value, text and file operations."""
+"""Shared file references, execution status and JSON operations."""
 
 import json
 import math
 import os
+import stat
 import tempfile
 from collections.abc import Mapping
-from enum import IntEnum
+from dataclasses import dataclass, field
+from enum import Enum, IntEnum
 from pathlib import Path
 from typing import TypeAlias
+
+
+class FileType(str, Enum):
+    UNKNOWN = "unknown"
+    TEXT = "text"
+    IMAGE = "image"
+    PDF = "pdf"
+
+
+@dataclass(frozen=True, slots=True)
+class File:
+    """An absolute reference to a caller-managed regular file."""
+
+    path: Path
+    type: FileType = field(init=False)
+
+    def __post_init__(self):
+        if not isinstance(self.path, Path):
+            raise TypeError("File path must be a Path")
+        path = self.path.resolve(strict=True)
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"File path must refer to a regular file: {path}")
+        suffix = path.suffix.lower()
+        if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+            kind = FileType.IMAGE
+        elif suffix == ".pdf":
+            kind = FileType.PDF
+        elif suffix in {".txt", ".md", ".markdown", ".csv", ".json", ".svg"}:
+            kind = FileType.TEXT
+        else:
+            kind = FileType.UNKNOWN
+        object.__setattr__(self, "path", path)
+        object.__setattr__(self, "type", kind)
 
 
 class Status(IntEnum):
@@ -23,6 +58,8 @@ class Status(IntEnum):
     CANCELLED_INTERRUPT = 201
     TIMEOUT = 300
     UNSUPPORTED = 400
+    UNSUPPORTED_IMAGE = 401
+    UNSUPPORTED_PDF = 402
     REJECTED = 500
 
     def base(self) -> "Status":

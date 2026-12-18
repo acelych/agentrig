@@ -20,7 +20,7 @@ pytestmark = pytest.mark.integration
 
 def nativeConfig(workspace, spec, model):
     builder = AgentConfigBuilder().env.workspace(workspace)
-    builder.provider.providers([spec]).provider.model(model)
+    builder.provider.provider(spec).provider.model(model)
     return builder.build()
 
 
@@ -47,7 +47,7 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
         f"http://127.0.0.1:{server.server_port}/v1", "secret")
     model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high")
     cfg = nativeConfig(tmp_path, spec, model)
-    harness = NativeHarnessFactory.createHarness(cfg)
+    harness = NativeHarnessFactory.getHarness(cfg)
     execution = Execution(cfg)
     try:
         prompt = Prompt("work")
@@ -98,7 +98,7 @@ def test_real_worker_does_not_follow_redirects(tmp_path):
         f"http://127.0.0.1:{server.server_port}/v1", "secret")
     model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m")
     cfg = nativeConfig(tmp_path, spec, model)
-    harness = NativeHarnessFactory.createHarness(cfg)
+    harness = NativeHarnessFactory.getHarness(cfg)
     execution = Execution(cfg)
     try:
         status = harness(
@@ -149,7 +149,7 @@ def test_real_worker_forwards_provider_custom_headers(tmp_path):
     )
     model = ModelSpec("cannbot", ApiFormat.OPENAI_COMPATIBLE, "m")
     cfg = nativeConfig(tmp_path, spec, model)
-    harness = NativeHarnessFactory.createHarness(cfg)
+    harness = NativeHarnessFactory.getHarness(cfg)
     execution = Execution(cfg)
     try:
         status = harness(execution, AgentContext(turns=[Prompt("work")]), AgentResult())

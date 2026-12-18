@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from agentrig import (
-    AgentContext, Answer, Compaction, CustomToolDesc, EnvConfigBuilder, Json, PersistContext, Prompt,
-    SkillToolCall, Status, SubagentToolCall, ToolDesc,
+    AgentContext, Answer, Compaction, CustomToolDesc, EnvConfigBuilder, File, Json, PersistContext, Prompt,
+    ReadToolCall, SkillToolCall, Status, SubagentToolCall, ToolDesc,
 )
 
 pytestmark = pytest.mark.integration
@@ -104,7 +104,7 @@ def test_context_file_preserves_materials_declarations_and_tool_results(tmp_path
                    CustomToolDesc("product", custom, name="lookup", defer_loading=False)],
             skills={"lookup": ("find", Path(material)), "inline": ("read", material)},
         ),
-        turns=[Prompt("look up a key", skills=["lookup"]),
+        turns=[Prompt(["look up a key", {"lookup"}]),
                SkillToolCall("load", Status.SUCCEEDED, "lookup", "loaded body", directory=material),
                SubagentToolCall("delegate", Status.SUCCEEDED, "worker", "lookup", "find key", "found key",
                                  session_id="child-session", requested_session_id="previous-session")],
@@ -134,7 +134,7 @@ def test_context_file_preserves_materials_declarations_and_tool_results(tmp_path
     assert isinstance(extended, CustomToolDesc)
     assert extended.harness == "product" and extended.custom == custom and extended.defer_loading is False
     prompt, skill, delegation = restored.turns
-    assert prompt.skills == ["lookup"]
+    assert prompt.content == ["look up a key", {"lookup"}]
     assert isinstance(skill, SkillToolCall)
     assert (skill.call_id, skill.status, skill.name, skill.directory, skill.output) == (
         "load", Status.SUCCEEDED, "lookup", Path(material), "loaded body",
@@ -145,6 +145,44 @@ def test_context_file_preserves_materials_declarations_and_tool_results(tmp_path
         "delegate", "child-session", "find key", "found key",
     )
     assert AgentContext.listContexts(tmp_path) == [context.id]
+
+
+def test_save_and_fork_keep_only_file_references_and_load_rechecks_them(tmp_path):
+    target = tmp_path / "image.png"
+    target.write_bytes(b"unique-material-body")
+    attachment = File(target)
+    prompt = Prompt(["review", attachment])
+    call = ReadToolCall("read", Status.SUCCEEDED, "image.png", [attachment], False)
+    context = AgentContext(turns=[prompt, call])
+    directory = tmp_path / "contexts"
+    context.save(directory)
+
+    file = directory / f"{context.id}.json"
+    document = Json.readFile(file)
+    reference = {"type": "file", "path": str(target)}
+    assert document["turns"][0]["content"][1] == document["turns"][1]["content"][0] == reference
+    assert b"unique-material-body" not in file.read_bytes()
+
+    target.write_bytes(b"replacement")
+    restored = AgentContext.load(context.id, directory)
+    assert restored.turns[0].content[1].path.read_bytes() == b"replacement"
+    assert restored.turns[1].content[0] == attachment
+
+    target.unlink()
+    replacement = tmp_path / "replacement.png"
+    replacement.touch()
+    target.symlink_to(replacement)
+    assert AgentContext.load(context.id, directory).turns[0].content[1].path == replacement
+    target.unlink()
+    forked = context.fork()
+    assert forked.turns[0].content == prompt.content
+    assert forked.turns[1].content == call.content
+    context.save(directory)
+    forked.save(directory)
+    assert context.revision == 2
+    assert set(directory.iterdir()) == {file, directory / f"{forked.id}.json"}
+    with pytest.raises(FileNotFoundError, match="image.png"):
+        AgentContext.load(context.id, directory)
 
 
 def test_compaction_history_survives_save_load_and_fork(tmp_path):

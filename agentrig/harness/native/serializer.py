@@ -9,7 +9,7 @@ from ...utils.context import (
     AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, CustomToolDesc,
     PersistContext, Prompt, Reasoning, ReasoningState, ToolDesc,
 )
-from ...utils.misc import Json, Status
+from ...utils.misc import File, Json, Status
 
 
 class NativeContext(HarnessContext):
@@ -154,7 +154,12 @@ class NativeSerializer(HarnessSerializer):
 
         def fileMaterial(path):
             resolved = path if path.is_absolute() else workspace / path
-            material = {"path": str(resolved), "content": self._readFile(path, workspace)}
+            if not resolved.is_file():
+                raise ValueError(f"Context file is missing or not a regular file: {resolved}")
+            text = resolved.read_text(encoding="utf-8")
+            if text.startswith("%PDF-") or "\0" in text:
+                raise ValueError(f"Context instruction must be UTF-8 text: {resolved}")
+            material = {"path": str(resolved), "content": text}
             if resolved != path:
                 material["source"] = str(path)
             return material
@@ -191,12 +196,28 @@ class NativeSerializer(HarnessSerializer):
         last = "system"
         for turn in context.turns:
             if isinstance(turn, Prompt):
-                content = turn.content
-                if turn.files or turn.skills or needsEnvelope(content):
-                    document = {"content": content, "files": [fileMaterial(path) for path in turn.files],
-                                "skills": skillsMaterial(turn.skills)}
-                    content = json.dumps({"agentrig": document}, ensure_ascii=False)
-                messages.append({"role": "user", "content": content, "_turn_ids": [turn.id]})
+                message = {"role": "user", "content": turn.content, "_turn_ids": [turn.id]}
+                if isinstance(turn.content, list):
+                    parts = []
+                    for item in turn.content:
+                        if isinstance(item, str):
+                            parts.append({"type": "text", "text": item})
+                        elif isinstance(item, File):
+                            data = self._readFile(item.path, workspace)
+                            if data.startswith("data:application/pdf;base64,"):
+                                parts.append({"type": "file", "file": {"filename": item.path.name, "file_data": data}})
+                            elif data.startswith(("data:image/png;base64,", "data:image/jpeg;base64,",
+                                                  "data:image/webp;base64,")):
+                                parts.append({"type": "image_url", "image_url": {"url": data}})
+                            else:
+                                parts.append({"type": "text", "text": f"File: {item.path}\n{data}"})
+                        else:
+                            for skill in skillsMaterial(item):
+                                parts.append({"type": "text", "text": json.dumps({"skill": skill}, ensure_ascii=False)})
+                    message["content"] = parts
+                    # The private inverse uses references, never data URLs from the wire parts.
+                    message["_prompt_content"] = turn.toJson()["content"]
+                messages.append(message)
                 last = "user"
             elif isinstance(turn, Answer):
                 if (
@@ -328,7 +349,7 @@ class NativeSerializer(HarnessSerializer):
 
         def envelope(content):
             if not isinstance(content, str):
-                raise NotImplementedError("Native system and user content must be text")
+                raise NotImplementedError("Native system content must be text")
             if content.lstrip().startswith("{"):
                 try:
                     value = Json.loads(content)
@@ -418,24 +439,23 @@ class NativeSerializer(HarnessSerializer):
                     persist.merge(fragment)
             elif role == "user":
                 content = message.get("content")
-                document = envelope(content)
-                if document is None:
+                if isinstance(content, str) and "_prompt_content" not in message:
                     translated.append(Prompt(content))
+                elif isinstance(content, list) and "_prompt_content" in message:
+                    ids = message.get("_turn_ids")
+                    if not isinstance(ids, list) or len(ids) != 1:
+                        raise ValueError("Invalid Native prompt identity")
+                    prompt = Prompt.fromJson({"type": "prompt", "id": ids[0], "content": message["_prompt_content"]})
+                    if not isinstance(prompt.content, list):
+                        raise ValueError("Invalid Native prompt sources")
+                    for item in prompt.content:
+                        if isinstance(item, set):
+                            for name in item:
+                                if name not in actx.persist.skills and (persist is None or name not in persist.skills):
+                                    raise ValueError("Unregistered Native prompt skill")
+                    translated.append(prompt)
                 else:
-                    PersistContext.validateKeys(document, ("content", "files", "skills"))
-                    if not isinstance(document["files"], list) or not isinstance(document["skills"], list):
-                        raise ValueError("Invalid Native prompt material")
-                    names = []
-                    for material in document["skills"]:
-                        name, skill = skillMaterial(material)
-                        if persist is not None and name in persist.skills:
-                            registered = persist.skills[name]
-                        else:
-                            registered = actx.persist.skills.get(name)
-                        if skill != registered:
-                            raise ValueError("Native prompt skill does not match its declaration")
-                        names.append(name)
-                    translated.append(Prompt(document["content"], [filePath(entry) for entry in document["files"]], names))
+                    raise NotImplementedError("Native cannot import user parts without their original sources")
             elif role == "assistant":
                 if message.get("function_call") is not None or message.get("refusal"):
                     raise NotImplementedError("Unsupported Native assistant message")

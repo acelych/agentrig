@@ -12,7 +12,7 @@ from threading import Lock
 from time import time_ns
 from uuid import uuid4
 
-from .misc import Json, JsonValue, Status
+from .misc import File, Json, JsonValue, Status
 
 
 class PersistContext:
@@ -208,8 +208,41 @@ class TurnContext(ABC):
         target = types[kind]
         if not issubclass(target, cls):
             raise ValueError("turn document type does not match target class")
+        if kind == "prompt":
+            PersistContext.validateKeys(value, ("type", "id", "content"))
         arguments = dict(value)
         del arguments["type"]
+        expected = value
+        if kind in ("prompt", "read") and isinstance(arguments.get("content"), list):
+            content = []
+            parts = []
+            for entry in arguments["content"]:
+                if not isinstance(entry, Mapping):
+                    raise ValueError("mixed content requires tagged objects")
+                tag = entry.get("type")
+                if tag == "text":
+                    PersistContext.validateKeys(entry, ("type", "text"))
+                    if not isinstance(entry["text"], str):
+                        raise ValueError("text content must be a string")
+                    content.append(entry["text"])
+                elif tag == "file":
+                    PersistContext.validateKeys(entry, ("type", "path"))
+                    if not isinstance(entry["path"], str) or not Path(entry["path"]).is_absolute():
+                        raise ValueError("file reference requires an absolute path")
+                    attachment = File(Path(entry["path"]))
+                    content.append(attachment)
+                    entry = {"type": "file", "path": str(attachment.path)}
+                elif tag == "skills" and kind == "prompt":
+                    PersistContext.validateKeys(entry, ("type", "names"))
+                    names = entry["names"]
+                    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                        raise ValueError("skill names must be an array of strings")
+                    content.append(set(names))
+                else:
+                    raise ValueError("unknown mixed content tag")
+                parts.append(entry)
+            arguments["content"] = content
+            expected = dict(value, content=parts)
         if issubclass(target, ToolCall):
             statuses = {status.name.lower(): status for status in Status}
             status = arguments.get("status")
@@ -220,47 +253,64 @@ class TurnContext(ABC):
             turn = target(**arguments)
         except TypeError as error:
             raise ValueError("invalid turn document") from error
-        if turn.toJson() != value:
+        if turn.toJson() != expected:
             raise ValueError("turn document is not canonical")
         return turn
 
 
 class Prompt(TurnContext):
-    def __init__(self, content, files=None, skills=None, *, id=None):
+    def __init__(self, content: str | list[str | Path | File | set[str]], *, id=None):
         super().__init__(id)
-        self.content = content
-        if files is not None and not isinstance(files, (list, tuple)):
-            raise ValueError("files must be a sequence")
-        self.files = [PersistContext.path(p) for p in (files or [])]
-        if skills is not None and not isinstance(skills, list):
-            raise ValueError("skills must be a list")
-        self.skills = list(skills) if skills is not None else []
+        self.content: str | list[str | File | set[str]]
+        if isinstance(content, list):
+            self.content = []
+            for entry in content:
+                if isinstance(entry, Path):
+                    entry = File(entry)
+                elif isinstance(entry, set):
+                    entry = set(entry)
+                self.content.append(entry)
+        else:
+            self.content = content
         self.validate()
 
     def validate(self):
         super().validate()
-        if not isinstance(self.content, str) or not isinstance(self.files, list) or any(not isinstance(p, Path) for p in self.files):
-            raise ValueError("invalid prompt")
-        if not isinstance(self.skills, list) or any(not isinstance(s, str) or not s.strip() for s in self.skills):
-            raise ValueError("skills must be a list of nonempty strings")
+        if isinstance(self.content, str):
+            return
+        if not isinstance(self.content, list) or not self.content:
+            raise ValueError("prompt content must be a string or a nonempty list")
+        for entry in self.content:
+            if isinstance(entry, (str, File)):
+                continue
+            if not isinstance(entry, set) or not entry or any(
+                    not isinstance(name, str) or not name.strip() for name in entry):
+                raise ValueError("prompt items must be text, files or nonempty sets of skill names")
 
     @staticmethod
-    def fromInput(value):
+    def fromInput(value: Prompt | str | list[str | Path | set[str]]) -> Prompt:
         if isinstance(value, Prompt):
             value.validate()
             return value
-        if isinstance(value, str):
+        if isinstance(value, str) or (isinstance(value, list) and all(
+                isinstance(entry, (str, Path, set)) for entry in value)):
             return Prompt(value)
-        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str) and isinstance(value[1], (list, tuple)):
-            return Prompt(value[0], value[1])
-        if (isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], str)
-                and isinstance(value[1], (list, tuple)) and isinstance(value[2], list)):
-            return Prompt(*value)
-        raise ValueError("prompt must be Prompt, string or (string, files[, skills])")
+        raise ValueError("prompt must be a Prompt, string or list of strings, paths and skill sets")
 
     def toJson(self):
         self.validate()
-        return {"type": "prompt", "id": self.id, "content": self.content, "files": [str(p) for p in self.files], "skills": list(self.skills)}
+        document = {"type": "prompt", "id": self.id}
+        if isinstance(self.content, str):
+            return document | {"content": self.content}
+        parts = []
+        for entry in self.content:
+            if isinstance(entry, str):
+                parts.append({"type": "text", "text": entry})
+            elif isinstance(entry, File):
+                parts.append({"type": "file", "path": str(entry.path)})
+            else:
+                parts.append({"type": "skills", "names": sorted(entry)})
+        return document | {"content": parts}
 
 class Reasoning(TurnContext):
     def __init__(self, state, content=None, *, id=None):
@@ -343,22 +393,32 @@ class ToolCall(TurnContext, ABC):
         return {"id": self.id, "call_id": self.call_id, "status": self.status.name.lower(), "error": self.error}
 
 class ReadToolCall(ToolCall):
-    def __init__(self, call_id, status, path, content, truncated, offset=None, limit=None, error=None, *, id=None):
+    def __init__(self, call_id, status, path, content: str | list[str | File], truncated,
+                 offset=None, limit=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
         self.path, self.offset, self.limit = PersistContext.path(path), offset, limit
-        self.content, self.truncated = content, truncated
+        self.content = list(content) if isinstance(content, list) else content
+        self.truncated = truncated
         self.validate()
 
     def validate(self):
         super().validate()
-        if not isinstance(self.path, Path) or not isinstance(self.content, str) or type(self.truncated) is not bool:
+        if not isinstance(self.path, Path) or type(self.truncated) is not bool:
             raise ValueError("invalid read result")
+        if not isinstance(self.content, str) and (not isinstance(self.content, list) or any(
+                not isinstance(entry, (str, File)) for entry in self.content)):
+            raise ValueError("read content must be text or a list of text and files")
         if any(v is not None and (type(v) is not int or v < 0) for v in (self.offset, self.limit)):
             raise ValueError("invalid read range")
 
     def toJson(self):
-        return super().toJson() | {"type": "read", "path": str(self.path), "offset": self.offset, "limit": self.limit,
-                                  "content": self.content, "truncated": self.truncated}
+        document = super().toJson()
+        content = self.content
+        if isinstance(content, list):
+            content = [{"type": "text", "text": entry} if isinstance(entry, str)
+                       else {"type": "file", "path": str(entry.path)} for entry in content]
+        return document | {"type": "read", "path": str(self.path), "offset": self.offset, "limit": self.limit,
+                           "content": content, "truncated": self.truncated}
 
 class WriteToolCall(ToolCall):
     def __init__(self, call_id, status, path, content, existed=None, output="", error=None, *, id=None):
@@ -543,7 +603,9 @@ class AgentContext:
             self.validate()
             return AgentContext(
                 persist=self.persist,
-                turns=[TurnContext.fromJson(turn.toJson()) for turn in self.turns],
+                # File references are already resolved. Only loading checks them again.
+                turns=[deepcopy(turn) if isinstance(turn, (Prompt, ReadToolCall))
+                       else TurnContext.fromJson(turn.toJson()) for turn in self.turns],
             )
         finally:
             self.lock.release()
@@ -624,13 +686,14 @@ class AgentContext:
         if os.path.lexists(path):
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"Context target is not a regular file: {identifier}")
-            existing = self.load(identifier, target_dir)
-            if existing.id != identifier:
+            existing = Json.readFile(path)
+            PersistContext.validateKeys(existing, ("id", "revision", "persist", "turns"))
+            if existing["id"] != identifier:
                 raise ValueError(f"Context id does not match its file: {identifier}")
-            if existing.revision != self.revision:
+            if type(existing["revision"]) is not int or existing["revision"] != self.revision:
                 raise ValueError(
                     f"Context revision conflict for {identifier}: "
-                    f"stored {existing.revision}, current {self.revision}"
+                    f"stored {existing['revision']}, current {self.revision}"
                 )
         elif self.revision != 0:
             raise ValueError(f"Context revision conflict for {identifier}: file is missing")

@@ -4,11 +4,11 @@ import json
 from pathlib import Path
 import pytest
 
-from agentrig import Json
+from agentrig import File, Json
 from agentrig.harness.native import NativeContext, NativeSerializer
 from agentrig.utils.context import (
     AgentContext, Answer, BashToolCall, CustomToolCall, CustomToolDesc, PersistContext, Prompt,
-    Reasoning, ReasoningState, ToolDesc,
+    ReadToolCall, Reasoning, ReasoningState, ToolDesc,
 )
 from agentrig.utils.misc import Status
 
@@ -22,22 +22,24 @@ def test_skills_and_files_use_workspace_and_reject_unknown(tmp_path):
                              tools=[ToolDesc("read", parameters={"type": "object"}, strict=False)],
                              skills={"review": ("check", Path("skill.md")), "inline": ("cue", "skill.md")})
     context = AgentContext(persist=persist, turns=[
-        Prompt("work", ["material.txt"], ["review", "inline"]),
+        Prompt(["work", tmp_path / "material.txt", {"review", "inline"}, "last"]),
     ])
     serializer = NativeSerializer()
     native = serializer.serialize(context, tmp_path)
-    message = Json.loads(native.messages[1]["content"])["agentrig"]
-    assert message["files"][0]["content"] == "material"
-    path_skill, inline_skill = message["skills"]
+    first, material, inline, path, last = native.messages[1]["content"]
+    assert first == {"type": "text", "text": "work"}
+    assert material == {"type": "text", "text": f"File: {tmp_path / 'material.txt'}\nmaterial"}
+    path_skill, inline_skill = (Json.loads(part["text"])["skill"] for part in (path, inline))
     assert path_skill["path"] == str(tmp_path / "skill.md")
     assert inline_skill == {"name": "inline", "cue": "cue", "content": "skill.md"}
+    assert last == {"type": "text", "text": "last"}
     target = AgentContext()
     fragment, (prompt,) = serializer.deserialize(target, native)
     assert target.persist.toJson() == fragment.toJson() == context.persist.toJson()
     assert target.persist.tools[0] is not fragment.tools[0]
     assert target.persist.tools[0].toJson() == fragment.tools[0].toJson()
     assert target.turns[0] is prompt and prompt.toJson() == context.turns[0].toJson()
-    context.turns.append(Prompt("bad", skills=["missing"]))
+    context.turns.append(Prompt(["bad", {"missing"}]))
     with pytest.raises(ValueError):
         serializer.serialize(context, tmp_path)
     context.turns.pop()
@@ -96,7 +98,9 @@ def test_json_prompt_and_unsupported_declaration(tmp_path):
     literal = '{"agentrig":{"content":"literal","files":[],"skills":[]}}'
     original = AgentContext(persist=PersistContext('{"agentrig":null}'), turns=[Prompt(literal)])
     target = AgentContext()
-    serializer.deserialize(target, serializer.serialize(original, tmp_path))
+    native = serializer.serialize(original, tmp_path)
+    assert native.messages[1]["content"] == literal
+    serializer.deserialize(target, native)
     assert target.persist.system == original.persist.system
     assert target.turns[0].toJson() == original.turns[0].toJson()
     original.persist.tools.append(CustomToolDesc("other", {"namespace": "example"}, name="foreign"))
@@ -144,8 +148,48 @@ def test_unsupported_turn_and_missing_file_fail(tmp_path):
     serializer = NativeSerializer()
     with pytest.raises(NotImplementedError):
         serializer.serialize(AgentContext(turns=[Prompt("work"), Reasoning(ReasoningState.SUMMARY, "summary")]), tmp_path)
+    material = tmp_path / "material.txt"
+    material.touch()
+    context = AgentContext(turns=[Prompt(["work", material])])
+    material.unlink()
     with pytest.raises(ValueError):
-        serializer.serialize(AgentContext(turns=[Prompt("work", ["missing"])]), tmp_path)
+        serializer.serialize(context, tmp_path)
+
+
+def test_native_does_not_replay_foreign_read_as_user_input(tmp_path):
+    attachment = tmp_path / "picture.png"
+    attachment.touch()
+    read = ReadToolCall("read", Status.SUCCEEDED, attachment, [File(attachment)], False)
+    context = AgentContext(turns=[Prompt("read it"), read, Prompt("continue")])
+    with pytest.raises(NotImplementedError, match="ReadToolCall"):
+        NativeSerializer().serialize(context, tmp_path)
+    assert context.turns[1] is read
+
+
+def test_native_sends_svg_as_source_text(tmp_path):
+    svg = tmp_path / "icon.png"
+    source = '<svg xmlns="http://www.w3.org/2000/svg">\r\n</svg>'
+    svg.write_bytes(source.encode("utf-8"))
+    native = NativeSerializer().serialize(AgentContext(turns=[Prompt([svg])]), tmp_path)
+    assert native.messages[0]["content"] == [{"type": "text", "text": f"File: {svg}\n{source}"}]
+
+
+def test_native_keeps_data_prefixed_file_as_text(tmp_path):
+    path = tmp_path / "notes.pdf"
+    text = "data:text/plain;base64,SGVsbG8="
+    path.write_text(text, encoding="utf-8")
+    serializer = NativeSerializer()
+    native = serializer.serialize(AgentContext(turns=[Prompt([path])]), tmp_path)
+    assert native.messages[0]["content"] == [{"type": "text", "text": f"File: {path}\n{text}"}]
+
+    context = AgentContext(persist=PersistContext(instructions=[Path(path.name)]))
+    literal = "data:application/pdf;base64,SGVsbG8="
+    path.write_text(literal, encoding="utf-8")
+    native = serializer.serialize(context, tmp_path)
+    assert Json.loads(native.messages[0]["content"])["agentrig"]["instructions"][0]["content"] == literal
+    path.write_bytes(b"%PDF-1.4\nstartxref\n0\n%%EOF\n")
+    with pytest.raises(ValueError, match="instruction must be UTF-8 text"):
+        serializer.serialize(context, tmp_path)
 
 
 def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):

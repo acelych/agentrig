@@ -7,7 +7,7 @@ from .context import (AgentContext, PersistContext, ToolDesc, CustomToolDesc,
                       ToolCall, ReadToolCall, WriteToolCall, EditToolCall,
                       GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall,
                       SubagentToolCall, SkillToolCall, CustomToolCall)
-from .misc import JsonValue, Status
+from .misc import File, FileType, Json, JsonValue, Status
 from .result import AgentEvent, AgentResult
 
 __all__ = ["AgentConfig",
@@ -16,4 +16,5 @@ __all__ = ["AgentConfig",
            "CustomToolDesc", "TurnContext", "Prompt", "Reasoning", "ReasoningState",
            "Answer", "Compaction", "ToolCall", "ReadToolCall", "EditToolCall",
            "WriteToolCall", "GrepToolCall", "GlobToolCall", "BashToolCall", "WebFetchToolCall",
-           "SubagentToolCall", "SkillToolCall", "CustomToolCall", "AgentEvent", "AgentResult", "Status", "JsonValue"]
+           "SubagentToolCall", "SkillToolCall", "CustomToolCall", "AgentEvent", "AgentResult", "Status",
+           "File", "FileType", "Json", "JsonValue"]

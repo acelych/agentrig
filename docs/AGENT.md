@@ -53,7 +53,11 @@ with Agent(AgentConfigBuilder.default()) as agent:
     print(result.status.name)
 ```
 
-`arun(context, prompt)` 是唯一启动入口，启动工作线程后直接返回本轮 `AgentResult`，无需 `await`。`run(context, prompt)` 调用 `arun`，再调用这份结果的 `join()`。两者都接受 `Prompt`、字符串、`(content, files)` 或 `(content, files, skills)`。
+`arun(context, prompt)` 是唯一启动入口，启动工作线程后直接返回本轮 `AgentResult`，无需 `await`。`run(context, prompt)` 调用 `arun`，再调用这份结果的 `join()`。两者接受 `Prompt`、字符串或有序的 `list[str | Path | set[str]]`。技能集合在原位按名称稳定展开。`Prompt` 将路径转换为 `File`，也可直接接收列表中的 `File`。旧元组及分列式 Prompt 存档不再接受。
+
+`File` 立即按当前目录解析绝对路径并检查普通文件，`FileType` 按后缀初判。文件由调用方保管，存档只记绝对路径。加载重新检查路径，发送时读取有效历史中的当前内容。工具读到的图片和 PDF 归原 `ReadToolCall`，不能借模型给出的路径绕过读取权限。文件缺失在构造时抛出文件系统异常，受理后读取失败为 `FAILED`。
+
+Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件和后续文字。无法保序或保证透传时返回 `UNSUPPORTED`，明确拒绝图片或 PDF 时分别为 `UNSUPPORTED_IMAGE`、`UNSUPPORTED_PDF`，两者 `base()` 均为 `UNSUPPORTED`。不得以路径或占位文本冒充已发送的附件。
 
 同步 `run()` 等待时若被 Ctrl+C 中断，只请求取消自己启动且尚未结束的那一轮，等它收尾后向调用方重抛 `KeyboardInterrupt`。单独中断 `join()` 或退出迭代只影响当前观察者。退出 `with` 前须等本轮结束。
 
@@ -150,13 +154,13 @@ with Agent(AgentConfigBuilder.default()) as agent:
 
 `EnvConfigBuilder.home()` 统一管理进程级 HOME、HOME_CONTEXTS、HOME_CACHE；独立蓝图文件不包含这些类常量。`AgentConfigBuilder.default()` 先导入产品本机默认，再应用全局文件。Provider 头与凭据不输出到日志。严格 JSON，只有明确支持的产品配置入口允许 JSONC。
 
-工厂按 `agentrig.harness.__all__` 与唯一 `name` 解析。校验模型、effort、配置、权限与安装；无法落实的要求明确拒绝。Factory 不进入运行配置。运行态只通过同一 `cfg` 取得配置和资源。构建时仅 sandbox 执行路径发现，`owned=True` 仅用于本实例在 cache 内独占创建、回收的精确可写目录。host 不提供隔离。
+工厂按 `agentrig.harness.__all__` 与唯一 `name` 解析。`canCfgBuilderWorks(builder)` 在构建事务中检查模型、effort、配置、权限、网络和安装；无法落实的要求明确拒绝。`getHarness(config)` 读取已冻结配置创建运行对象。Factory 不进入运行配置。运行态只通过同一 `cfg` 取得配置和资源。构建时仅 sandbox 执行路径发现，`getOwnedPaths()` 仅声明本实例在 cache 内独占创建、回收的精确可写目录。host 不提供隔离。
 
 ### 3.2.2 CliTool 工具通道与结构化反馈契约
 
 **声明工具。** `builder.clits.add(tool_type, *args, **kwargs)` 只接受具体 `CliTool` 子类，按 `tool_type.name` 拒绝重名。`add`、`remove(name)`、`clear()` 返回根 Builder，`tools()` 按名称返回装配声明。声明不启动服务，不授予命令权限，也不写入 `PersistContext.tools`。
 
-**构造工具。** 有声明时，`Agent(builder)` 先核验产品命令权限，准备本实例的 IPC 环境。取得 `cfg` 后按登记顺序调用 `tool_type(cfg, *args, **kwargs)`，每个类型只构造一次。基类先建立 `self.cfg` 和服务字段，再调用 `self.hookInit(*args, **kwargs)`，最后校验 `schema()`。子类通过 `hookInit` 接收业务参数，不必接收框架配置；钩子和校验器均可使用 `self.cfg`。初始化或校验失败使 Agent 构造失败，回滚本次取得的资源。
+**构造工具。** 有声明时，环境构建器准备本实例的 IPC 环境，根构建器核验产品命令权限。`Agent(builder)` 取得 `cfg` 后按登记顺序调用 `tool_type(cfg, *args, **kwargs)`，每个类型只构造一次。基类先建立 `self.cfg` 和服务字段，再调用 `self.hookInit(*args, **kwargs)`，最后校验 `schema()`。子类通过 `hookInit` 接收业务参数，不必接收框架配置；钩子和校验器均可使用 `self.cfg`。初始化或校验失败使 Agent 构造失败，回滚本次取得的资源。
 
 **实例与轮次分开。** 同一蓝图构造多个 Agent 时，各自创建工具实例并引用各自的 `AgentConfig`。同一 Agent 跨轮复用实例和业务状态，按轮起停服务。下游可显式传入同一队列等对象供不同实例协作。
 
@@ -181,6 +185,12 @@ with Agent(AgentConfigBuilder.default()) as agent:
 父会话分别保存请求和结果中的两个可选字符串。仅限关键字的 `requested_session_id` 记录请求明确指定的会话编号，默认 `None`。`session_id` 记录实际返回的会话编号，不同于 `call_id` 和 `AgentContext.id`。两者可不同，也可独立缺省。只有 `session_id` 用于查找子历史和发布子事件，缺失时不拿请求编号补齐。从历史取得 ID 并不保证还能续调或获得原有权限。
 
 ## 5. 命令、取消与资源边界
+
+`AgentConfigBuilder.build()` 依次调用 `harness.build()`、`provider.build()`、`env.build()`。每个子构建器自行执行一次局部 `validate()`。三份候选配置形成后，根构建器综合核对产品、供应商与模型、命令权限和环境资源，最后构造 `AgentConfig`。综合校验或总装失败时关闭候选环境；只有根构建器返回才完成交付。单独调用根 `validate()` 可以预检蓝图，不分配目录。
+
+单份蓝图由 `provider.provider()` 选定至多一家外部供应商，独立文件保存对象或 null。全局库保留列表，`writeHomeConfig()` 默认合并当前项，显式传 `providers` 才整体替换。`builder.provider.validate()` 只检查本地选择；`ProviderConfigBuilder.validate(spec, model=None)` 才会探测网关。
+
+仅 `sandbox` 调用工厂的 `getRequiredPaths()` 取得已有路径与写权限、`getOwnedPaths()` 取得专属可写目录，`getPosixRuntimePaths()` 返回只读依赖路径。`EnvConfigBuilder.build()` 通过 `root` 取得产品和工具声明，合并授权、拒绝冲突，按需准备独占 Socket 目录与客户端环境。构造失败逆序回滚。工具停止后 `EnvConfig.close()` 先以 `rmdir` 回收 `cli_socket_dir`，失败保留重试，再清理产品专属目录和自有工作区。直接构建环境或总配置的调用方负责关闭返回值。
 
 `Execution` 常驻但不另存配置副本；每条命令按 `cfg.env` 读取工作区、路径和动态环境并叠加本次覆盖。sandbox 仅原路径白名单，不隐式授权整个 HOME 或 cache，不可用时明确失败。`Agent` 无总超时、无预算门禁和默认重试；单命令可有正有限 timeout。取消置位并终止进程组，关闭等待在途操作结束。仅明确的有界收尾命令可用 `cleanup=True`，不能清除已有取消信号，新取消或关闭可打断收尾。实现按独立短锁维护取消代数，不在锁内启动、终止或等待进程。见[执行与隔离](guide/03-isolation.md)。
 

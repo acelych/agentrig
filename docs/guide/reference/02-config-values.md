@@ -19,7 +19,7 @@
   - `harness: HarnessConfig`：根据传入的产品名和选项重新构造，独立冻结选项树。
   - `provider: ProviderConfig`：用生效的不可变 `spec` 与 `model` 建立独立配置。
   - `env: EnvConfig`：运行期生效的目录、白名单与动态环境变量对象。
-  - `builder: AgentConfigBuilder`：构建期克隆的内存蓝图快照，保留原始配置、多 provider 候选池和 `clits` 声明。声明容器独立，业务参数按引用保留。`AgentConfig` 不另存工具表，实例由 Agent 创建并持有。可经 `AgentConfigBuilder(cfg.builder)` 派生新配置。
+  - `builder: AgentConfigBuilder`：构建期克隆的内存蓝图快照，保留原始配置、所选供应商和 `clits` 声明。声明容器独立，业务参数按引用保留。`AgentConfig` 不另存工具表，实例由 Agent 创建并持有。可经 `AgentConfigBuilder(cfg.builder)` 派生新配置。
 - **资源释放**
   - `close() -> None`：委托 `self.env.close()` 释放全部独占目录（`owned_paths` 与自动创建的临时工作区）并标记已关闭。如果某目录删除失败，未删项会留在列表中，支持再次调用 `close()` 重试。
   - `__enter__() -> AgentConfig` / `__exit__(...) -> bool`：支持独立 `with builder.build() as cfg:` 用法，进入时检查 `not self.env._closed`（已关闭则抛 `RuntimeError`），退出时调用 `close()`。
@@ -60,21 +60,22 @@ with base.build() as cfg:
 `EnvConfig` 只保存运行期真实生效的目录、白名单与动态环境变量；原始静态输入统一留在 `AgentConfig.builder.env` 中。
 
 - **构造方法**
-  - `EnvConfig(workspace=None, paths=(), env_vals=None, mode="host", *, owned_paths=(), home, home_contexts, home_cache)`  
+  - `EnvConfig(workspace=None, paths=(), env_vals=None, mode="host", *, owned_paths=(), home, home_contexts, home_cache, cli_socket_dir=None)`
     `home`、`home_contexts`、`home_cache` 为必填关键字参数。`workspace` 为 `None` 时在 `__init__` 末尾直接创建临时目录（`agent-workspace-*`）并将 `owns_workspace` 置为 `True`。`owned_paths` 为 `tuple[Path, ...]`，其中每条路径必须唯一且在 `paths` 中标记为可写。
 - **公开字段**
   - `home: Path`、`home_contexts: Path`、`home_cache: Path`：构建瞬间冻结的根目录路径。
   - `workspace: Path | None`：实际生效的工作区目录；`close()` 释放自有临时工作区后置为 `None`。
   - `owns_workspace: bool`：当前运行工作区是否归本对象所有并在关闭时删除。
-  - `paths: tuple[tuple[Path, bool], ...]`：生效的沙箱原路径白名单（已合并用户声明与产品 `RequiredPath`）。
+  - `paths: tuple[tuple[Path, bool], ...]`：生效的沙箱原路径白名单（合并调用方、产品和工具客户端的授权）。
   - `owned_paths: tuple[Path, ...]`：由构建期预创建、退出时由本对象负责删除的独占目录清单。
+  - `cli_socket_dir: Path | None`：有工具时由构建器创建的独占 Socket 目录；只在为空时回收，不列入 `owned_paths`。
   - `mode: str`：`"host"` 或 `"sandbox"`。
 - **动态环境变量与资源回收方法**
   - `getEnv() -> MappingProxyType[str, str]`：加锁返回当前运行期环境变量的只读拷贝。初始值在 `"host"` 模式下取 `os.environ` 副本叠加蓝图 `env_vals`，在 `"sandbox"` 模式下从空字典起步叠加蓝图 `env_vals`。
   - `setEnv(key: str, value: str) -> None`：校验并写入单个运行期环境变量。
   - `updateEnv(values: Mapping[str, str]) -> None`：校验并批量更新。
   - `unsetEnv(key: str) -> None`：校验键名后移除，不存在时忽略。
-  - `close() -> None`：按逆序删除 `owned_paths` 和自有临时 `workspace`，全部完成后置 `_closed = True`。
+  - `close() -> None`：先用 `rmdir` 删除 `cli_socket_dir`（非空则保留重试），再按逆序删除 `owned_paths` 和自有临时 `workspace`，全部完成后置 `_closed = True`。
   - `__del__() -> None`：GC 兜底回收残留临时目录并发出 `ResourceWarning`。
 
 ### 为什么这样设计
@@ -144,7 +145,7 @@ timeout = agent.cfg.harness.options.get("requestTimeout", 60)
 
 ### 为什么这样设计
 
-一个活 `Agent` 在运行期不换模型，多 provider 候选池属于蓝图阶段并完整保存在 `cfg.builder.provider` 里；运行态 `ProviderConfig` 只保留本次生效的单个 `spec` 与 `model`，把模型归属和供应商凭据统一收口在一处。
+一个活 `Agent` 在运行期不换模型，蓝图只保留一个可选外部供应商；运行态 `ProviderConfig` 只保留本次生效的单个 `spec` 与 `model`，把模型归属和供应商凭据统一收口在一处。
 
 ### 用法
 
@@ -155,7 +156,7 @@ model = agent.cfg.provider.model
 
 ### 职责归属
 
-供应商候选池与网关发现归 `ProviderConfigBuilder`；`ProviderConfig` 保存本次生效的供应商和模型，具体 Harness 负责运行协议。
+供应商列表归全局库，网关发现归 `ProviderConfigBuilder`；`ProviderConfig` 保存本次生效的供应商和模型，具体 Harness 负责运行协议。
 
 ---
 

@@ -32,8 +32,8 @@
 | 一、配置构建器 | [01-builders.md](./01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`、`CliToolConfigBuilder` | 5 |
 | 二、配置值与模型规格 | [02-config-values.md](./02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` | 7 |
 | 三、运行时、执行设施与 CLI 工具 | [03-runtime.md](./03-runtime.md) | `Agent`、`AgentResult`、`AgentEvent`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` | 8 |
-| 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`、`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall` | 21 |
-| 五、Harness 扩展契约与内置产品 | [05-harness-contracts.md](./05-harness-contracts.md) | `RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`、`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`、`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext` | 14 |
+| 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`、`TurnContext`、`Prompt`、`File`、`FileType`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall` | 23 |
+| 五、Harness 扩展契约与内置产品 | [05-harness-contracts.md](./05-harness-contracts.md) | `HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`、`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`、`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext` | 13 |
 
 索引对应[类模型](../../mmds/agent-class-model.mmd)，类型及成员由 `tests/test_class_model_parity.py` 双向核对。
 
@@ -42,7 +42,7 @@
 ## 分层导入规则
 
 - **应用代码**：统一从根包 `from agentrig import ...` 导入，包含 `Agent`、`AgentConfig`、三类公开构建器、`CliTool`、`CliToolResult`、规格与结果对象以及全部上下文和轮次类型。
-- **产品扩展代码**：从 `agentrig.harness` 导入 `HarnessFactory`、`Harness`、`HarnessSerializer`、`HarnessContext`、`HarnessState`、`RequiredPath`，以及内置工厂 `NativeHarnessFactory`、`OpenCodeHarnessFactory`。
+- **产品扩展代码**：从 `agentrig.harness` 导入 `HarnessFactory`、`Harness`、`HarnessSerializer`、`HarnessContext`、`HarnessState`，以及内置工厂 `NativeHarnessFactory`、`OpenCodeHarnessFactory`。
 - **底层配置与执行对象**：`EnvConfig`、`HarnessConfig`、`ProviderConfig` 位于 `agentrig.utils`，`Execution`、`ExecutionResult` 位于 `agentrig.exec`。它们随 `Agent` 或 `Harness` 提供，应用层通常不必直接构造。
 
 ---

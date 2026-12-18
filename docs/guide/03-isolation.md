@@ -90,7 +90,7 @@ with Agent(builder) as agent:
 # 自动工作区与 owned_paths 中的目录均由关闭流程回收。
 ```
 
-`owned_paths` 通常由产品工厂声明、Builder 在构建时创建和登记。例如 OpenCode 的沙箱运行需要独占缓存目录，便通过 `RequiredPath(..., writable=True, owned=True)` 声明其权限与回收责任。普通调用方配置 `workspace` 和 `paths` 即可，所有权字段由构建过程确定。
+产品工厂通过 `getOwnedPaths()` 声明专属缓存目录，构建器创建并登记到 `owned_paths`。普通调用方配置 `workspace` 和 `paths` 即可。工具的 Socket 目录单独记在 `cli_socket_dir`，只有空目录才能回收。
 
 因此，给已有资料目录配置 `builder.env.paths([("/srv/data", True)])`，表达的是沙箱可以读写它，**不会因为这个 `True` 就把整个目录交给关闭流程删除**。当然，可写权限仍允许运行中的命令修改或删除目录里的文件；这里区分的是 Agent 关闭时的自动清理责任。
 
@@ -150,7 +150,7 @@ builder = (AgentConfigBuilder().harness.name("opencode")
            .env.env_vals({"PATH": os.environ["PATH"], "OPENCODE_CONFIG": str(config)}))
 ```
 
-`PATH` 让工厂找到可执行程序。工厂会把指定的配置文件按原路径只读授权；文件引用的外部插件及其他命令依赖仍需分别授权。**告诉程序文件在哪和允许它读取文件是两步。** 同样，沙箱限制的是子进程。`Prompt.files` 中的附件由宿主侧读取，仍会发送给模型。
+`PATH` 让工厂找到可执行程序。工厂会把指定的配置文件按原路径只读授权；文件引用的外部插件及其他命令依赖仍需分别授权。**告诉程序文件在哪和允许它读取文件是两步。** `Prompt` 中的附件不会扩大沙箱权限。OpenCode CLI 通过原始路径读取附件，使用沙箱时须确保它能访问该路径。
 
 ### 更新常驻环境与覆盖单条命令
 

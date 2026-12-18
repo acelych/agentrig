@@ -88,7 +88,7 @@ class AcmeSerializer(HarnessSerializer):
         if persist.system is not None:
             messages.append({"role": "system", "content": persist.system})
         for turn in context.turns:
-            if isinstance(turn, Prompt) and not turn.files and not turn.skills:
+            if isinstance(turn, Prompt) and isinstance(turn.content, str):
                 role = "user"
             elif isinstance(turn, Answer):
                 role = "assistant"
@@ -169,10 +169,10 @@ class AcmeHarnessFactory(HarnessFactory):
     name = "acme"
 
     @classmethod
-    def validate(cls, builder) -> None:
+    def canCfgBuilderWorks(cls, builder) -> None:
         if builder.env.mode() != "host" or builder.harness.options():
             raise ValueError("Acme requires host mode and no product options")
-        if builder.provider.providers() or builder.provider.model() is not None:
+        if builder.provider.provider() or builder.provider.model() is not None:
             raise ValueError("Acme manages its own model")
 
     @classmethod
@@ -180,7 +180,7 @@ class AcmeHarnessFactory(HarnessFactory):
         pass  # Acme 没有需要补齐或导入的选项
 
     @classmethod
-    def createHarness(cls, config):
+    def getHarness(cls, config):
         return AcmeHarness(config, AcmeSerializer())
 ```
 

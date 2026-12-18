@@ -28,9 +28,10 @@
 两个入口接受相同的 `prompt`：
 
 - 纯字符串 `"检查测试失败原因"`
-- 二元组 `(content, files)`，附带本轮要读的文件路径
-- 三元组 `(content, files, skills)`，再指定本轮要引用的技能名
+- 有序列表 `[Path("report.pdf"), "核对报告", {"review"}]`，按位置提供文件、指令和已登记的技能集合
 - 显式构造的 `Prompt(...)` 对象
+
+图片和 PDF 要用 `Path`，字符串只表示正文。Native 支持交错图文；OpenCode 当前轮请把附件放在文字前。模型明确拒绝时，`result.status` 为 `UNSUPPORTED_IMAGE` 或 `UNSUPPORTED_PDF`，两者的 `base()` 都是 `UNSUPPORTED`。
 
 ### 同步运行：只在最后看结论
 

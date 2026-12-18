@@ -25,7 +25,7 @@
 - **上下文管理器**
   - `__enter__() -> Agent` / `__exit__(...) -> Literal[False]`
     已关闭或正在关闭时再次进入 `with` 会抛出 `RuntimeError`；退出时保证执行 `close()` 且不吞异常。
-- **执行入口**（`prompt` 均接受 `Prompt`、字符串或 `(content, files[, skills])` 元组）
+- **执行入口**（`prompt` 均接受 `Prompt`、字符串或 `list[str | Path | set[str]]`）
   - `run(context: AgentContext, prompt) -> AgentResult`：调用 `arun` 后用 `join()` 等待。等待被 Ctrl+C 中断时，只取消自己启动且尚未结束的那一轮，等收尾后重抛 `KeyboardInterrupt`。
   - `arun(context: AgentContext, prompt) -> AgentResult`：异步运行（async run）。启动后台工作后直接返回本轮的 `AgentResult`，调用方可以边工作边观察结果。
   - **交付边界**：非阻塞独占 Agent 和 `context.lock`，重叠执行抛出 `RuntimeError`。校验上下文、Prompt 和 ID 后临时提供本轮输入。没有有效主会话输出时移除临时输入；一旦有输出，即使失败或取消也保留本轮输入和可信前缀。发布主终态前释放占用。
@@ -36,7 +36,7 @@
     独占上下文，按执行时的技能和投影规则计量，不追加记录。合法历史无法投影或无法准确统计时返回 `None`；非法输入仍报错。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
   - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
-  - `close() -> None`：运行中调用抛出 `RuntimeError`。先完成工具服务回收，再关闭 Harness、Execution，删除独占 Socket 目录并关闭 AgentConfig。失败保留待回收的资源以便重试；成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。
+  - `close() -> None`：运行中调用抛出 `RuntimeError`。先完成工具服务回收，再关闭 Harness、Execution，由 AgentConfig 关闭环境并回收独占 Socket 目录。失败保留待回收的资源以便重试；成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。
 
 ### 为什么这样设计
 
@@ -66,7 +66,7 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer
 ctx = AgentContext()
 builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 with Agent(builder) as agent:
-    result = agent.arun(ctx, ("根据项目说明列出示例入口", ["README.md"]))
+    result = agent.arun(ctx, [Path("README.md"), "根据项目说明列出示例入口"])
     for event in result.getEventIter():
         if event.session_id is None and isinstance(event.turn, Answer):
             print("回复:", event.turn.content)
@@ -157,6 +157,8 @@ else:
 | `CANCELLED_INTERRUPT` | `201` | 工作线程收到 `KeyboardInterrupt` 或产品确认因中断退出 |
 | `TIMEOUT` | `300` | 有界操作由期限触发中止 |
 | `UNSUPPORTED` | `400` | 产品无法无损表达输入或执行所需能力 |
+| `UNSUPPORTED_IMAGE` | `401` | 产品或模型明确拒绝图片输入，归入 `UNSUPPORTED` |
+| `UNSUPPORTED_PDF` | `402` | 产品或模型明确拒绝 PDF 输入，归入 `UNSUPPORTED` |
 | `REJECTED` | `500` | 权限拒绝 |
 
 `base() -> Status` 返回所属大类，没有上级时返回自身。例如 `Status.FAILED_USAGE.base() is Status.FAILED`。`102`、`103` 和 `201` 只用于会话。

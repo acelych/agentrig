@@ -3,7 +3,7 @@
 本节介绍 `agentrig/utils/context.py` 中的上下文与轮次类型，以及 `agentrig/utils/misc.py` 中的公共 `Status`；这些类型从根包 `agentrig` 导出：
 
 - **上下文与工具声明**：`AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`
-- **轮次基类与核心内容**：`TurnContext`、`Prompt`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`
+- **轮次基类与核心内容**：`TurnContext`、`Prompt`、`File`、`FileType`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`
 - **工具调用基类与状态**：`ToolCall`、公共 [`Status`](03-runtime.md#3-status)
 - **标准工具调用与自定义兜底**：`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall`
 
@@ -212,10 +212,10 @@ def renderTurn(turn: TurnContext) -> None:
 
 #### 契约
 
-- **构造方法**：`Prompt(content: str, files: Sequence[str | Path] | None = None, skills: list[str] | None = None, *, id: str | None = None)`。
-- **属性**：`content: str`、`files: list[Path]`、`skills: list[str]`。
+- **构造方法**：`Prompt(content: str | list[str | Path | File | set[str]], *, id: str | None = None)`。
+- **属性**：`content: str | list[str | File | set[str]]`。列表保序，集合内按技能名稳定展开。
 - **方法**
-  - `fromInput(value: Prompt | str | tuple) -> Prompt`（静态方法）：将字符串、`(content, files)`、`(content, files, skills)` 或 `Prompt` 实例统一规范化为校验通过的 `Prompt`。
+  - `fromInput(value: Prompt | str | list[str | Path | set[str]]) -> Prompt`（静态方法）：规范化输入。旧元组和分列式存档须由应用迁移。
   - `validate()`、`toJson()`、`fromJson(value)`。
 
 #### 为什么这样设计
@@ -228,12 +228,12 @@ def renderTurn(turn: TurnContext) -> None:
 from pathlib import Path
 from agentrig import Prompt
 
-p = Prompt("核对接口变更", files=[Path("docs/AGENT.md")], skills=["api-review"])
+p = Prompt([Path("docs/AGENT.md"), "核对接口变更", {"api-review"}])
 ```
 
 #### 使用约定
 
-附件以路径记录，正文由 Serializer 在产品投影阶段读取。
+`File(path: Path)` 在构造时按进程当前目录解析绝对路径并检查普通文件。`path` 保存绝对路径，`type` 按后缀初判为 `FileType.UNKNOWN`、`TEXT`、`IMAGE` 或 `PDF`。`File` 和 `FileType` 均从包根导出。存档中的文件项仅含类型标记和绝对路径，加载时检查文件仍存在。发送时按当前字节判断格式。需要重现旧版本时，应用负责保留对应文件。
 
 ---
 
@@ -330,7 +330,7 @@ answers = [t.content for t in ctx.turns if isinstance(t, Answer)]
 #### 11. `ReadToolCall`
 - **JSON type**：`"read"`
 - **签名**：`ReadToolCall(call_id, status, path, content, truncated, offset=None, limit=None, error=None, *, id=None)`
-- **专属字段**：`path: Path`、`content: str`、`truncated: bool`（严格 `bool`）、`offset: int | None`（若提供须为非负整数 `>= 0`）、`limit: int | None`（若提供须为非负整数 `>= 0`）。
+- **专属字段**：`path: Path`、`content: str | list[str | File]`、`truncated: bool`、`offset: int | None`、`limit: int | None`。范围参数须为非负整数。工具读取的图片、PDF 保留在原调用的回执中，不追加用户输入。
 - **设计目的**：完整记录一次读文件的路径、行范围与截断状态，回放时能清楚看到模型实际读了哪一段。
 
 #### 12. `WriteToolCall`

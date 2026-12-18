@@ -20,7 +20,7 @@
 - **公开字段**
   - `env: EnvConfigBuilder`：工作区、路径白名单、环境变量与隔离模式子构建器。
   - `harness: HarnessConfigBuilder`：执行产品与选项子构建器。
-  - `provider: ProviderConfigBuilder`：上游供应商目录与选中模型子构建器。
+  - `provider: ProviderConfigBuilder`：所选供应商与模型的子构建器。
   - `clits: CliToolConfigBuilder`：本进程内的工具类型与初始化参数，见[工具声明](#5-clitoolconfigbuilder)。
 - **实例方法**
   - `validate() -> None`  
@@ -28,16 +28,16 @@
     1. 检查 `harness.name` 非空、`harness.options` 为合法 JSON 对象，并通过 `harness.resolveFactory()` 在 `agentrig.harness.__all__` 中按 `Factory.name` 匹配唯一 `HarnessFactory`；
     2. 检查 `EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 保持父子路径关系；
     3. 检查 `env` 与 `provider` 的静态输入格式合法性；
-    4. 调用匹配工厂的 `Factory.validate(self)` 校验供应商、模型兼容度、产品选项与运行环境。
+    4. 在构建事务中调用匹配工厂的 `Factory.canCfgBuilderWorks(self)` 校验供应商、模型兼容度、产品选项、网络与运行环境。
   - `build() -> AgentConfig`  
-    先调用 `validate()`。在 `"sandbox"` 模式下向 `Factory.getRequiredPaths(env_vals, home_cache)` 请求产品依赖路径，检查权限和所有权冲突，在 `home_cache` 下预创建全部 `owned=True` 的非符号链接独占目录，冻结当前 `HOME` 三个常量与生效运行态进 `EnvConfig`，解析选定 `ProviderConfig(spec, model)`，克隆当前蓝图快照挂入 `AgentConfig.builder`，最终返回 `AgentConfig`。中途任意一步失败时，已创建的独占目录会立即回滚删除。
+    按顺序调用 `harness.build()`、`provider.build()`、`env.build()`，各自完成一次局部校验。根构建器在三份候选配置返回后综合校验，成功才组装 `AgentConfig` 并克隆蓝图。综合校验或总装失败时关闭候选环境。调用方无需先调用 `validate()`。
   - `save(path: str | Path) -> None`  
     将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。与 `writeHomeConfig()` 一样，保存不读取、校验或修改 `clits`。
-  - `writeHomeConfig() -> None`
-    将当前 Builder 的 provider 与默认 Harness／模型／选项原子写入 `EnvConfigBuilder.HOME / "config.json"`；配置脚本复用此入口，不自行拼装 HOME 配置。
+  - `writeHomeConfig(*, providers: Sequence[ProviderSpec] | None = None) -> None`
+    保存全局默认配置。省略列表时按名称合并当前供应商，传列表则整体替换。名称重复、当前供应商与列表不符或产品原生模型会被同名外部项重新绑定时拒绝写入。独立 `save()` 文件只保存一个供应商对象或 null；`load()` 兼读旧空数组和单项数组，多项须先选定一家。
 - **类方法**
   - `readHomeConfig() -> AgentConfigBuilder`
-    读取并校验 `EnvConfigBuilder.HOME / "config.json"`，先确定 Harness 并调用 `harness.default()`，再按顶层键应用 `default_options`，设置 `provider_config`，最后处理 `default_model`。`default_options` 省略、为 `{}` 或 `null` 时不覆盖；同名顶层键的值整体替换，不递归合并。省略 `default_model` 保留产品默认模型，显式 `null` 清空选中模型。
+    读取并校验 `EnvConfigBuilder.HOME / "config.json"`，先确定 Harness 并调用 `harness.default()`，再按顶层键应用 `default_options`，处理 `default_model`，再按最终模型的供应商名匹配全局库中的供应商。`default_options` 省略、为 `{}` 或 `null` 时不覆盖；同名顶层键的值整体替换，不递归合并。省略 `default_model` 保留产品默认模型，显式 `null` 清空选中模型。
   - `default() -> AgentConfigBuilder`  
     无参数。委托 `readHomeConfig()` 完成产品默认导入和全局配置装配，不创建或回写全局文件。全局文件缺失或格式非法时直接报错；产品导入可按其契约发出告警，host 模式下可执行有界的原生 CLI 探测。
   - `getProviderList() -> list[ProviderSpec]`  
@@ -84,7 +84,7 @@ with Agent(review_builder) as agent:
 
 ### 契约
 
-`EnvConfigBuilder` 同时承担进程级数据根目录定义与单个蓝图的环境配置。
+`EnvConfigBuilder` 同时承担进程级数据根目录定义与单个蓝图的环境配置。`validate()` 检查 HOME 系列目录的关系。无参 `build() -> EnvConfig` 从所属蓝图取得工具和产品声明，合并路径授权并准备工作区、产品目录和客户端环境。独立调用时由调用方在 `finally` 中执行 `env.close()`。
 
 - **类常量**
   - `HOME: Path`：全局数据根目录，初始值 `Path.home() / ".agents" / "agentrig"`。
@@ -142,19 +142,19 @@ builder = (
 
 ### 契约
 
-`ProviderConfigBuilder` 管理蓝图中的上游供应商目录与选中模型，并提供两个不依赖 `Agent` 实例的静态探测方法。
+`ProviderConfigBuilder` 管理蓝图选中的单个外部供应商和模型。`builder.provider.validate()` 检查外部供应商是否有对应模型，名称和协议是否相符。`builder.provider.build() -> ProviderConfig` 校验后返回本次选择。两者都不访问网关。
 
 - **公开字段**
   - `root: AgentConfigBuilder`：所属根构建器。
 - **实例方法**
-  - `providers(value: Mapping[str, ProviderSpec] | Sequence[ProviderSpec] = _UNSET) -> dict[str, ProviderSpec] | AgentConfigBuilder`
-    不传参时返回 `{name: ProviderSpec}` 字典副本；传参时校验名称与重复性后整体替换，返回 `root`（传空字典 `{}` 或空序列 `[]` 清空，传 `None` 抛出 `ValueError`）。
+  - `provider(value: ProviderSpec | None = _UNSET) -> ProviderSpec | None | AgentConfigBuilder`
+    无参读取，传 `ProviderSpec` 替换，传 `None` 清空。写入返回 `root`。
   - `model(value: ModelSpec | None = _UNSET) -> ModelSpec | None | AgentConfigBuilder`  
     不传参时返回当前 `ModelSpec | None`；传参时校验类型并写入，返回 `root`。
 - **静态方法**
   - `getProvidedModelList(spec: ProviderSpec, try_efforts: bool = False) -> tuple[ModelSpec, ...]`  
     向 `spec.gateway` 发起有界 HTTP `GET /models` 请求，返回规范化后的 `tuple[ModelSpec, ...]`。默认 `try_efforts=False` 只填 `(provider, api_format, name)`。传入 `try_efforts=True` 时，为每个模型额外发送一次带无效推理档位的请求。若网关在 `400`/`422` 响应中列出支持值，则解析填入 `efforts`，否则保持 `efforts=()`。网关可能忽略该参数，是否推理和计费由网关决定。该方法不修改构建器。
-  - `verified(spec: ProviderSpec, model: ModelSpec | None = None) -> bool`  
+  - `validate(spec: ProviderSpec, model: ModelSpec | None = None) -> bool`
     探测 `spec` 对应的网关与凭据是否可达；传入 `model` 时一并确认该模型存在于远端 `/models` 列表（仅核对身份，不验证推理能力）。目标网关可达但指定模型不存在时返回 `False`；参数非法、网络故障、鉴权失败或返回非法 JSON 时抛出对应异常（`TypeError` / `ValueError` / `RuntimeError`）。
 
 ### 为什么这样设计
@@ -173,10 +173,10 @@ spec = ProviderSpec(
     api_key="sk-...",
 )
 models = ProviderConfigBuilder.getProvidedModelList(spec)
-if models and ProviderConfigBuilder.verified(spec, models[0]):
+if models and ProviderConfigBuilder.validate(spec, models[0]):
     builder = (
         AgentConfigBuilder()
-        .provider.providers([spec])
+        .provider.provider(spec)
         .provider.model(models[0])
         .harness.name("native")
     )
@@ -195,7 +195,7 @@ if models and ProviderConfigBuilder.verified(spec, models[0]):
 
 ### 契约
 
-`HarnessConfigBuilder` 负责选择执行产品、写入产品专属 JSON 选项，以及从本机产品导入默认配置。
+`HarnessConfigBuilder` 负责选择执行产品、写入产品专属 JSON 选项，以及从本机产品导入默认配置。`validate()` 核对工厂可解析且选项为合法 JSON，`build() -> HarnessConfig` 校验后返回名称和冻结选项。产品与模型的兼容性由根构建器在综合校验时判断。
 
 - **公开字段**
   - `root: AgentConfigBuilder`：所属根构建器。

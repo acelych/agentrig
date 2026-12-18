@@ -162,7 +162,7 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext, Answer, Status
 builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 ctx = AgentContext()
 with Agent(builder) as agent:
-    result = agent.run(ctx, ("怎样让两个 Agent 从同一次讨论出发？", ["README.md"]))
+    result = agent.run(ctx, [Path("README.md"), "怎样让两个 Agent 从同一次讨论出发？"])
 
 if result.status is not Status.SUCCEEDED:
     raise RuntimeError(result.status.name)
@@ -171,7 +171,7 @@ for turn in result.getTurns():
         print(turn.content)
 ```
 
-`AgentConfigBuilder.default()` 读取全局配置 `~/.agents/agentrig/config.json`。`workspace()` 指定工作目录，示例中的 `["README.md"]` 指定随提示交给模型的文件。接下来可以试试[配置命令权限和工作区](docs/guide/01-configuration.md)。
+`AgentConfigBuilder.default()` 读取全局配置 `~/.agents/agentrig/config.json`。`workspace()` 指定工作目录，示例中的 `Path("README.md")` 指定随提示交给模型的文件。接下来可以试试[配置命令权限和工作区](docs/guide/01-configuration.md)。
 
 ### 选择执行后端
 

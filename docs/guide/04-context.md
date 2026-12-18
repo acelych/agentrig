@@ -14,8 +14,8 @@
 | --- | --- | --- | --- |
 | 基础指导与能力说明 | `ctx.persist.system`、`tools`、`skills` | 整个会话持续生效 | 角色要求、工具声明、技能索引 `name -> (说明, 正文或路径)` |
 | 追加指导与项目背景 | `ctx.persist.instructions` | 整个会话持续生效 | 项目约定、文档路径和阅读提示，按给定顺序排列 |
-| 单轮输入 | `Prompt(content, files, skills)` | 在本轮指定，保留后成为历史 | 本轮任务指令、源码或日志、要启用的技能名 |
-| 对话历史 | `ctx.turns` | 随多轮交互不断累积 | 每一轮的 `Prompt`、`Reasoning`、`Answer` 与各类 `ToolCall` |
+| 单轮输入 | `Prompt(content)` | 在本轮指定，保留后成为历史 | 按顺序排列的文字、文件和技能集合 |
+| 对话历史 | `ctx.turns` | 随多轮交互不断累积 | 每一轮的 `Prompt`、`File`、`FileType`、`Reasoning`、`Answer` 与各类 `ToolCall` |
 
 假设你在项目根目录运行下面的脚本，提到的文件都已存在：
 
@@ -39,17 +39,17 @@ ctx.persist.instructions = [
 
 # 3. 发起单轮请求：按需附带临时日志并启用已登记的技能
 with Agent(builder) as agent:
-    r1 = agent.run(ctx, ("排查 14:00 的 502 波动", [Path("./logs/1400.log")], ["triage"]))
+    r1 = agent.run(ctx, [Path("./logs/1400.log"), "排查 14:00 的 502 波动", {"triage"}])
     if r1.status is not Status.SUCCEEDED:
         raise RuntimeError(r1.status.name)
-    r2 = agent.run(ctx, Prompt("结合连接池配置给出最小修复方案", files=[Path("./src/pool.py")]))
+    r2 = agent.run(ctx, Prompt([Path("./src/pool.py"), "结合连接池配置给出最小修复方案"]))
     usage = agent.tokenUsage(ctx)
 ```
 
 有三个细节值得记一下：
 
-- **相对路径延迟解析**：在 `instructions` 和技能来源中，`"./docs/ARCHITECTURE.md"` 是一句正文，`Path("./docs/ARCHITECTURE.md")` 才指向文件。相对路径到投影时按 `cfg.env.workspace` 解析。`Prompt.files` 则专门放路径。
-- **技能引用必须先登记**：`Prompt.skills` 里的名称要在 `ctx.persist.skills` 中存在。指定 `triage` 表达你想用哪个清单；想知道模型是否真的调用了技能工具，要查 `SkillToolCall`。随后读取了哪份参考资料、执行了哪条脚本，各有自己的记录。
+- **路径的基准**：`instructions` 和技能来源中的相对路径按工作区解析。`Prompt` 中的 `Path` 在构造时立即按进程当前目录转为绝对路径。若要引用工作区文件，传入 `agent.cfg.env.workspace / "logs/1400.log"`。原文件由应用保管，重放读取当前内容。
+- **技能引用必须先登记**：集合里的名称要在 `ctx.persist.skills` 中存在。指定 `triage` 表达你想用哪个清单；想知道模型是否真的调用了技能工具，要查 `SkillToolCall`。随后读取了哪份参考资料、执行了哪条脚本，各有自己的记录。
 - **历史列表可以直接编辑**：`ctx.turns` 就是普通的 Python `list`。你可以直接切片、过滤或删掉过长的旧输出；下一次执行或存盘前会自动重新校验完整性。
 
 ---

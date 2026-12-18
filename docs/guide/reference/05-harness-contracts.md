@@ -2,7 +2,7 @@
 
 本节涵盖产品适配层的全部 14 个类，分成三组：
 
-- **通用扩展契约**：`RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`（导出于 `agentrig.harness`）
+- **通用扩展契约**：`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`（导出于 `agentrig.harness`）
 - **内置 Native 产品**：`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`（位于 `agentrig.harness.native`）
 - **内置 OpenCode 产品**：`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext`（位于 `agentrig.harness.entry.opencode`）
 
@@ -10,38 +10,11 @@
 
 ## 一、通用扩展契约
 
-### 1. `RequiredPath`
+### 1. 沙箱路径声明
 
-**入口**：`from agentrig.harness import RequiredPath`（定义于 `agentrig/harness/base.py`）
+工厂只声明路径。已有文件或目录按 `(Path, bool)` 声明，布尔值只决定能否写入。例如外部数据库所在目录可以授权写入，关闭时仍由调用方保管。POSIX 依赖一律只读。需要创建并在关闭时递归清理的产品目录，单独由 `getOwnedPaths()` 返回，不在已有路径中重复声明。
 
-#### 契约
-
-不可变数据类（`@dataclass(frozen=True)`），供 `HarnessFactory.getRequiredPaths()` 向 `AgentConfigBuilder.build()` 声明沙箱路径需求与资源归属。
-
-- **字段**
-  - `path: Path`：目标路径，自动将非空字符串转为 `Path`。
-  - `writable: bool = False`：沙箱内是否可写（严格 `bool`）。
-  - `owned: bool = False`：是否由本次构建的 `AgentConfig` 预创建、独占拥有并在关闭时删除（严格 `bool`）。
-- **构造校验**：`owned=True` 时，必须同时满足 `writable=True`、`path.is_absolute()` 且路径组件中不含 `".."`。
-
-#### 为什么这样设计
-
-外部 CLI 在沙箱里既需要只读的系统依赖（动态库、CA 证书、可执行文件），也需要独占的可写缓存目录。`RequiredPath` 用三个字段把权限和生命周期归属一次表达清楚，方便 `AgentConfigBuilder.build()` 统一预建和回滚，退出时由 `EnvConfig` 统一删除。
-
-#### 用法
-
-```python
-from pathlib import Path
-from agentrig.harness import RequiredPath
-
-ro_bin = RequiredPath(Path("/usr/bin/my-agent"), writable=False, owned=False)
-owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owned=True)
-```
-
-#### 使用约定
-
-- `owned=True` 要求路径可写。
-- 目录创建与回收分别由 `build()` 和 `AgentConfig.close()` 管理。
+`build()` 拒绝权限或归属冲突，并检查专属目录位于 `home_cache` 下、尚不存在且不经过符号链接。创建失败逆序回滚；成功后由 `EnvConfig` 回收。
 
 ---
 
@@ -55,16 +28,17 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 - **类属性**：`name: str = ""`，产品唯一标识名。
 - **必须实现的类方法**
-  - `validate(cls, builder: AgentConfigBuilder) -> None`：校验产品所需的选项、供应商、模型兼容度与运行环境；不符合时直接报错，且错误信息只列字段名不泄露密钥值。
+  - `canCfgBuilderWorks(cls, builder: AgentConfigBuilder) -> None`：在构建事务中检查产品所需选项、供应商、模型兼容度、网络连接与运行环境；不符合时直接报错，且错误信息只列字段名不泄露密钥值。
   - `setCfgBuilderOptions(cls, cfg_builder: AgentConfigBuilder, default: bool = False) -> None`：直接配置原 Builder。`False` 只补齐缺失的非交互选项，不读取本机配置；`True` 还导入本机配置。工厂先读取并校验，再写入选项、供应商和模型。不得修改环境或 CLI 工具声明。
-  - `createHarness(cls, config: AgentConfig) -> Harness`：根据已冻结的 `AgentConfig` 创建对应的 `Harness`。
+  - `getHarness(cls, config: AgentConfig) -> Harness`：根据已冻结的 `AgentConfig` 创建对应的 `Harness`。
 - **可选覆写的类方法**
   - `getProvidedModelList(cls) -> tuple[ModelSpec, ...]`：默认返回 `()`。
   - `getHarnessOptions(cls) -> Mapping[str, object] | None`：默认返回 `None`。
-  - `canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool`：核验当前 Builder 选项是否已实际授予命令执行能力。`builder.clits` 非空时，`Agent(builder)` 在创建工具前检查此权限。默认返回 `False`。
-  - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[RequiredPath, ...]`：仅在 `"sandbox"` 模式下由 `build()` 调用，默认返回 `()`。
+  - `canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool`：检查产品是否允许执行命令。声明了工具时，根构建器在综合校验阶段检查此权限，拒绝时关闭候选环境，不启动工具。默认返回 `False`。
+  - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[tuple[Path, bool], ...]`：沙箱已有路径和写权限，默认返回 `()`。
+  - `getOwnedPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[Path, ...]`：沙箱专属目录，隐含可写，默认返回 `()`。
 - **内置共享工具类方法**
-  - `getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]`：为外部二进制自动收集只读依赖路径，包括目标可执行文件及其真实路径、multiarch 共享库目录、ELF 动态链接器、默认 SSL/TLS CA 证书及 DNS 配置文件（`/etc/resolv.conf`、`/etc/hosts`、`/etc/nsswitch.conf`、`/etc/gai.conf`），自动过滤 `/`、`/proc`、`/dev` 与 `Path.home()`。
+  - `getPosixRuntimePaths(cls, executable: Path) -> tuple[Path, ...]`：为外部二进制自动收集只读依赖路径，包括目标可执行文件及其真实路径、multiarch 共享库目录、ELF 动态链接器、默认 SSL/TLS CA 证书及 DNS 配置文件（`/etc/resolv.conf`、`/etc/hosts`、`/etc/nsswitch.conf`、`/etc/gai.conf`），自动过滤 `/`、`/proc`、`/dev` 与 `Path.home()`。
 
 #### 为什么这样设计
 
@@ -120,7 +94,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。Serializer 在宿主侧代表调用方读取显式写入 `AgentContext` 的材料，不受沙箱子进程白名单限制。
   - `deserialize(actx, hctx)`：调用方提供合法的目标上下文。只检查并合入新片段，按需核对它与已有记录的身份、顺序和引用关系，不重新验证整段历史，也不探测消费进度。
   - `tokenUsage(context: HarnessContext, unit: str) -> int | None`（抽象）：基于已投影的原生上下文计算指定单位的用量；无法准确计算时返回 `None`。
-  - `_readFile(path: Path, workspace: Path) -> str`（受保护静态方法）：按 `workspace` 解释相对路径，校验为普通文件并以 UTF-8 读取正文，缺失或不可读直接报 `ValueError`。
+  - `_readFile(path: Path, workspace: Path) -> str`（受保护静态方法）：按 `workspace` 解释相对路径，按内容识别媒体并返回 data URL，文本返回 UTF-8 正文。
   - `_resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]`（受保护静态方法）：默认处理 `persist.skills` 全部声明，提供 `names` 时只处理已登记的指定技能。内联正文使用 `content`，路径使用 `path`，后者必须指向存在的文件或目录。
 
 #### 为什么这样设计
@@ -143,7 +117,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 
 - **`name`**：`"native"`。
 - **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择无需补项。`default=True` 时将 `harness.options` 设为 `{"requestTimeout": 60, "allowedTools": []}`，保留已有供应商和模型。
-- **`validate(builder)`**
+- **`canCfgBuilderWorks(builder)`**
   - 要求已选定 `model` 且所属 `provider` 存在；
   - `provider.api_format` 与 `model.api_format` 必须均为 `ApiFormat.OPENAI_COMPATIBLE`；
   - 若设置了 `model.effort`，要求非纯空白字符串（运行时将透传为请求体里的 `reasoning_effort` 字段）；
@@ -153,7 +127,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **`getHarnessOptions()`**：返回 `{"allowedTools": ["run_command"]}`。
 - **`canExecuteCommands(builder)`**：检查 `builder.harness.options().get("allowedTools", ())` 中是否包含 `"run_command"`。
 - **`getRequiredPaths(env_vals, home_cache)`**：组合 `getPosixRuntimePaths(sys.executable)` 与当前 Python 标准库、库目录及 `transport.py` 的只读路径；不请求任何可写或 `owned` 目录。
-- **`createHarness(config)`**：返回 `NativeHarness(config, NativeSerializer())`。
+- **`getHarness(config)`**：返回 `NativeHarness(config, NativeSerializer())`。
 
 ### 8. `NativeHarness`
 
@@ -212,16 +186,16 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
   - `npmOffline: bool`：默认 `True`，npm 仅使用本地可用的依赖。需要在线安装依赖时可设置 `builder.harness.options({"npmOffline": False})`。该设置不控制模型联网或 OpenCode 版本更新；
    - `permissions: "allow" | "deny" | Mapping[str, ...]`：未导入默认且未配置时拒绝。直接传入 `"ask"` 校验失败。保持规则顺序，缺少 `*` 时前置拒绝兜底。`--auto` 处理主会话及新子会话，强制禁用 `question`。旧 `session_id` 的跨运行复用不保证重新应用权限或自动应答。
 - **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择只补齐 `npmOffline`。`default=True` 时依据宿主机 `os.environ` 定位 `XDG_CONFIG_HOME/opencode`（未设置时使用 `HOME/.config/opencode`），依次合并 `config.json`、`opencode.json` 和 `opencode.jsonc`，最后应用显式 `OPENCODE_CONFIG` 文件；支持 JSONC 注释与尾逗号，不消费 `cfg_builder.env.env_vals()`。将 `"ask"` 转为 `"allow"`，保留显式拒绝，没有权限声明时采用允许默认值；强制禁用 `question`。匹配本机模型后清空供应商表，写入模型和选项；`sandbox` 模式下跳过外部 `opencode` 探测。
-- **`validate(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射；当显式配置了 `providers` 时，要求选定 `model.effort` 属于 OpenCode overlay 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），未配置 `providers` 时由 OpenCode 按原生目录结合 `--variant` 解析。
+- **`canCfgBuilderWorks(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射、网络连接及运行环境；显式配置外部供应商时，要求选定的 `model.effort` 属于 OpenCode 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），使用原生模型时由 OpenCode 按原生目录结合 `--variant` 解析。
 - **`canExecuteCommands(builder)`**：按 `resolvePermissions(options.get("permissions", "deny"), default_deny=True)` 解析后核验是否放行 `bash` 命令执行（默认 `"deny"` 时返回 `False`）。
-- **`getRequiredPaths(env_vals, home_cache)`**：除 `getPosixRuntimePaths(executable)` 外，还声明 `home_cache / "opencode" / "agent-<uuid>"` 独占可写子目录，用于存放本实例每轮独立的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。指定 `OPENCODE_CONFIG` 时只读授权文件及其解析路径。指定非 `:memory:` 的 `OPENCODE_DB` 时，数据库父目录须已存在、路径不经过符号链接且只含该数据库及其配套文件，整个父目录会以可写方式授权。
-- **`createHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
+- **`getRequiredPaths(env_vals, home_cache)`**：声明已有路径；`getOwnedPaths(env_vals, home_cache)` 单独声明 `home_cache / "opencode" / "agent-<uuid>"` 独占可写子目录，用于存放本实例每轮独立的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。指定 `OPENCODE_CONFIG` 时只读授权文件及其解析路径。指定非 `:memory:` 的 `OPENCODE_DB` 时，数据库父目录须已存在、路径不经过符号链接且只含该数据库及其配套文件，整个父目录会以可写方式授权。
+- **`getHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
 
 ### 12. `OpenCodeHarness`
 
 **定义位置**：`agentrig/harness/entry/opencode/runtime.py`（继承 `Harness`）
 
-- **`run(execution, hctx, emit)`** 按三步驱动外部 CLI：
+- **`run(execution, hctx, emit)`** 使用构建时已核验的权限和专属目录，仍需检查目录是否被替换、CLI 版本和模型实际能力。按三步驱动外部 CLI：
   1. **准备隔离运行目录并导入会话**：在当前 Agent 的缓存目录内创建临时 `run-*` 子目录，生成配置 overlay（含供应商、模型与权限）和导出格式会话文件，通过 `execution.execute(["opencode", "import", ...])` 导入；
   2. **执行与观测缓存**：执行 `opencode run --format json --auto ...`，通过 stdin 传入消息，在 `on_stdout` 中将事件交给 `readEvent(line)` 缓存；NDJSON 无法可靠区分回答、压缩摘要和内部用户消息，因此此时不交付 turn。
   3. **导出核对与终态裁定**：运行结束或取消收尾时调用有界 `export`，核对导入消息和已观测 part，再分类交付普通输出与 `Compaction`。坏记录之前可验证的前缀保留；真实失败优先于不支持，取消后收尾不重启模型会话。临时目录在 `finally` 清理。
@@ -245,7 +219,7 @@ owned_cache = RequiredPath(home_cache / "my-agent" / run_id, writable=True, owne
 - **构造方法**：`OpenCodeContext(document, message, system, workspace, *, prompt_id=None, message_turn_ids=None)`。
 - **属性**
   - `document: dict`：当前会话文档（含 `info` 与 `messages`）；
-  - `message: str`：本轮发给 `opencode run` 的用户消息；
+  - `message: str | list[Mapping] | None`：本轮纯文本或前置附件与后续文字。附件按序用 `-f` 传原路径；无法保序时返回 `UNSUPPORTED`；
   - `system: str`：整理后的系统提示词；
   - `workspace: Path`：工作区路径；
   - `session_id: str`：会话 ID；

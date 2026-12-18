@@ -24,7 +24,7 @@ builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 context = AgentContext()
 
 with Agent(builder) as agent:
-    result = agent.run(context, ("根据项目说明，列出运行第一个示例的步骤。", ["README.md"]))
+    result = agent.run(context, [Path("README.md"), "根据项目说明，列出运行第一个示例的步骤。"])
 
 if result.status is Status.SUCCEEDED:
     for turn in result.getTurns():
@@ -34,7 +34,7 @@ else:
     print("会话未完成：", result.status.name)
 ```
 
-`Path.cwd()` 把项目根目录设为工作区，`["README.md"]` 指定要交给模型的文件。只设置工作区不会自动把文件发给模型；省略工作区则会得到一个新的临时目录。
+`Path.cwd()` 把项目根目录设为工作区，`Path("README.md")` 指定要交给模型的文件。只设置工作区不会自动把文件发给模型；省略工作区则会得到一个新的临时目录。
 
 留意 `print` 的缩进：退出 `with` 后，仍然可以读结果。这里有四个常用对象：
 
@@ -96,7 +96,7 @@ python -m pytest -q tests/clits/test_clitool_e2e.py
 | [02. 配置值与模型规格](reference/02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` |
 | [03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md) | `Agent`、`AgentResult`、`AgentEvent`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` |
 | [04. 上下文与轮次模型](reference/04-context-turns.md) | `AgentContext`、工具声明、常驻材料、交互及工具记录 |
-| [05. Harness 扩展契约与内置产品](reference/05-harness-contracts.md) | `RequiredPath`、`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`，以及 Native 与 OpenCode 两套产品 |
+| [05. Harness 扩展契约与内置产品](reference/05-harness-contracts.md) | `HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`，以及 Native 与 OpenCode 两套产品 |
 
 ---
 

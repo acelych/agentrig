@@ -189,7 +189,7 @@ item = {"file": "pool.py", "line": 3, "quote": "conn = pool.acquire()",
         "severity": "high", "summary": "借出后缺少归还路径"}
 inbox = Queue()
 spec = ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "unused")
-builder = AgentConfigBuilder().provider.providers([spec])
+builder = AgentConfigBuilder().provider.provider(spec)
 builder.provider.model(ModelSpec(spec.name, spec.api_format, "demo"))
 with builder.build() as cfg:
     tool = ReviewFinding(cfg, inbox, project="pool-review", snapshot=snapshot)

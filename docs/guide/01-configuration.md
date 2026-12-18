@@ -34,7 +34,7 @@ model = ModelSpec(provider.name, provider.api_format, "your-model")
 # 把它们写进配置
 builder = AgentConfigBuilder()
 builder.harness.name("native")
-builder.provider.providers([provider])
+builder.provider.provider(provider)
 builder.provider.model(model)
 
 builder.validate()
@@ -79,7 +79,7 @@ print(builder.env.mode())  # 现在是 sandbox
 | 子 Builder | 配置项 |
 | --- | --- |
 | `env` | `workspace`、`paths`、`env_vals`、`mode` |
-| `provider` | `providers`、`model` |
+| `provider` | `provider`、`model` |
 | `harness` | `name`、`options` |
 
 第四个入口 `builder.clits` 管理工具声明。用 `builder.clits.add()` 登记工具类型和业务参数，用 `builder.clits.tools()` 查看已登记的工具。完整示例见[自定义 CLI 工具](06-clitool.md)。
@@ -92,12 +92,12 @@ print(builder.env.mode())  # 现在是 sandbox
 builder = (
     AgentConfigBuilder()
     .harness.name("native")
-    .provider.providers([provider])
+    .provider.provider(provider)
     .provider.model(model)
 )
 ```
 
-这也解释了为什么要写两次 `.provider`：`providers([provider])` 返回的是整个构建器，下一步选择模型时，需要再进入一次 `provider`。读取配置项时，拿到的就是配置值，链式调用也就到此为止。
+这也解释了为什么要写两次 `.provider`：`provider(provider)` 返回的是整个构建器，下一步选择模型时，需要再进入一次 `provider`。读取配置项时，拿到的就是配置值，链式调用也就到此为止。
 
 ### 清空配置项
 
@@ -125,7 +125,7 @@ review.harness.options({"permissions": {"read": "allow"}})
 print(review.harness.options()["permissions"])  # 只剩 {'read': 'allow'}
 ```
 
-`options()` 按顶层键更新。`{}` 什么也不改，写入 `permissions` 则替换整张权限表。要关闭工具，OpenCode 显式写 `{"permissions": "deny"}`，Native 写 `{"allowedTools": []}`。相比之下，`env_vals()`、`paths()` 和 `providers()` 写入时会替换整组值。
+`options()` 按顶层键更新。`{}` 什么也不改，写入 `permissions` 则替换整张权限表。要关闭工具，OpenCode 显式写 `{"permissions": "deny"}`，Native 写 `{"allowedTools": []}`。相比之下，`env_vals()` 和 `paths()` 写入时会替换整组值。
 
 ---
 
@@ -150,7 +150,7 @@ from agentrig import Agent, AgentConfigBuilder, AgentContext
 
 builder = AgentConfigBuilder.default().env.workspace(Path.cwd())
 with Agent(builder) as agent:
-    result = agent.run(AgentContext(), ("从项目说明中找出示例入口", ["README.md"]))
+    result = agent.run(AgentContext(), [Path("README.md"), "从项目说明中找出示例入口"])
     print(result.status.name, len(result.getTurns()))
 ```
 
@@ -181,7 +181,7 @@ from agentrig import AgentConfigBuilder, ProviderConfigBuilder
 providers = {spec.name: spec for spec in AgentConfigBuilder.getProviderList()}
 spec = providers["corp-gateway"]
 
-if not ProviderConfigBuilder.verified(spec):
+if not ProviderConfigBuilder.validate(spec):
     raise RuntimeError("供应商网关不可达")
 
 remote_models = ProviderConfigBuilder.getProvidedModelList(spec)
@@ -191,14 +191,14 @@ if selected is None:
 
 builder = (
     AgentConfigBuilder()
-    .provider.providers([spec])
+    .provider.provider(spec)
     .provider.model(selected)
     .harness.name("native")
     .harness.options({"allowedTools": ["run_command"], "requestTimeout": 60})
 )
 ```
 
-上例假设 `corp-gateway` 是 OpenAI 兼容网关。`verified(spec, selected)` 可以核对模型是否在目录中，不能证明推理一定成功。只有确实需要发现推理档位时才传 `try_efforts=True`：它会向每个模型发送带无效档位的额外请求，网关若忽略该参数就可能计费。探测到 `"high" in selected.efforts` 时，可用 `selected.selectEffort("high")` 得到新规格。
+上例假设 `corp-gateway` 是 OpenAI 兼容网关。`validate(spec, selected)` 可以核对模型是否在目录中，不能证明推理一定成功。只有确实需要发现推理档位时才传 `try_efforts=True`：它会向每个模型发送带无效档位的额外请求，网关若忽略该参数就可能计费。探测到 `"high" in selected.efforts` 时，可用 `selected.selectEffort("high")` 得到新规格。
 
 如果你想知道的是本机 OpenCode 能选哪些模型，请看下一节。它的模型目录还可能包含本机配置的声明，与单个网关返回的列表不同。
 
@@ -224,12 +224,12 @@ custom_oc = (
     AgentConfigBuilder()
     .env.workspace("./repo")
     .harness.default("opencode")
-    .provider.providers([spec])
+    .provider.provider(spec)
     .provider.model(selected)
 )
 ```
 
-注意第二段代码里的书写顺序：`.provider.providers(...).provider.model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。AgentRig 不等待人类审批，因此 OpenCode 默认导入会将所有 `"ask"` 转为 `"allow"`，保留显式 `"deny"`，并禁用 `question` 工具；本机没有权限声明时采用允许默认值。`AgentConfigBuilder.default()` 自动完成产品导入后，再应用 AgentRig 保存的供应商和模型。
+注意第二段代码里的书写顺序：`.provider.provider(...).provider.model(...)` 必须放在 `.harness.default("opencode")` 之后。因为导入本机 OpenCode 默认配置时，为了避免残留旧的自定义网关，它会先清空 `provider` 再写入本机解析出的选项与模型。AgentRig 不等待人类审批，因此 OpenCode 默认导入会将所有 `"ask"` 转为 `"allow"`，保留显式 `"deny"`，并禁用 `question` 工具；本机没有权限声明时采用允许默认值。`AgentConfigBuilder.default()` 自动完成产品导入后，再应用 AgentRig 保存的供应商和模型。
 
 `harness.default(...)` 直接更新当前 Builder。想保留原配置，先用 `trial = AgentConfigBuilder(builder)` 派生，再在 `trial` 上导入。OpenCode 读取本机全局及显式指定的 JSON／JSONC 文件；`host` 模式下匹配默认模型时可能启动原生 CLI。无效权限会告警并回退为拒绝，默认模型无法匹配时会告警并保持未选中。
 

@@ -1,5 +1,6 @@
 """Exercise OpenCode's native permission evaluator with a loopback model."""
 
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -10,10 +11,10 @@ from threading import Thread
 
 import pytest
 
-from agentrig import Json
+from tests.harness.media import pdf as onePagePdf, png
 from agentrig import (
     Agent, AgentConfigBuilder, AgentContext, AgentEvent, Answer, ApiFormat, Compaction, CustomToolCall,
-    EnvConfigBuilder, ModelSpec, Prompt, ProviderSpec, Status, SubagentToolCall, ToolDesc,
+    EnvConfigBuilder, File, Json, ModelSpec, Prompt, ProviderSpec, ReadToolCall, Status, SubagentToolCall, ToolDesc,
 )
 
 
@@ -25,13 +26,16 @@ def localOpenCode(tmp_path, monkeypatch):
     if shutil.which("opencode") is None:
         pytest.skip("OpenCode 1.19.4 is required")
     for key in tuple(os.environ):
-        if key.startswith("OPENCODE_"):
+        if key not in {"PATH", "LANG", "LC_ALL", "TZ"}:
             monkeypatch.delenv(key)
     for key in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
         monkeypatch.setenv(key, str(tmp_path / key.lower()))
     monkeypatch.setenv("OPENCODE_DISABLE_MODELS_FETCH", "true")
     monkeypatch.setenv("OPENCODE_DISABLE_AUTOUPDATE", "true")
     monkeypatch.setenv("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+    config_home = tmp_path / "xdg_config_home" / "opencode"
+    config_home.mkdir(parents=True)
+    (config_home / "opencode.json").write_text('{"enabled_providers":["local"]}', encoding="utf-8")
     monkeypatch.setenv("OPENCODE_DB", str(tmp_path / "opencode.db"))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("SHELL", "/bin/sh")
@@ -65,6 +69,14 @@ class LocalModelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def reject(self, code):
+        content = json.dumps({"error": {"message": "Invalid request", "code": code}}).encode()
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
     def log_message(self, *args):
         pass
 
@@ -80,6 +92,137 @@ def localModel(handler):
         finally:
             server.shutdown()
             thread.join()
+
+
+def requestMedia(message):
+    if not isinstance(message.get("content"), list):
+        return []
+    media = []
+    for item in message["content"]:
+        if item["type"] == "image_url":
+            url = item["image_url"]["url"]
+        elif item["type"] == "file":
+            url = item["file"]["file_data"]
+        else:
+            continue
+        header, payload = url.split(",", 1)
+        assert header.startswith("data:") and header.endswith(";base64")
+        media.append((header[5:-7], base64.b64decode(payload, validate=True)))
+    return media
+
+
+@pytest.mark.parametrize("source", ["prompt", "read", "native-default"])
+def test_opencode_binary_files_are_sent_and_replayed(localOpenCode, source):
+    paths = [localOpenCode / "original.png", localOpenCode / "original.pdf"]
+    first_bytes = [png(b"\x40\x00\x00"), onePagePdf(b"first")]
+    next_bytes = [png(b"\x80\x00\x00"), onePagePdf(b"second")]
+    for path, data in zip(paths, first_bytes, strict=True):
+        path.write_bytes(data)
+    requests = []
+
+    class Handler(LocalModelHandler):
+        def do_POST(self):
+            request = self.readRequest()
+            requests.append([message for message in request["messages"] if message["role"] != "system"])
+            if source == "read" and len(requests) == 1:
+                self.reply({"tool_calls": [
+                    {"index": index, "id": f"read-{index}", "type": "function", "function": {
+                        "name": "read", "arguments": json.dumps({"filePath": str(path)}),
+                    }} for index, path in enumerate(paths)
+                ]}, "tool_calls")
+            else:
+                self.reply({"content": "Done"})
+
+    with localModel(Handler) as spec:
+        builder = AgentConfigBuilder().env.workspace(localOpenCode).harness.name("opencode")
+        if source == "read":
+            builder.harness.options({"permissions": {"read": "allow"}})
+        if source == "native-default":
+            config = localOpenCode.parent / "native-model.json"
+            config.write_text(json.dumps({
+                "model": "local/local-model",
+                "provider": {"local": {"npm": "@ai-sdk/openai-compatible",
+                    "options": {"baseURL": spec.gateway, "apiKey": spec.api_key},
+                    "models": {"local-model": {"name": "local-model", "modalities": {
+                        "input": ["text", "image", "pdf"], "output": ["text"],
+                    }}},
+                }},
+            }), encoding="utf-8")
+            builder.env.env_vals({"OPENCODE_CONFIG": str(config)})
+        else:
+            builder.provider.provider(spec).provider.model(ModelSpec("local", spec.api_format, "local-model"))
+        context = AgentContext()
+        with Agent(builder) as agent:
+            prompt = "Read the files." if source == "read" else [*paths, "Compare these files."]
+            result = agent.run(context, prompt)
+            assert result.status is Status.SUCCEEDED, (result.status, len(requests), result.events)
+            initial = requests[-1]
+            assert len(requests) == (2 if source == "read" else 1)
+            if source == "read":
+                assert [(turn.call_id, turn.content[1]) for turn in result.getTurns() if isinstance(turn, ReadToolCall)] == [
+                    (f"read-{index}", File(path)) for index, path in enumerate(paths)
+                ]
+                assert [turn.content for turn in context.turns if isinstance(turn, Prompt)] == [prompt]
+            else:
+                content = initial[-1]["content"]
+                assert [part["type"] for part in content if part["type"] != "text"] == ["image_url", "file"]
+                assert content[-1] == {"type": "text", "text": "Compare these files."}
+            saved = json.dumps(context.toJson())
+            assert all(base64.b64encode(data).decode() not in saved for data in first_bytes)
+            for path, data in zip(paths, next_bytes, strict=True):
+                path.write_bytes(data)
+            result = agent.run(context, "Compare again.")
+            assert result.status is Status.SUCCEEDED, (result.status, len(requests), result.events)
+    replay = requests[-1]
+    for messages, expected in ((initial, first_bytes), (replay, next_bytes)):
+        assert [(message["role"], mime, data) for message in messages for mime, data in requestMedia(message)] == [
+            ("user", "image/png", expected[0]), ("user", "application/pdf", expected[1]),
+        ]
+        if source == "read":
+            assert [message["tool_call_id"] for message in messages if message["role"] == "tool"] == ["read-0", "read-1"]
+
+
+@pytest.mark.parametrize("case,expected,count", [
+    ("interleaved", Status.UNSUPPORTED, 0),
+    ("image-disabled", Status.UNSUPPORTED_IMAGE, 0),
+    ("pdf-disabled", Status.UNSUPPORTED_PDF, 0),
+    ("unsupported_image", Status.UNSUPPORTED_IMAGE, 1),
+    ("invalid_request", Status.FAILED, 1),
+])
+def test_opencode_multimodal_terminal_status(localOpenCode, case, expected, count):
+    image = localOpenCode / "test.png"
+    pdf = localOpenCode / "test.pdf"
+    image.write_bytes(png(b"\x40\x00\x00"))
+    pdf.write_bytes(onePagePdf(b"one"))
+    requests = []
+
+    class Handler(LocalModelHandler):
+        def do_POST(self):
+            requests.append(self.readRequest())
+            self.reject(case)
+
+    with localModel(Handler) as spec:
+        builder = AgentConfigBuilder().env.workspace(localOpenCode).harness.name("opencode")
+        builder.provider.provider(spec).provider.model(ModelSpec("local", spec.api_format, "local-model"))
+        if case.endswith("-disabled"):
+            modalities = ["text", "pdf" if case == "image-disabled" else "image"]
+            # A native file declaration must survive the external provider overlay.
+            config = localOpenCode.parent / "explicit-model.json"
+            config.write_text(json.dumps({"provider": {"local": {"models": {"local-model": {
+                "attachment": True, "modalities": {"input": modalities, "output": ["text"]},
+            }}}}}), encoding="utf-8")
+            builder.env.env_vals({"OPENCODE_CONFIG": str(config)})
+        else:
+            builder.harness.options({"permissions": {"read": "allow"}})
+        prompt = [image, "Compare", pdf] if case == "interleaved" else [image, pdf, "Compare"]
+        context = AgentContext()
+        with Agent(builder) as agent:
+            result = agent.run(context, prompt)
+    assert result.status is expected
+    assert result.events[-1].status is expected
+    assert result.status.base() is (Status.FAILED if expected is Status.FAILED else Status.UNSUPPORTED)
+    assert len(requests) == count
+    assert not context.turns
 
 
 @pytest.mark.parametrize("policy", ["auto", "selected-agent-deny", "global-trailing-deny", "nested-trailing-deny"])
@@ -143,7 +286,7 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
             self.reply(delta, finish)
 
     with localModel(Handler) as spec:
-        saved = AgentConfigBuilder().harness.name("opencode").provider.providers([spec])
+        saved = AgentConfigBuilder().harness.name("opencode").provider.provider(spec)
         saved.provider.model(ModelSpec("local", spec.api_format, "local-model")).writeHomeConfig()
         builder = AgentConfigBuilder.default().env.workspace(workspace)
         if policy == "auto":
@@ -207,7 +350,7 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
 def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
     old_file = localOpenCode / "old.txt"
     old_file.write_text("Old attachment contents", encoding="utf-8")
-    old_prompt, old_answer = Prompt("Old prefix prompt", [old_file]), Answer("Old prefix answer")
+    old_prompt, old_answer = Prompt(["Old prefix prompt", old_file]), Answer("Old prefix answer")
     first_prompt = 'Retain this "quoted" prompt.\nAnd keep this line.'
     second_prompt = "This is the next explicit user request."
     third_prompt = "This is the third explicit user request."
@@ -237,7 +380,7 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
         builder.env.workspace(localOpenCode).env.env_vals({"OPENCODE_CONFIG_CONTENT": json.dumps({
             "compaction": {"auto": True, "tail_turns": 1},
         })})
-        builder.provider.providers([spec]).provider.model(ModelSpec(
+        builder.provider.provider(spec).provider.model(ModelSpec(
             "local", spec.api_format, "local-model", context_window=8192, max_tokens=512,
         ))
         with Agent(builder) as agent:
@@ -258,6 +401,7 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
             assert len(compacted) == 2 and compacted[1].content == second_summary
             assert compacted[1].replaces_through == first_history[-1]["id"]
             saved_turns = [turn.toJson() for turn in context.turns]
+            old_file.write_text("Restored after testing that compaction skips missing files", encoding="utf-8")
             storage = localOpenCode.parent / "saved-contexts"
             context.save(storage)
             context = AgentContext.load(context.id, storage)
@@ -273,7 +417,7 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
     ]
     initial, summarizing, continued, replay, summarizing_again, continued_again, final_replay = requests
     initial_user = [message["content"] for message in initial if message["role"] == "user"]
-    assert old_prompt.content in initial_user[0] and "Old attachment contents" in initial_user[0]
+    assert "Old prefix prompt" in json.dumps(initial_user[0]) and "Old attachment contents" in json.dumps(initial_user[0])
     assert initial_user[1:] == [first_prompt]
     assert old_answer.content in summarizing[-1]["content"]
     assert continued == replay[:-2]

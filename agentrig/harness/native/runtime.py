@@ -3,13 +3,14 @@
 import json
 import math
 import os
+import re
 import sys
 import sysconfig
 from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path
 
-from ..base import Harness, HarnessFactory, RequiredPath
+from ..base import Harness, HarnessFactory
 from ...utils.config import ApiFormat
 from ...utils.misc import Json, Status
 from .serializer import NativeContext, NativeSerializer
@@ -24,7 +25,7 @@ class NativeHarnessFactory(HarnessFactory):
             cfg_builder.harness.options({"requestTimeout": 60, "allowedTools": []})
 
     @classmethod
-    def validate(cls, builder):
+    def canCfgBuilderWorks(cls, builder):
         """Require a selected model and its openai-compatible provider.
 
         The provider must have a gateway and API key. The current Python
@@ -35,20 +36,22 @@ class NativeHarnessFactory(HarnessFactory):
         OpenAI-compatible reasoning_effort request field.
         """
         model = builder.provider.model()
+        provider = builder.provider.provider()
         options = builder.harness.options()
         supplied = ["harness.name", "harness.options"]
         missing, invalid = [], []
+        if provider is None:
+            missing.append("provider_config")
+        else:
+            supplied.extend(("provider.api_format", "provider.gateway", "provider.api_key"))
+            if provider.api_format != ApiFormat.OPENAI_COMPATIBLE:
+                invalid.append("provider.api_format")
         if model is None:
             missing.append("model")
         else:
             supplied.append("model")
-            provider = builder.provider.providers().get(model.provider)
-            if provider is None:
-                missing.append("provider_config[model.provider]")
-            else:
-                supplied.extend(("provider.api_format", "provider.gateway", "provider.api_key"))
-                if provider.api_format != ApiFormat.OPENAI_COMPATIBLE:
-                    invalid.append("provider.api_format")
+            if provider is not None and provider.name != model.provider:
+                invalid.append("model.provider")
             if model.api_format != ApiFormat.OPENAI_COMPATIBLE:
                 invalid.append("model.api_format")
             if model.effort is not None and not model.effort.strip():
@@ -102,17 +105,15 @@ class NativeHarnessFactory(HarnessFactory):
             value = sysconfig.get_config_var(name)
             if isinstance(value, str) and value:
                 candidates.append(Path(value))
-        result = list(cls.getPosixRuntimePaths(executable))
+        result = dict.fromkeys(cls.getPosixRuntimePaths(executable))
         for path in candidates:
             if path.exists():
                 for actual in (path, path.resolve()):
-                    item = RequiredPath(actual)
-                    if item not in result:
-                        result.append(item)
-        return tuple(result)
+                    result[actual] = None
+        return tuple((path, False) for path in result)
 
     @classmethod
-    def createHarness(cls, config):
+    def getHarness(cls, config):
         return NativeHarness(config, NativeSerializer())
 
 
@@ -163,7 +164,7 @@ class NativeHarness(Harness):
         while True:
             payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
                        "apiKey": provider.api_key, "model": model.name,
-                       "messages": [{key: value for key, value in message.items() if key != "_turn_ids"}
+                       "messages": [{key: value for key, value in message.items() if not key.startswith("_")}
                                     for message in hctx.messages],
                        "tools": tools, "requestTimeout": timeout}
             if provider.headers:
@@ -181,9 +182,33 @@ class NativeHarness(Harness):
                 if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                     raise ValueError("invalid worker response")
                 if not response["ok"]:
-                    worker_error = response.get("error")
-                    if not isinstance(worker_error, str) or not worker_error:
-                        raise ValueError("invalid worker error")
+                    if (not isinstance(response.get("error"), str) or not response["error"]
+                            or response.get("http_status") not in (400, 415, 422)
+                            or not isinstance(response.get("body"), str)):
+                        return Status.FAILED
+                    body = Json.loads(response["body"])
+                    error = body.get("error") if isinstance(body, dict) else None
+                    if not isinstance(error, dict):
+                        return Status.FAILED
+                    rejected = {}
+                    code, reason = error.get("code"), error.get("message")
+                    if code in ("unsupported_image", "image_not_supported"):
+                        rejected["image_url"] = Status.UNSUPPORTED_IMAGE
+                    elif code in ("unsupported_pdf", "pdf_not_supported"):
+                        rejected["file"] = Status.UNSUPPORTED_PDF
+                    elif isinstance(reason, str):
+                        for modality, kind, status in (("image", "image_url", Status.UNSUPPORTED_IMAGE),
+                                                       ("pdf", "file", Status.UNSUPPORTED_PDF)):
+                            if re.search(rf"\b(?:model|endpoint) does not support {modality} (?:inputs?|attachments?)\b",
+                                         reason, re.IGNORECASE):
+                                rejected[kind] = status
+                    if rejected:
+                        for message in payload["messages"]:
+                            content = message.get("content")
+                            if message.get("role") == "user" and isinstance(content, list):
+                                for part in content:
+                                    if part["type"] in rejected:
+                                        return rejected[part["type"]]
                     return Status.FAILED
                 body = response.get("body")
                 if isinstance(body, str):

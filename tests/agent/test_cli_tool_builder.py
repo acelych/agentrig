@@ -29,7 +29,7 @@ class ReviewTool(ReportTool):
 def configured_builder(tmp_path):
     spec = ProviderSpec("test", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "test-key")
     model = ModelSpec(spec.name, spec.api_format, "test-model")
-    return AgentConfigBuilder().env.workspace(tmp_path).provider.providers([spec]).provider.model(model)
+    return AgentConfigBuilder().env.workspace(tmp_path).provider.provider(spec).provider.model(model)
 
 
 @pytest.mark.unit
@@ -69,8 +69,12 @@ def test_clits_introspection_isolates_mutable_declaration_containers():
     assert builder.clits.tools() == {"report": (ReportTool, (inbox,), {"project": "AgentRig"})}
 
 
-@pytest.mark.unit
-def test_clits_derivation_isolates_declarations_and_shares_dependencies(configured_builder):
+@pytest.mark.integration
+def test_clits_derivation_isolates_declarations_and_shares_dependencies(configured_builder, monkeypatch, tmp_path):
+    for name in ("HOME", "HOME_CONTEXTS", "HOME_CACHE"):
+        monkeypatch.setattr(EnvConfigBuilder, name, getattr(EnvConfigBuilder, name))
+    EnvConfigBuilder.home(tmp_path)
+    configured_builder.harness.options({"allowedTools": ["run_command"]})
     inbox = Queue()
     options = {"project": "AgentRig"}
     builder = configured_builder.clits.add(ReportTool, inbox, options=options)

@@ -1,5 +1,8 @@
 """Unit checks for Native factory configuration and protocol validation."""
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from agentrig.harness.native import NativeHarnessFactory, NativeSerializer
@@ -12,9 +15,9 @@ pytestmark = pytest.mark.unit
 
 def test_factory_accepts_selected_provider_and_returns_independent_options():
     builder = AgentConfigBuilder()
-    builder.provider.providers({"example": ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")})
+    builder.provider.provider(ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret"))
     builder.provider.model(ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model"))
-    NativeHarnessFactory.validate(builder)
+    NativeHarnessFactory.canCfgBuilderWorks(builder)
     first = NativeHarnessFactory.getHarnessOptions()
     first["allowedTools"].clear()
     assert NativeHarnessFactory.getHarnessOptions() == {"allowedTools": ["run_command"]}
@@ -23,10 +26,10 @@ def test_factory_accepts_selected_provider_and_returns_independent_options():
 
 def test_factory_reports_fields_without_provider_values():
     builder = AgentConfigBuilder()
-    builder.provider.providers({"example": ProviderSpec("example", ApiFormat.OPENAI, "https://example.org/v1", "private-secret")})
+    builder.provider.provider(ProviderSpec("example", ApiFormat.OPENAI, "https://example.org/v1", "private-secret"))
     builder.provider.model(ModelSpec("example", ApiFormat.OPENAI, "model"))
     with pytest.raises(ValueError) as error:
-        NativeHarnessFactory.validate(builder)
+        NativeHarnessFactory.canCfgBuilderWorks(builder)
     assert "provider.api_format" in str(error.value)
     assert "model.api_format" in str(error.value)
     assert "private-secret" not in str(error.value)
@@ -39,10 +42,10 @@ def test_factory_default_sets_exact_options_without_inventing_provider_or_model(
 
     NativeHarnessFactory.setCfgBuilderOptions(builder, default=True)
     assert builder.harness.options() == {"requestTimeout": 60, "allowedTools": []}
-    assert builder.provider.providers() == {}
+    assert builder.provider.provider() is None
     assert builder.provider.model() is None
-    with pytest.raises(ValueError):
-        NativeHarnessFactory.validate(builder)
+    with pytest.raises(ValueError, match="provider_config"):
+        NativeHarnessFactory.canCfgBuilderWorks(builder)
 
 
 def test_factory_default_preserves_explicit_provider_and_model():
@@ -50,12 +53,22 @@ def test_factory_default_preserves_explicit_provider_and_model():
     builder.harness.name("opencode")
     provider = ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")
     model = ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model")
-    builder.provider.providers([provider])
+    builder.provider.provider(provider)
     builder.provider.model(model)
     builder.harness.default(NativeHarnessFactory)
     assert builder.harness.name() == "native"
-    assert builder.provider.providers() == {"example": provider}
+    assert builder.provider.provider() is provider
     assert builder.provider.model() == model
+
+
+def test_native_declares_only_existing_read_only_paths(tmp_path):
+    factory = NativeHarnessFactory
+    required = factory.getRequiredPaths({}, tmp_path)
+    assert set(factory.getPosixRuntimePaths(Path(sys.executable))) <= {path for path, _ in required}
+    assert all(path.exists() and writable is False for path, writable in required)
+    assert any(path.name == "transport.py" for path, _ in required)
+    assert len(required) == len(set(required))
+    assert factory.getOwnedPaths({}, tmp_path) == ()
 
 
 def test_stop_cannot_contain_tool_calls():

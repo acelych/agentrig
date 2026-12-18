@@ -75,7 +75,7 @@ class ProcessFactory(HarnessFactory):
     name = "process-test"
 
     @classmethod
-    def validate(cls, builder):
+    def canCfgBuilderWorks(cls, builder):
         pass
 
     @classmethod
@@ -83,7 +83,7 @@ class ProcessFactory(HarnessFactory):
         pass
 
     @classmethod
-    def createHarness(cls, config):
+    def getHarness(cls, config):
         return ProcessHarness(config, ProcessSerializer())
 
 
@@ -216,7 +216,7 @@ def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_
         harnesses.put(harness)
         return harness
 
-    monkeypatch.setattr(ProcessFactory, "createHarness", create_harness)
+    monkeypatch.setattr(ProcessFactory, "getHarness", create_harness)
     context = AgentContext()
     with Agent(process_builder) as agent:
         harness = harnesses.get_nowait()

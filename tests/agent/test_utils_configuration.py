@@ -1,6 +1,7 @@
 """Configuration value, publication, and factory discovery tests."""
 import io
 import json
+import os
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -12,15 +13,16 @@ from agentrig.utils.config import (
 )
 from agentrig.utils.configbuilder import AgentConfigBuilder, EnvConfigBuilder, ProviderConfigBuilder
 import agentrig.harness as harness
-from agentrig.harness import RequiredPath
 
 @pytest.fixture
-def factory(monkeypatch):
+def factory(monkeypatch, tmp_path):
+    product_path = tmp_path / "product"
+    product_path.touch()
     class TestFactory(harness.HarnessFactory):
         name = "test"
 
         @classmethod
-        def validate(cls, builder):
+        def canCfgBuilderWorks(cls, builder):
             assert builder.harness.name() == "test"
 
         @classmethod
@@ -30,7 +32,7 @@ def factory(monkeypatch):
         @classmethod
         def getRequiredPaths(cls, env_vals, home_cache):
             assert home_cache == EnvConfigBuilder.HOME_CACHE
-            return (RequiredPath(Path("product")),)
+            return ((product_path, False),)
 
         @classmethod
         def getProvidedModelList(cls):
@@ -41,7 +43,7 @@ def factory(monkeypatch):
             return {}
 
         @classmethod
-        def createHarness(cls, config):
+        def getHarness(cls, config):
             raise NotImplementedError
 
     monkeypatch.setattr(harness, "TestFactory", TestFactory, raising=False)
@@ -81,15 +83,15 @@ def test_provider_validation_and_frozen_values():
     provider = ProviderConfig(spec, selected)
     assert provider.spec == spec and provider.model == selected
     assert ProviderSpec.fromJson(spec.toJson()) == spec
-    assert AgentConfigBuilder().provider.providers([spec]).provider.providers() == {"vendor": spec}
+    assert AgentConfigBuilder().provider.provider(spec).provider.provider() is spec
     with pytest.raises(ValueError):
         ProviderSpec("", ApiFormat.OPENAI_COMPATIBLE, "https://example.test", "secret")
     with pytest.raises(ValueError):
         ProviderConfig(ProviderSpec("other", ApiFormat.OPENAI_COMPATIBLE, "https://example.test", "secret"), selected)
     with pytest.raises(ValueError):
-        AgentConfigBuilder().provider.providers({"other": spec})
+        AgentConfigBuilder().provider.provider({"other": spec})
     with pytest.raises(ValueError):
-        AgentConfigBuilder().provider.providers([spec, spec])
+        AgentConfigBuilder().provider.provider([spec, spec])
     with pytest.raises(ValueError):
         ProviderSpec("other", ApiFormat.OPENAI_COMPATIBLE, "https://example.test", "secret", (model(),))
     with pytest.raises(ValueError):
@@ -142,23 +144,23 @@ def test_factory_build_and_derivation(factory, tmp_path, monkeypatch):
                         "https://example.test/v1", "secret", (model(),))
     builder = AgentConfigBuilder().harness.name("test").env.mode("sandbox").env.paths((("caller", True),))
     builder.env.env_vals({"A": "one"})
-    builder.provider.providers([spec]).provider.model(model())
+    builder.provider.provider(spec).provider.model(model())
     cfg = builder.build()
-    assert cfg.env.paths == ((Path("caller"), True), (Path("product"), False))
+    assert cfg.env.paths == ((Path("caller"), True), (tmp_path / "product", False))
     assert cfg.builder.env.paths() == ((Path("caller"), True),)
     assert cfg.env.workspace.is_dir() and cfg.env.owns_workspace
     assert cfg.provider == ProviderConfig(spec, model())
     assert cfg.builder is not builder
-    builder.env.paths((("changed", False),)).provider.providers({}).provider.model(None)
+    builder.env.paths((("changed", False),)).provider.provider(None).provider.model(None)
     assert cfg.builder.env.paths() == ((Path("caller"), True),)
-    assert cfg.builder.provider.providers() == {"vendor": spec}
+    assert cfg.builder.provider.provider() is spec
     assert cfg.builder.provider.model() == model()
     cfg.env.setEnv("A", "runtime")
     derived = AgentConfigBuilder(cfg)
     assert derived.env.paths() == cfg.builder.env.paths()
     assert derived.env.workspace() is None
     assert derived.env.env_vals() == {"A": "one"}
-    assert derived.provider.providers() == {"vendor": spec}
+    assert derived.provider.provider() is spec
     assert derived.provider.model() == model()
     assert cfg.env.home == tmp_path
     assert cfg.env.home_contexts == tmp_path / "contexts"
@@ -191,10 +193,47 @@ def test_runtime_environment_snapshot_and_sandbox(monkeypatch, tmp_path):
 
 
 @pytest.mark.integration
+def test_child_builds_are_independent_of_product_and_network(factory, monkeypatch, tmp_path):
+    builder = AgentConfigBuilder().harness.name("test").harness.options({"nested": [1]})
+    spec = ProviderSpec.fromJson(provider_document()[0])
+    builder.provider.provider(spec).provider.model(model())
+    monkeypatch.setattr(factory, "canCfgBuilderWorks", classmethod(lambda *_: pytest.fail("unexpected product check")))
+    monkeypatch.setattr("agentrig.utils.configbuilder.urlopen", lambda *_a, **_k: pytest.fail("network"))
+    product = builder.harness.build()
+    selection = builder.provider.build()
+    builder.harness.options({"nested": [2]}).provider.provider(None).provider.model(None)
+    assert product.options["nested"] == (1,)
+    assert selection.spec == spec and selection.model == model()
+    builder.env.mode("sandbox")
+    env = builder.env.build()
+    try:
+        workspace = env.workspace
+        assert workspace.is_dir() and (tmp_path / "product", False) in env.paths
+    finally:
+        env.close()
+    assert not workspace.exists()
+
+
+@pytest.mark.unit
+def test_child_builds_reject_invalid_local_declarations(factory, monkeypatch, tmp_path):
+    builder = AgentConfigBuilder().harness.name("test")
+    builder.provider.provider(ProviderSpec.fromJson(provider_document()[0]))
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", tmp_path / "wrong")
+    monkeypatch.setattr(harness, "__all__", [])
+    for child, message in ((builder.provider, "model is required"), (builder.env, "home directories"),
+                           (builder.harness, "exported HarnessFactory")):
+        with pytest.raises(ValueError, match=message):
+            child.validate()
+        with pytest.raises(ValueError, match=message):
+            child.build()
+
+
+@pytest.mark.integration
 def test_host_skips_sandbox_path_discovery(factory, monkeypatch):
     def fail(cls, env_vals, home_cache):
         pytest.fail("host must not discover sandbox paths")
     monkeypatch.setattr(factory, "getRequiredPaths", classmethod(fail))
+    monkeypatch.setattr(factory, "getOwnedPaths", classmethod(fail))
     with AgentConfigBuilder().harness.name("test").build() as cfg:
         assert cfg.env.paths == ()
 
@@ -206,8 +245,8 @@ def test_config_owns_factory_private_cache(factory, tmp_path, monkeypatch):
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
-    monkeypatch.setattr(factory, "getRequiredPaths", classmethod(
-        lambda cls, env_vals, home_cache: (RequiredPath(cache, True, True),)))
+    monkeypatch.setattr(factory, "getOwnedPaths", classmethod(
+        lambda cls, env_vals, home_cache: (cache,)))
     with AgentConfigBuilder().harness.name("test").env.mode("sandbox").build() as cfg:
         assert cache.is_dir()
         assert (cache, True) in cfg.env.paths
@@ -260,10 +299,10 @@ def test_standalone_config_close_can_retry_after_workspace_release_fails(factory
 
 
 @pytest.mark.unit
-def test_factory_duplicate_and_conflicting_paths(factory, monkeypatch):
+def test_factory_duplicate_and_conflicting_paths(factory, monkeypatch, tmp_path):
     builder = AgentConfigBuilder().harness.name("test").env.mode("sandbox")
-    builder.env.paths((("product", True),))
-    with pytest.raises(ValueError):
+    builder.env.paths(((tmp_path / "product", True),))
+    with pytest.raises(ValueError, match="Conflicting path permissions"):
         builder.build()
     monkeypatch.setattr(harness, "Alias", factory, raising=False)
     monkeypatch.setattr(harness, "__all__", ["TestFactory", "Alias"])
@@ -301,7 +340,7 @@ def test_default_global_document_and_provider_list(factory, tmp_path, monkeypatc
     def configure(cls, builder, default=False):
         if default:
             builder.harness.options({"product": True, "policy": {"first": True, "second": True}})
-            builder.provider.providers([product_provider]).provider.model(product_model)
+            builder.provider.provider(product_provider).provider.model(product_model)
 
     monkeypatch.setattr(factory, "setCfgBuilderOptions", classmethod(configure))
     home = tmp_path / ".agents" / "agentrig"
@@ -316,22 +355,17 @@ def test_default_global_document_and_provider_list(factory, tmp_path, monkeypatc
     assert loaded.harness.name() == factory.name
     assert loaded.harness.options() == {"product": True, "policy": {"first": True, "second": True}}
     assert loaded.provider.model() == product_model
-    assert loaded.provider.providers() == {"vendor": saved_provider}
+    assert loaded.provider.provider() is None
 
     document.update(default_options={"policy": {"first": False}}, default_model=saved_model.toJson())
     path.write_text(json.dumps(document))
     loaded = AgentConfigBuilder.default()
     assert loaded.harness.options() == {"product": True, "policy": {"first": False}}
     assert loaded.provider.model() == saved_model
-    assert loaded.provider.providers() == {"vendor": saved_provider}
+    assert loaded.provider.provider() == saved_provider
     loaded.harness.options({})
     assert loaded.harness.options() == {"product": True, "policy": {"first": False}}
-    providers = AgentConfigBuilder.getProviderList()
-    assert isinstance(providers, list) and providers == [loaded.provider.providers()["vendor"]]
-    assert providers[0].name == "vendor" and providers[0].models == (model(),)
-    monkeypatch.setattr(AgentConfigBuilder, "load", classmethod(lambda cls, path: pytest.fail("provider lookup must not load a builder")))
-    assert AgentConfigBuilder.getProviderList() == providers
-    assert AgentConfigBuilder.getProviderList() == providers
+    assert AgentConfigBuilder.getProviderList() == [saved_provider]
 
 
 @pytest.mark.integration
@@ -399,7 +433,7 @@ def test_factory_class_and_native_default():
     assert builder.harness.default("native") is builder
     assert builder.harness.name() == "native"
     assert builder.harness.options() == {"requestTimeout": 60, "allowedTools": []}
-    assert builder.provider.model() is None and builder.provider.providers() == {}
+    assert builder.provider.model() is None and builder.provider.provider() is None
 
     class Unexported(harness.NativeHarnessFactory):
         pass
@@ -469,7 +503,7 @@ def test_load_rejects_legacy_and_duplicate_json(tmp_path):
 
 
 @pytest.mark.unit
-def test_gateway_discovery_and_verification(monkeypatch):
+def test_gateway_discovery_and_validation(monkeypatch):
     import agentrig.utils.configbuilder as module
 
     class Response:
@@ -493,23 +527,25 @@ def test_gateway_discovery_and_verification(monkeypatch):
     spec = ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")
     discovered = ProviderConfigBuilder.getProvidedModelList(spec)
     assert discovered == (ModelSpec("vendor", ApiFormat.OPENAI, "m"),)
-    assert ProviderConfigBuilder.verified(spec)
-    assert ProviderConfigBuilder.verified(spec, model=discovered[0])
+    assert ProviderConfigBuilder.validate(spec)
+    assert ProviderConfigBuilder.validate(spec, model=discovered[0])
     selected = ModelSpec("vendor", ApiFormat.OPENAI, "m", ("high",), "high")
-    assert ProviderConfigBuilder.verified(spec, model=selected)
-    assert not ProviderConfigBuilder.verified(spec, model=ModelSpec("vendor", ApiFormat.OPENAI, "missing"))
-    assert not ProviderConfigBuilder.verified(spec, model=ModelSpec("other", ApiFormat.OPENAI, "m"))
-    assert not ProviderConfigBuilder.verified(spec, model=ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "m"))
+    assert ProviderConfigBuilder.validate(spec, model=selected)
+    assert not ProviderConfigBuilder.validate(spec, model=ModelSpec("vendor", ApiFormat.OPENAI, "missing"))
+    assert not ProviderConfigBuilder.validate(spec, model=ModelSpec("other", ApiFormat.OPENAI, "m"))
+    assert not ProviderConfigBuilder.validate(spec, model=ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "m"))
     with pytest.raises(TypeError):
         ProviderConfigBuilder.getProvidedModelList("vendor")
     with pytest.raises(TypeError):
-        ProviderConfigBuilder.verified("vendor")
+        ProviderConfigBuilder.validate("vendor")
+    with pytest.raises(ValueError):
+        ProviderConfigBuilder.validate(spec, model="m")
 
     def fail(request, timeout):
         raise HTTPError(request.full_url, 401, "secret", {}, None)
     monkeypatch.setattr(module, "urlopen", fail)
     with pytest.raises(RuntimeError) as error:
-        ProviderConfigBuilder.getProvidedModelList(spec)
+        ProviderConfigBuilder.validate(spec)
     assert "secret" not in str(error.value)
 
 
@@ -594,8 +630,8 @@ def test_build_rejects_caller_and_owned_path_conflict(tmp_path, monkeypatch, fac
     owned_dir = EnvConfigBuilder.HOME_CACHE / "test" / "agent-1"
     monkeypatch.setattr(
         factory,
-        "getRequiredPaths",
-        classmethod(lambda cls, env_vals, home_cache: (RequiredPath(owned_dir, True, True),)),
+        "getOwnedPaths",
+        classmethod(lambda cls, env_vals, home_cache: (owned_dir,)),
     )
     builder = (
         AgentConfigBuilder()
@@ -606,6 +642,116 @@ def test_build_rejects_caller_and_owned_path_conflict(tmp_path, monkeypatch, fac
     with pytest.raises(ValueError, match="Conflicting path ownership"):
         builder.build()
     assert not owned_dir.exists()
+
+
+@pytest.mark.integration
+def test_owned_path_is_validated_before_creating_any_directory(tmp_path, monkeypatch, factory):
+    home = tmp_path / "home"
+    cache = home / "cache"
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", cache)
+    external = tmp_path / "external"
+    external.mkdir()
+    sentinel = external / "preserve"
+    sentinel.touch()
+    cache.mkdir(parents=True)
+    (cache / "link").symlink_to(external, target_is_directory=True)
+    first = cache / "new-parent" / "private"
+    builder = AgentConfigBuilder().harness.name("test").env.mode("sandbox")
+    for invalid in (cache / "link" / "target", cache / "nested" / ".." / "target", external):
+        monkeypatch.setattr(factory, "getOwnedPaths", classmethod(
+            lambda cls, values, home_cache: (first, invalid)))
+        with pytest.raises(ValueError, match="Owned cache path"):
+            builder.build()
+        assert not first.parent.exists()
+        assert list(external.iterdir()) == [sentinel]
+
+
+@pytest.mark.integration
+def test_sandbox_rejects_aliases_to_cache_and_cli_socket_paths(tmp_path, monkeypatch, factory):
+    home = tmp_path / "home"
+    cache = home / "cache"
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", cache)
+    peer_socket = cache / "clits" / "peer"
+    peer_socket.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(peer_socket, target_is_directory=True)
+    builder = AgentConfigBuilder().harness.name("test").env.mode("sandbox")
+    for path, message in ((home, "entire HOME_CACHE"), (alias, "Conflicting path ownership")):
+        builder.env.paths(((path, False),))
+        with pytest.raises(ValueError, match=message):
+            builder.build()
+    assert peer_socket.is_dir()
+
+
+@pytest.mark.integration
+def test_partial_allocation_rolls_back_created_paths_without_adopting_a_collision(factory, monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    cache = home / "cache"
+    cache.mkdir(parents=True)
+    first = cache / "new-parent" / "first"
+    collision = cache / "collision"
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", cache)
+    monkeypatch.setattr(factory, "getOwnedPaths", classmethod(lambda cls, env, root: (first, collision)))
+    mkdir = os.mkdir
+
+    def collide(path, mode=0o777, *, dir_fd=None):
+        if path == collision.name and dir_fd is not None:
+            assert first.is_dir()
+            mkdir(collision)
+            (collision / "external").write_text("preserve")
+        return mkdir(path, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", collide)
+    with pytest.raises(FileExistsError):
+        AgentConfigBuilder().harness.name("test").env.mode("sandbox").build()
+    assert not first.parent.exists()
+    assert (collision / "external").read_text() == "preserve"
+
+
+@pytest.mark.integration
+def test_failed_final_assembly_reclaims_workspace_product_and_cli_directories(factory, monkeypatch, tmp_path):
+    from agentrig import CliTool
+
+    class Tool(CliTool):
+        name = "test"
+        desc = "Test tool"
+
+        def schema(self):
+            return {"type": "object"}
+
+    home = tmp_path / "home"
+    cache = home / "cache"
+    private = cache / "product" / "private"
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", cache)
+    monkeypatch.setattr(factory, "canExecuteCommands", classmethod(lambda cls, builder: True))
+    monkeypatch.setattr(factory, "getOwnedPaths", classmethod(lambda cls, values, home_cache: (private,)))
+    builder = AgentConfigBuilder().harness.name("test").env.mode("sandbox").clits.add(Tool)
+    captured = []
+    original_init = EnvConfig.__init__
+
+    def capture(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        assert self.cli_socket_dir.is_dir() and private.is_dir()
+        captured.extend((self.workspace, self.cli_socket_dir, private))
+
+    def fail_clone(self, source):
+        assert source is builder
+        raise RuntimeError("snapshot construction failed")
+
+    monkeypatch.setattr(EnvConfig, "__init__", capture)
+    monkeypatch.setattr(AgentConfigBuilder, "__init__", fail_clone)
+    with pytest.raises(RuntimeError, match="snapshot construction failed"):
+        builder.build()
+    assert len(captured) == 3 and all(not path.exists() for path in captured)
+    assert home.is_dir() and (home / "cache").is_dir()
 
 
 @pytest.mark.unit

@@ -87,7 +87,7 @@ class Factory(HarnessFactory):
     name = "cli-tool-test"
 
     @classmethod
-    def validate(cls, builder):
+    def canCfgBuilderWorks(cls, builder):
         pass
 
     @classmethod
@@ -99,7 +99,7 @@ class Factory(HarnessFactory):
         return builder.harness.options().get("commands") is True
 
     @classmethod
-    def createHarness(cls, config):
+    def getHarness(cls, config):
         return Product(config, Serializer())
 
 
@@ -151,12 +151,11 @@ def test_agent_requires_builder_and_checks_permission_before_allocating(builder,
     def unexpected(*args):
         pytest.fail("Unauthorized tools should not allocate runtime resources")
 
-    monkeypatch.setattr(AgentConfigBuilder, "build", unexpected)
     monkeypatch.setattr(Submit, "hookInit", unexpected)
     builder.harness.options({"commands": False})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="require explicit Harness command execution permission"):
         Agent(builder.clits.add(Submit))
-    assert not EnvConfigBuilder.HOME_CACHE.exists()
+    assert not any(EnvConfigBuilder.HOME_CACHE.glob("clits/*"))
 
 
 @pytest.mark.integration
@@ -357,7 +356,7 @@ def test_close_preserves_service_failure_and_rejection(
             return Status.SUCCEEDED
 
     context = AgentContext()
-    monkeypatch.setattr(Factory, "createHarness", lambda cfg: ProductWithServiceFault(cfg, Serializer()))
+    monkeypatch.setattr(Factory, "getHarness", lambda cfg: ProductWithServiceFault(cfg, Serializer()))
     with Agent(builder.clits.add(FailingService)) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         socket_path = socket_dir / f"{Submit.name}.sock"
@@ -401,7 +400,7 @@ def test_close_preserves_service_failure_and_rejection(
 @pytest.mark.integration
 @pytest.mark.parametrize("cleanup_fails", [False, True], ids=["cancelled", "cleanup-retry"])
 def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, block_socket_unlink, cleanup_fails):
-    connected, disconnected = Event(), Event()
+    connected, accepted, disconnected = Event(), Event(), Event()
 
     class ClientProduct(Product):
         def run(self, execution, hctx, emit):
@@ -422,15 +421,25 @@ def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, block_soc
                 disconnected.set()
             return Status.SUCCEEDED
 
-    monkeypatch.setattr(Factory, "createHarness", lambda config: ClientProduct(config, Serializer()))
+    monkeypatch.setattr(Factory, "getHarness", lambda config: ClientProduct(config, Serializer()))
     context = AgentContext()
     with Agent(builder.clits.add(Submit)) as agent:
         socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         socket_path = socket_dir / f"{Submit.name}.sock"
+        original_accept = socket.socket.accept
+
+        def observe_accept(listener):
+            connection = original_accept(listener)
+            if listener.getsockname() == str(socket_path):
+                accepted.set()
+            return connection
+
+        monkeypatch.setattr(socket.socket, "accept", observe_accept)
         with block_socket_unlink(socket_path) if cleanup_fails else nullcontext():
             result = agent.arun(context, "1")
             try:
                 assert connected.wait(3)
+                assert accepted.wait(3)
                 record = Submit.fetch(result)
                 assert record.status is Status.RUNNING
             finally:
@@ -549,7 +558,7 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
             harness_ready.set()
             return Status.SUCCEEDED if validating.wait(5) and replying.wait(5) else Status.TIMEOUT
 
-    monkeypatch.setattr(Factory, "createHarness", lambda cfg: IndependentClients(cfg, Serializer()))
+    monkeypatch.setattr(Factory, "getHarness", lambda cfg: IndependentClients(cfg, Serializer()))
 
     async def exercise():
         with Agent(builder.clits.add(ValidatingTool).clits.add(ReplyingTool)) as agent:
@@ -614,7 +623,7 @@ def test_round_drains_an_in_flight_null_reply(builder, monkeypatch, block_socket
             harness_ready.set()
             return Status.SUCCEEDED if entered.wait(5) else Status.TIMEOUT
 
-    monkeypatch.setattr(Factory, "createHarness", lambda cfg: IndependentClientProduct(cfg, Serializer()))
+    monkeypatch.setattr(Factory, "getHarness", lambda cfg: IndependentClientProduct(cfg, Serializer()))
 
     async def exercise_round(agent, socket_path):
         result = agent.arun(AgentContext(), "1")
@@ -678,7 +687,7 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
             harness_ready.set()
             return Status.SUCCEEDED if release_harness.wait(10) else Status.TIMEOUT
 
-    monkeypatch.setattr(Factory, "createHarness", lambda cfg: WaitingProduct(cfg, Serializer()))
+    monkeypatch.setattr(Factory, "getHarness", lambda cfg: WaitingProduct(cfg, Serializer()))
 
     async def exercise():
         context = AgentContext()
@@ -766,11 +775,17 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
             return super().hookReply(data)
 
     builder.clits.add(StatefulSubmit, inbox, label="shared")
-    with Agent(builder) as first, Agent(builder) as second:
+    with (builder.build() as direct, Agent(builder) as first, Agent(builder) as second,
+          AgentConfigBuilder(first.cfg.builder).build() as derived):
         first_dir = Path(first.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         second_dir = Path(second.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         assert first_dir.parent == second_dir.parent == EnvConfigBuilder.HOME_CACHE / "clits"
-        assert first_dir != second_dir
+        assert len({first_dir, second_dir, direct.env.cli_socket_dir, derived.env.cli_socket_dir}) == 4
+        assert direct.env.cli_socket_dir.is_dir() and derived.env.cli_socket_dir.is_dir()
+        assert not direct.env.owned_paths and direct.env.paths == builder.env.paths()
+        for blueprint in (builder, direct.builder, first.cfg.builder, derived.builder):
+            assert blueprint.env.env_vals() == builder.env.env_vals()
+            assert blueprint.env.paths() == builder.env.paths()
         assert first.cfg is not second.cfg
         first_round = first.arun(AgentContext(), "1")
         second_round = second.run(AgentContext(), "2")
@@ -789,7 +804,8 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         latest = StatefulSubmit.fetch(result)
         assert latest is not first_record and latest is not second_record
         assert [record.answers for record in (first_record, second_record, latest)] == [[1], [2], [3]]
-    assert not second_dir.exists()
+        direct_dir, derived_dir = direct.env.cli_socket_dir, derived.env.cli_socket_dir
+    assert all(not directory.exists() for directory in (second_dir, direct_dir, derived_dir))
 
 
 @pytest.mark.integration
@@ -800,7 +816,7 @@ def test_construction_rejects_socket_path_over_byte_limit_and_rolls_back(builder
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
     with pytest.raises(ValueError, match="CLI tool socket path is too long"):
         Agent(builder.clits.add(Submit))
-    assert list((home / "cache" / "clits").iterdir()) == []
+    assert not home.exists()
 
 
 @pytest.mark.integration
@@ -833,7 +849,7 @@ def test_construction_failure_reclaims_socket_dir_and_workspace(builder, monkeyp
         resources.extend((Path(config.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"]), config.env.workspace))
         raise RuntimeError("create Harness failed")
 
-    monkeypatch.setattr(Factory, "createHarness", staticmethod(fail))
+    monkeypatch.setattr(Factory, "getHarness", staticmethod(fail))
     with pytest.raises(RuntimeError):
         Agent(builder.clits.add(Submit))
     assert len(resources) == 2 and all(not path.exists() for path in resources)

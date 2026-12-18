@@ -310,7 +310,7 @@ def test_cancel_terminates_descendant_before_returning(tmp_path, execution_for, 
 def test_agent_close_waits_for_public_execution_before_releasing_workspace():
     model = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "test")
     provider = ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "http://127.0.0.1", "unused", (model,))
-    builder = AgentConfigBuilder().provider.providers([provider]).provider.model(model)
+    builder = AgentConfigBuilder().provider.provider(provider).provider.model(model)
     agent = Agent(builder)
     execution, workspace = agent.exe, agent.cfg.env.workspace
     entered, release = Event(), Event()
@@ -341,7 +341,7 @@ def test_agent_close_waits_for_public_execution_before_releasing_workspace():
 def test_public_execution_callback_cannot_close_itself():
     model = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "test")
     provider = ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "http://127.0.0.1", "unused", (model,))
-    agent = Agent(AgentConfigBuilder().provider.providers([provider]).provider.model(model))
+    agent = Agent(AgentConfigBuilder().provider.provider(provider).provider.model(model))
     execution, workspace = agent.exe, agent.cfg.env.workspace
     results = []
 

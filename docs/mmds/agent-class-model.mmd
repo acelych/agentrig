@@ -6,15 +6,14 @@ classDiagram
         +exe : Execution
         -_harness : Harness
         -_cli_tools : Dict~String,CliTool~
-        -_cli_socket_dir : Optional~Path~
         -_run_lock : Lock
         -_cancel_lock : Lock
         -_closed : bool
         -_closing : bool
         +__enter__() Agent
         +__exit__(exc_type, exc_val, exc_tb) bool
-        +run(context, prompt) AgentResult
-        +arun(context, prompt) AgentResult
+        +run(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
+        +arun(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
         +copyWorkspace(destination) Optional~Path~
         +tokenUsage(context, unit) Optional~int~
         +cancel()
@@ -22,6 +21,19 @@ classDiagram
         +__del__()
     }
     namespace Misc {
+        class FileType {
+            <<enumeration>>
+            UNKNOWN
+            TEXT
+            IMAGE
+            PDF
+        }
+        class File {
+            <<value object>>
+            +File(path : Path)
+            +path : Path
+            +type : FileType
+        }
         class Json {
             <<stateless mediator>>
             +validate(value)$
@@ -45,6 +57,8 @@ classDiagram
             CANCELLED_INTERRUPT = 201
             TIMEOUT = 300
             UNSUPPORTED = 400
+            UNSUPPORTED_IMAGE = 401
+            UNSUPPORTED_PDF = 402
             REJECTED = 500
             +base() Status
         }
@@ -101,6 +115,7 @@ classDiagram
             OPENAI_COMPATIBLE
         }
         class EnvConfig {
+            +EnvConfig(workspace=None, paths=(), env_vals=None, mode=host, *, owned_paths=(), home, home_contexts, home_cache, cli_socket_dir=None)
             +home : Path
             +home_contexts : Path
             +home_cache : Path
@@ -108,6 +123,7 @@ classDiagram
             +owns_workspace : bool
             +paths : Tuple~Tuple~
             +owned_paths : Tuple~Path~
+            +cli_socket_dir : Optional~Path~
             +mode : String
             -_env_vals : Dict~String,String~
             -_env_lock : Lock
@@ -195,10 +211,8 @@ classDiagram
             +fromJson(value) TurnContext$
         }
         class Prompt {
-            +content : String
-            +files : List~Path~
-            +skills : List~String~
-            +fromInput(value) Prompt$
+            +content : String | List&lt;String | File | Set~String~&gt;
+            +fromInput(value : Prompt | String | List&lt;String | Path | Set~String~&gt;) Prompt$
         }
         class Reasoning {
             +state : ReasoningState
@@ -231,7 +245,7 @@ classDiagram
             +path : Path
             +offset : Optional~int~
             +limit : Optional~int~
-            +content : String
+            +content : String | List&lt;String | File&gt;
             +truncated : bool
         }
         class WriteToolCall {
@@ -302,7 +316,7 @@ classDiagram
             +provider : ProviderConfigBuilder
             +clits : CliToolConfigBuilder
             +readHomeConfig() AgentConfigBuilder$
-            +writeHomeConfig()
+            +writeHomeConfig(*, providers=None)
             +default() AgentConfigBuilder$
             +load(path) AgentConfigBuilder$
             +getProviderList() List~ProviderSpec~$
@@ -312,12 +326,14 @@ classDiagram
         }
         class ProviderConfigBuilder {
             +root : AgentConfigBuilder
-            -_providers : Dict~String,ProviderSpec~
+            -_provider : Optional~ProviderSpec~
             -_model : Optional~ModelSpec~
-            +providers(value)
+            +provider(value)
             +model(value)
+            +validate()
+            +build() ProviderConfig
             +getProvidedModelList(spec, try_efforts=False) Tuple~ModelSpec~$
-            +verified(spec, model=None) bool$
+            +validate(spec, model=None) bool$
         }
         class CliToolConfigBuilder {
             +root : AgentConfigBuilder
@@ -341,6 +357,8 @@ classDiagram
             +paths(value)
             +env_vals(value)
             +mode(value)
+            +validate()
+            +build() EnvConfig
         }
         class HarnessConfigBuilder {
             +root : AgentConfigBuilder
@@ -350,27 +368,23 @@ classDiagram
             +options(value)
             +default(target) AgentConfigBuilder
             +resolveFactory(target=None) Type~HarnessFactory~
+            +validate()
+            +build() HarnessConfig
         }
     }
     namespace HarnessContracts {
-        class RequiredPath {
-            <<value object>>
-            +RequiredPath(path, writable=False, owned=False)
-            +path : Path
-            +writable : bool
-            +owned : bool
-        }
         class HarnessFactory {
             <<abstract factory>>
             +name : String$
-            +validate(builder)$*
+            +canCfgBuilderWorks(builder)$*
             +setCfgBuilderOptions(cfg_builder : AgentConfigBuilder, default=False)$*
             +getProvidedModelList() Tuple~ModelSpec~$
             +getHarnessOptions() Optional~Mapping~$
             +canExecuteCommands(builder) bool$
-            +getPosixRuntimePaths(executable) Tuple~RequiredPath~$
-            +getRequiredPaths(env_vals, home_cache) Tuple~RequiredPath~$
-            +createHarness(config) Harness$*
+            +getPosixRuntimePaths(executable) Tuple~Path~$
+            +getRequiredPaths(env_vals, home_cache) Tuple&lt;Tuple~Path,bool~&gt;$
+            +getOwnedPaths(env_vals, home_cache) Tuple~Path~$
+            +getHarness(config) Harness$*
         }
         class Harness {
             <<abstract>>
@@ -417,7 +431,7 @@ classDiagram
         }
         class OpenCodeContext {
             +document : Mapping
-            +message : Optional~String~
+            +message : String | List~Mapping~ | None
             +system : String
             +workspace : Path
             +session_id : String
@@ -516,6 +530,7 @@ classDiagram
     Agent *-- Execution : exe
     Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
+    Agent ..> Prompt : 规范化本轮输入
     Agent ..> AgentContext : 暂存 Prompt／无主输出时移除
     Agent ..> AgentResult : «create»
     Agent ..> AgentConfigBuilder : 构造参数
@@ -544,7 +559,7 @@ classDiagram
     AgentConfigBuilder *-- ProviderConfigBuilder : provider
     AgentConfigBuilder *-- CliToolConfigBuilder : clits
     CliToolConfigBuilder ..> CliTool : 仅登记类型与业务参数
-    ProviderConfigBuilder *-- "0..*" ProviderSpec : providers
+    ProviderConfigBuilder *-- "0..1" ProviderSpec : provider
     ProviderConfigBuilder *-- "0..1" ModelSpec : model
     AgentConfigBuilder ..> AgentConfig : 构建并移交唯一运行配置
     AgentConfigBuilder ..> Json : 严格解析配置文件文本
@@ -556,8 +571,14 @@ classDiagram
     NativeHarness ..> Json : worker 响应解码
     AgentConfigBuilder ..> HarnessFactory : 从 harness.__all__ 解析／校验
     ProviderConfigBuilder ..> ModelSpec : provider 发现／验证
-    HarnessFactory ..> AgentConfig : createHarness(config)
-    HarnessFactory ..> RequiredPath : declares
+    HarnessFactory ..> AgentConfig : getHarness(config)
+    AgentConfigBuilder ..> ProviderSpec : 全局库读写
+    AgentConfigBuilder ..> HarnessConfig : 固定产品和选项
+    EnvConfigBuilder ..> EnvConfig : build 物化环境并接管资源
+    ProviderConfigBuilder ..> ProviderConfig : build 固定供应商和模型
+    HarnessConfigBuilder ..> HarnessConfig : build 固定产品和选项
+    AgentConfigBuilder ..> ProviderConfig : 固定供应商和模型
+    AgentConfigBuilder ..> EnvConfig : 装配环境并移交资源
     HarnessFactory ..> ModelSpec : 构建期类方法返回
     AgentContext *-- PersistContext : persist
     AgentContext *-- "0..*" TurnContext
@@ -566,7 +587,12 @@ classDiagram
     ToolDesc ..> Json : 校验与复制声明值
     CustomToolDesc --|> ToolDesc
     Prompt --|> TurnContext
-    Prompt ..> PersistContext : skills 按名称引用
+    Prompt ..> PersistContext : content 中的技能按名称引用
+    Prompt o-- "0..*" File : 输入材料
+    ReadToolCall o-- "0..*" File : 工具回执
+    File --> FileType : type
+    NativeSerializer ..> File : 消息片段
+    OpenCodeSerializer ..> File : 消息片段
     Reasoning --|> TurnContext
     Answer --|> TurnContext
     Compaction --|> TurnContext
@@ -602,6 +628,13 @@ classDiagram
     HarnessSerializer ..> PersistContext : deserialize 可选返回本次常驻内容
     HarnessSerializer ..> TurnContext : deserialize 可选返回本次新增列表
     HarnessSerializer ..> HarnessContext : creates／consumes
+    %% 抽象工厂的具体产品按产品族分组，继承关系参与核对，不跨组连线。
+    %% relation: OpenCodeHarness --|> Harness
+    %% relation: OpenCodeSerializer --|> HarnessSerializer
+    %% relation: OpenCodeContext --|> HarnessContext
+    %% relation: NativeHarness --|> Harness
+    %% relation: NativeSerializer --|> HarnessSerializer
+    %% relation: NativeContext --|> HarnessContext
     OpenCodeHarnessFactory --|> HarnessFactory
     OpenCodeHarnessFactory ..> Json : 默认导入显式启用 JSONC
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates

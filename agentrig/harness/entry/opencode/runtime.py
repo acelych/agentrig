@@ -16,7 +16,7 @@ import tempfile
 import warnings
 from uuid import uuid4
 
-from ...base import Harness, HarnessFactory, RequiredPath
+from ...base import Harness, HarnessFactory
 from ....utils.config import ApiFormat, ModelSpec
 from ....utils.misc import Json, Status
 from .serializer import OpenCodeContext, OpenCodeSerializer
@@ -26,13 +26,27 @@ class OpenCodeHarness(Harness):
     """Import a fresh session, run it, and export the resulting history."""
 
     def run(self, execution, hctx, emit) -> Status:
-        def finalStatus(messages):
+        media_types = {"image/png": "image", "image/jpeg": "image", "image/webp": "image", "application/pdf": "pdf"}
+        unsupported = {"image": Status.UNSUPPORTED_IMAGE, "pdf": Status.UNSUPPORTED_PDF}
+
+        def finalStatus(messages, modalities):
             assistants = [item["info"] for item in messages if isinstance(item, dict)
                           and isinstance(item.get("info"), dict) and item["info"].get("role") == "assistant"]
             errors = [info["error"] for info in assistants if info.get("error") is not None]
             if errors:
                 if all(isinstance(error, dict) and error.get("name") == "MessageAbortedError" for error in errors):
                     return Status.CANCELLED
+                codes = []
+                for error in errors:
+                    if not isinstance(error, dict) or error.get("name") != "APIError":
+                        return Status.FAILED
+                    try:
+                        codes.append(Json.loads(error["data"]["responseBody"])["error"]["code"])
+                    except (KeyError, TypeError, ValueError):
+                        return Status.FAILED
+                for modality in modalities:
+                    if all(code in (f"unsupported_{modality}", f"{modality}_not_supported") for code in codes):
+                        return unsupported[modality]
                 return Status.FAILED
             final = messages[-1].get("info") if messages and isinstance(messages[-1], dict) else None
             if not isinstance(final, dict):
@@ -110,28 +124,35 @@ class OpenCodeHarness(Harness):
         agent = options.get("agent", "build")
         provider_id = model.provider if model else "opencode"
         model_id = model.name if model else "default"
+        current_files = hctx.message[:-1] if isinstance(hctx.message, list) else []
+        expected_modalities = {}
+        for message in hctx.document["messages"]:
+            for part in message["parts"]:
+                files = (part,) if part["type"] == "file" else part.get("state", {}).get("attachments", ())
+                for file in files:
+                    expected_modalities.setdefault(media_types[file["mime"]])
+        for file in current_files:
+            expected_modalities.setdefault(media_types[file["mime"]])
+        if self.cfg.env.mode == "sandbox":
+            roots = [hctx.workspace, *(path for path, _ in self.cfg.env.paths)]
+            for file in current_files:
+                path = Path(file["path"])
+                if not any(path.is_relative_to(root.resolve()) for root in roots):
+                    return Status.UNSUPPORTED
         environment = self.cfg.env.getEnv()
         executable = OpenCodeHarnessFactory.executable(environment)
         if executable is None:
             return Status.FAILED
         program = str(executable)
-        for message in hctx.document["messages"]:
-            info = message["info"]
-            if not info.get("summary"):
-                info["agent"] = agent
-            if info["role"] == "user":
-                info["model"] = {"providerID": provider_id, "modelID": model_id}
-            else:
-                info.update({"mode": info["agent"], "providerID": provider_id, "modelID": model_id})
         try:
             overlay = Json.loads(environment.get("OPENCODE_CONFIG_CONTENT", "{}"))
             if not isinstance(overlay, dict):
                 raise ValueError
-            if model and self.cfg.provider.spec is not None:
+            projected = {}
+            if self.cfg.provider.spec is not None:
                 provider = self.cfg.provider.spec
                 models = {item.name: item for item in provider.models}
                 models[model.name] = model
-                projected = {}
                 for item in models.values():
                     entry = {"name": item.name}
                     limit = {}
@@ -149,17 +170,21 @@ class OpenCodeHarness(Harness):
                 provider_options = {"baseURL": provider.gateway, "apiKey": provider.api_key}
                 if provider.headers:
                     provider_options["headers"] = dict(provider.headers)
-                overlay.setdefault("provider", {})[model.provider] = {
+                native = overlay.setdefault("provider", {}).setdefault(model.provider, {})
+                native.update({
                     "npm": "@ai-sdk/openai" if model.api_format == ApiFormat.OPENAI else "@ai-sdk/openai-compatible",
                     "options": provider_options,
-                    "models": projected,
-                }
-            permissions = OpenCodeHarnessFactory.resolvePermissions(
-                options.get("permissions", "deny"), default_deny=True,
-            )
-            if isinstance(permissions, str):
-                permissions = {"*": permissions}
-            permissions.pop("question", None)
+                })
+            # Project the frozen policy in rule order. OpenCode uses the last match.
+            policy = options.get("permissions", "deny")
+            if isinstance(policy, str):
+                policy = {"*": policy}
+            permissions = {} if "*" in policy else {"*": "deny"}
+            for tool, rule in policy.items():
+                if tool != "question":
+                    if isinstance(rule, Mapping):
+                        rule = dict(rule) if "*" in rule else {"*": "deny", **rule}
+                    permissions[tool] = rule
             permissions["question"] = "deny"
             overlay["permission"] = permissions
             overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
@@ -169,23 +194,16 @@ class OpenCodeHarness(Harness):
                 )
         except (ValueError, TypeError, AttributeError):
             return Status.FAILED
-        cache_root = (self.cfg.env.home_cache / "opencode").absolute()
         private_cache = self.cfg.env.mode == "sandbox"
         if private_cache:
-            caches = [path for path in self.cfg.env.owned_paths
-                      if path.parent.name == "opencode" and path.name.startswith("agent-")]
-            if len(caches) != 1:
-                return Status.FAILED
-            cache = caches[0]
+            cache, = self.cfg.env.owned_paths
         else:
-            cache = cache_root
+            cache = (self.cfg.env.home_cache / "opencode").absolute()
         run_dir = None
         try:
-            if any(path.is_symlink() for path in (cache, *cache.parents)):
-                return Status.FAILED
-            if private_cache and not cache.exists():
-                cache.mkdir(parents=True, mode=0o700)
-            elif not private_cache:
+            if not private_cache:
+                if any(path.is_symlink() for path in (cache, *cache.parents)):
+                    return Status.FAILED
                 cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             if any(path.is_symlink() for path in (cache, *cache.parents)) or not cache.is_dir():
                 return Status.FAILED
@@ -193,6 +211,8 @@ class OpenCodeHarness(Harness):
                 return Status.FAILED
             run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=cache))
             env = {"OPENCODE_DISABLE_PRUNE": "1", "npm_config_offline": str(options["npmOffline"]).lower()}
+            if "OPENCODE_DB" not in environment:
+                env["OPENCODE_DB"] = str(run_dir / "session.db")
             if private_cache:
                 for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                                   ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
@@ -232,11 +252,6 @@ class OpenCodeHarness(Harness):
                     return Status.FAILED
                 instructions.append(str(guidance_file))
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay, ensure_ascii=False)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
-                                             prefix="opencode-context-", suffix=".json", delete=False) as stream:
-                filename = Path(stream.name)
-                json.dump(hctx.document, stream, ensure_ascii=False)
-
             probe = execution.execute([program, "--version"], timeout=10, env=env)
             match = OpenCodeHarnessFactory.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
             if probe.status is Status.CANCELLED:
@@ -245,6 +260,84 @@ class OpenCodeHarness(Harness):
                 return Status.TIMEOUT
             if probe.status is not Status.SUCCEEDED or match is None or tuple(map(int, match.groups())) < (1, 19, 4):
                 return Status.FAILED
+            catalog = {}
+            may_read = False
+            for rule, value in permissions.items():
+                pattern = rule.removesuffix(" *").replace("[", "[[]")
+                if os.name == "nt":
+                    pattern = pattern.lower()
+                actions = value.values() if isinstance(value, dict) else (value,)
+                if "allow" in actions and any(fnmatchcase(tool, pattern) for tool in ("read", "task")):
+                    may_read = True
+                    break
+            needs_media = bool(expected_modalities) or may_read
+            if needs_media:
+                listing = execution.execute([program, "models", "--verbose"], timeout=30, env=env)
+                if listing.status is not Status.SUCCEEDED:
+                    return listing.status
+                try:
+                    # The verbose command prints identity lines and indented JSON objects.
+                    for record in re.split(r"(?m)(?<=^})\r?\n(?=\S)", listing.stdout.strip()):
+                        if not record:
+                            continue
+                        identity, _, metadata = record.partition("\n")
+                        item = Json.loads(metadata)
+                        key = (item["providerID"], item["id"])
+                        inputs = item["capabilities"]["input"]
+                        if (identity.rstrip("\r") != "/".join(key) or key in catalog
+                                or not isinstance(inputs, dict)):
+                            return Status.FAILED
+                        catalog[key] = inputs
+                except (KeyError, TypeError, ValueError):
+                    return Status.FAILED
+            if projected:
+                explicit_models = native.setdefault("models", {})
+                if not isinstance(explicit_models, dict):
+                    return Status.FAILED
+                for name, entry in projected.items():
+                    explicit = explicit_models.get(name, {})
+                    if not isinstance(explicit, dict):
+                        return Status.FAILED
+                    if needs_media and (provider_id, name) not in catalog and "modalities" not in explicit:
+                        entry["modalities"] = {"input": ["text", "image", "pdf"], "output": ["text"]}
+                        catalog[(provider_id, name)] = {"image": True, "pdf": True}
+                    explicit_models[name] = {**explicit, **entry}
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay, ensure_ascii=False)
+            if expected_modalities:
+                if model is None:
+                    config = execution.execute([program, "debug", "config"], timeout=30, env=env)
+                    if config.status is not Status.SUCCEEDED:
+                        return config.status
+                    try:
+                        effective = Json.loads(config.stdout)
+                        if not isinstance(effective, dict):
+                            return Status.FAILED
+                        agents = effective.get("agent", {})
+                        selected = agents.get(options.get("agent", effective.get("default_agent", agent)), {})
+                        native_model = selected.get("model", effective.get("model"))
+                    except (ValueError, TypeError, AttributeError):
+                        return Status.FAILED
+                    if not isinstance(native_model, str) or "/" not in native_model:
+                        return Status.UNSUPPORTED
+                    provider_id, model_id = native_model.split("/", 1)
+                inputs = catalog.get((provider_id, model_id), {})
+                for modality in expected_modalities:
+                    if type(inputs.get(modality)) is not bool:
+                        return Status.UNSUPPORTED
+                    if not inputs[modality]:
+                        return unsupported[modality]
+            for message in hctx.document["messages"]:
+                info = message["info"]
+                if not info.get("summary"):
+                    info["agent"] = agent
+                if info["role"] == "user":
+                    info["model"] = {"providerID": provider_id, "modelID": model_id}
+                else:
+                    info.update({"mode": info["agent"], "providerID": provider_id, "modelID": model_id})
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
+                                             prefix="opencode-context-", suffix=".json", delete=False) as stream:
+                filename = Path(stream.name)
+                json.dump(hctx.document, stream, ensure_ascii=False)
             imported = execution.execute([program, "import", str(filename)], timeout=30, env=env)
             if imported.status in (Status.CANCELLED, Status.TIMEOUT):
                 return imported.status
@@ -255,21 +348,27 @@ class OpenCodeHarness(Harness):
                        str(hctx.workspace), "--session", hctx.session_id]
             if "agent" in options or (options.get("promptMode") == "replace" and hctx.system is not None):
                 command.extend(["--agent", agent])
-            if model:
-                command.extend(["--model", f"{model.provider}/{model.name}"])
-                if model.effort:
-                    command.extend(["--variant", model.effort])
+            if model is not None or expected_modalities:
+                command.extend(["--model", f"{provider_id}/{model_id}"])
+            if model is not None and model.effort:
+                command.extend(["--variant", model.effort])
+            malformed_event = False
+
             def receive(line):
+                nonlocal malformed_event
                 if not line.strip():
                     return
                 try:
                     hctx.readEvent(line)
                 except (ValueError, TypeError):
-                    hctx.event_error = True
+                    malformed_event = True
 
-            run = execution.execute(command, stdin=hctx.message or "", env=env, on_stdout=receive)
+            for part in current_files:
+                command.extend(["-f", part["path"]])
+            stdin = hctx.message[-1]["text"] if current_files else hctx.message or ""
+            run = execution.execute(command, stdin=stdin, env=env, on_stdout=receive)
             cancelled = run.status is Status.CANCELLED or execution.cancellationRequested()
-            failed = hctx.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
+            failed = malformed_event or hctx.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
             cleanup = {"cleanup": True} if cancelled else {}
             exported = execution.execute([program, "export", hctx.session_id], timeout=30, env=env, **cleanup)
             cancelled = cancelled or exported.status is Status.CANCELLED or execution.cancellationRequested()
@@ -287,20 +386,52 @@ class OpenCodeHarness(Harness):
             messages = hctx.document["messages"][prefix_size:]
             hctx.document = {"info": hctx.document["info"], "messages": messages,
                              "prefix": hctx.document["messages"][:prefix_size]}
-            terminal = finalStatus(messages)
-            failed = failed or terminal is Status.FAILED or (terminal is Status.CANCELLED and not cancelled)
+            read_status = None
+            for item in messages:
+                if not isinstance(item, dict) or not isinstance(info := item.get("info"), dict):
+                    continue
+                if info.get("role") != "assistant" or not isinstance(parts := item.get("parts"), list):
+                    continue
+                identity = (info.get("providerID"), info.get("modelID"))
+                inputs = catalog.get(identity, {}) if all(isinstance(key, str) for key in identity) else {}
+                for part in parts:
+                    if not isinstance(part, dict) or not isinstance(state := part.get("state"), dict):
+                        continue
+                    attachments = state.get("attachments")
+                    if not isinstance(attachments, list):
+                        continue
+                    for file in attachments:
+                        mime = file.get("mime") if isinstance(file, dict) else None
+                        modality = media_types.get(mime) if isinstance(mime, str) else None
+                        if modality is not None:
+                            expected_modalities.setdefault(modality)
+                        if read_status is None:
+                            allowed = inputs.get(modality)
+                            if modality is None or type(allowed) is not bool:
+                                read_status = Status.UNSUPPORTED
+                            elif not allowed:
+                                read_status = unsupported[modality]
+            terminal = finalStatus(messages, expected_modalities)
+            explicit_rejection = terminal is not None and terminal.base() is Status.UNSUPPORTED
+            failed = malformed_event or (failed and not explicit_rejection) or terminal is Status.FAILED or (
+                terminal is Status.CANCELLED and not cancelled)
+            if terminal is Status.SUCCEEDED and read_status is not None:
+                terminal = read_status
             try:
                 emit(hctx)
             except (ValueError, TypeError):
                 terminal = Status.FAILED
             except EOFError:
                 terminal = Status.CANCELLED if cancelled else Status.FAILED
-            except NotImplementedError:
-                terminal = Status.CANCELLED if cancelled else Status.UNSUPPORTED
+            except NotImplementedError as error:
+                if cancelled:
+                    terminal = Status.CANCELLED
+                elif not explicit_rejection:
+                    terminal = error.args[0] if error.args and isinstance(error.args[0], Status) else Status.UNSUPPORTED
             recoverChildren(messages, cleanup)
             if failed:
                 return Status.FAILED
-            if terminal in (Status.FAILED, Status.UNSUPPORTED):
+            if terminal is not None and terminal.base() in (Status.FAILED, Status.UNSUPPORTED):
                 return terminal
             if cancelled or execution.cancellationRequested():
                 return Status.CANCELLED
@@ -422,7 +553,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
                 if selected is None:
                     warnings.warn("OpenCode default model or variant could not be matched", stacklevel=2)
         cfg_builder.harness.options(options)
-        cfg_builder.provider.providers({}).provider.model(selected)
+        cfg_builder.provider.provider(None).provider.model(selected)
 
     @classmethod
     def resolvePermissions(cls, value, *, allow_ask=False, default_deny=False):
@@ -456,20 +587,20 @@ class OpenCodeHarnessFactory(HarnessFactory):
         return path if path.is_file() and os.access(path, os.X_OK) else None
 
     @classmethod
-    def validate(cls, builder):
+    def canCfgBuilderWorks(cls, builder):
         """Require an executable OpenCode on PATH and valid static configuration.
 
         Host mode verifies OpenCode >= 1.19.4 with a bounded probe during
         validation. Sandbox mode defers that probe to each Harness run, where
         it executes through the configured Execution boundary.
 
-        A provider map requires a selected model with matching provider and API
-        format; without providers OpenCode may use its native configuration.
+        An external provider requires a selected model with matching provider
+        and API format; otherwise OpenCode may use its native configuration.
         Options are npmOffline (boolean), agent (nonempty text), promptMode (append or replace), and
         permissions (allow/deny or recursively nested native objects).
         With an explicit provider, selected efforts must be one of none,
         minimal, low, medium, high, xhigh or max so the overlay can rebuild them as
-        reasoningEffort. Without providers, OpenCode resolves the selected
+        reasoningEffort. Without an external provider, OpenCode resolves the selected
         effort from its native catalog and receives it through --variant.
         Environment PATH selects the executable; OPENCODE_CONFIG and
         OPENCODE_DB identify explicit native resources.
@@ -490,17 +621,17 @@ class OpenCodeHarnessFactory(HarnessFactory):
                 cls.resolvePermissions(options["permissions"])
             except ValueError:
                 invalid.append("harness.options.permissions")
-        providers = builder.provider.providers()
+        provider = builder.provider.provider()
         model = builder.provider.model()
-        if providers:
-            provided.append("provider.providers")
+        if provider is not None:
+            provided.append("provider.provider")
         if model is not None:
             provided.append("model")
-        if providers and model is None:
+        if provider is not None and model is None:
             invalid.append("model")
-        elif providers and (model.provider not in providers or providers[model.provider].api_format != model.api_format):
+        elif provider is not None and (model.provider != provider.name or model.api_format != provider.api_format):
             invalid.extend(("model.provider", "model.api_format"))
-        if model is not None and model.effort is not None and providers:
+        if model is not None and model.effort is not None and provider is not None:
             if model.effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
                 invalid.append("model.effort")
         env = builder.env.env_vals()
@@ -557,11 +688,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
             newline = text.find("\n", index)
             if newline < 0:
                 raise ValueError("Invalid OpenCode model listing identity")
-            identity = text[index:newline].strip()
-            if "/" not in identity:
-                raise ValueError("Invalid OpenCode model listing identity")
-            provider, name = identity.split("/", 1)
-            if not provider or not name or (provider, name) in seen:
+            provider, separator, name = text[index:newline].strip().partition("/")
+            if not separator or not provider or not name or (provider, name) in seen:
                 raise ValueError("Invalid or duplicate OpenCode model identity")
             seen.add((provider, name))
             index = newline + 1
@@ -576,7 +704,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
             api = value.get("api")
             if not isinstance(api, dict) or not isinstance(api.get("npm"), str) or not api["npm"]:
                 raise ValueError("Invalid OpenCode model metadata")
-            npm = api.get("npm")
+            npm = api["npm"]
             if npm == "@ai-sdk/openai":
                 api_format = ApiFormat.OPENAI
             elif npm == "@ai-sdk/openai-compatible":
@@ -586,7 +714,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
             limits, variants = value.get("limit"), value.get("variants", {})
             if not isinstance(limits, dict) or not isinstance(variants, dict):
                 raise ValueError("Invalid OpenCode model metadata")
-            if any(type(limits.get(key)) is not int or limits[key] <= 0 for key in ("context", "output")) or any(not isinstance(key, str) or not key or not isinstance(item, dict) for key, item in variants.items()):
+            if any(type(limits.get(key)) is not int or limits[key] <= 0 for key in ("context", "output")) or any(not key or not isinstance(item, dict) for key, item in variants.items()):
                 raise ValueError("Invalid OpenCode model limits or variants")
             models.append(ModelSpec(provider, api_format, name, tuple(variants), None, limits["context"], limits["output"]))
         return tuple(models)
@@ -619,13 +747,12 @@ class OpenCodeHarnessFactory(HarnessFactory):
         found = cls.executable(env_vals)
         if found is None:
             raise FileNotFoundError("OpenCode executable is unavailable")
-        paths = list(cls.getPosixRuntimePaths(found))
+        paths = [(path, False) for path in cls.getPosixRuntimePaths(found)]
         if env_vals.get("OPENCODE_CONFIG"):
             path = Path(env_vals["OPENCODE_CONFIG"])
             if not path.is_file():
                 raise ValueError("OPENCODE_CONFIG must identify a regular file")
-            paths.append(RequiredPath(path))
-            paths.append(RequiredPath(path.resolve()))
+            paths.extend(((path, False), (path.resolve(), False)))
         db = env_vals.get("OPENCODE_DB")
         if db and db != ":memory:":
             path = Path(db)
@@ -636,14 +763,17 @@ class OpenCodeHarnessFactory(HarnessFactory):
             for entry in parent.iterdir():
                 if entry.name not in allowed or entry.is_symlink() or not stat.S_ISREG(entry.lstat().st_mode):
                     raise ValueError("OPENCODE_DB state directory contains an undeclared resource")
-            paths.append(RequiredPath(parent, True))
+            paths.append((parent, True))
+        return tuple(dict.fromkeys(paths))
+
+    @classmethod
+    def getOwnedPaths(cls, env_vals, home_cache):
         root = Path(home_cache).absolute() / "opencode"
         cache = root / f"agent-{uuid4().hex}"
         while cache.exists() or cache.is_symlink():
             cache = root / f"agent-{uuid4().hex}"
-        paths.append(RequiredPath(cache, True, True))
-        return tuple(dict.fromkeys(paths))
+        return (cache,)
 
     @classmethod
-    def createHarness(cls, config):
+    def getHarness(cls, config):
         return OpenCodeHarness(config, OpenCodeSerializer())

@@ -137,14 +137,15 @@ def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_pat
             provider = ProviderSpec("local", api_format, f"http://127.0.0.1:{server.server_port}/v1", "test-key")
             builder = AgentConfigBuilder().env.workspace(tmp_path).harness.name("native")
             builder.harness.options({"allowedTools": ["run_command"], "requestTimeout": 5})
-            builder.provider.providers([provider]).provider.model(ModelSpec("local", api_format, "booking-model"))
+            builder.provider.provider(provider).provider.model(ModelSpec("local", api_format, "booking-model"))
             builder.clits.add(ReserveSlot).clits.add(RecordBooking)
 
             context = AgentContext()
             context.persist.tools.append(declaration)
             context.persist.instructions.append(guidance)
             with Agent(builder) as agent:
-                socket_dir = Path(agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
+                socket_dir = agent.cfg.env.cli_socket_dir
+                assert agent.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"] == str(socket_dir)
                 assert socket_dir.parent == cli_home / "cache" / "clits"
                 first_prompt = Prompt("Reserve and record a booking.")
                 first = agent.run(context, first_prompt)

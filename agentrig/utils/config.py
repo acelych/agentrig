@@ -212,7 +212,7 @@ class HarnessConfig:
 
 class EnvConfig:
     def __init__(self, workspace=None, paths=(), env_vals=None, mode="host", *,
-                 owned_paths=(), home, home_contexts, home_cache):
+                 owned_paths=(), home, home_contexts, home_cache, cli_socket_dir: Path | None = None):
         for name, value in (("home", home), ("home_contexts", home_contexts),
                             ("home_cache", home_cache)):
             if not isinstance(value, (str, Path)):
@@ -250,6 +250,13 @@ class EnvConfig:
             raise ValueError("EnvConfig owned paths must be unique writable paths")
         if not isinstance(mode, str) or mode not in {"host", "sandbox"}:
             raise ValueError("EnvConfig mode must be host or sandbox")
+        if cli_socket_dir is not None:
+            if not isinstance(cli_socket_dir, Path) or not cli_socket_dir.is_absolute():
+                raise ValueError("EnvConfig cli_socket_dir must be an absolute Path")
+            if cli_socket_dir in normalized_owned:
+                raise ValueError("EnvConfig cli_socket_dir must be separate from owned_paths")
+            if mode == "sandbox" and grants.get(cli_socket_dir) is not True:
+                raise ValueError("EnvConfig cli_socket_dir must have a writable sandbox grant")
         values = {} if env_vals is None else env_vals
         if not isinstance(values, Mapping):
             raise ValueError("Environment must be a mapping")
@@ -258,19 +265,24 @@ class EnvConfig:
                 raise ValueError("Environment names must be nonempty and contain no '=' or NUL")
             if not isinstance(value, str) or "\0" in value:
                 raise ValueError("Environment values must be strings without NUL")
+        effective_env = dict(os.environ) if mode == "host" else {}
+        effective_env.update(values)
+        env_lock = Lock()
+        # Allocate the workspace only after validation and other fallible preparation.
+        effective_workspace = (Path(tempfile.mkdtemp(prefix="agent-workspace-"))
+                               if workspace is None else Path(workspace))
         self.home = normalized_home
         self.home_contexts = normalized_contexts
         self.home_cache = normalized_cache
-        self.workspace = (Path(tempfile.mkdtemp(prefix="agent-workspace-"))
-                          if workspace is None else Path(workspace))
+        self.workspace = effective_workspace
         self.owns_workspace = workspace is None
         self.paths = effective_paths
         self.owned_paths = tuple(normalized_owned)
+        self.cli_socket_dir = cli_socket_dir
         self.mode = mode
         self._closed = False
-        self._env_lock = Lock()
-        self._env_vals = dict(os.environ) if self.mode == "host" else {}
-        self._env_vals.update(values)
+        self._env_lock = env_lock
+        self._env_vals = effective_env
 
     def getEnv(self):
         with self._env_lock:
@@ -299,6 +311,12 @@ class EnvConfig:
             self._env_vals.pop(key, None)
 
     def close(self):
+        if self.cli_socket_dir is not None:
+            try:
+                self.cli_socket_dir.rmdir()
+            except FileNotFoundError:
+                pass
+            self.cli_socket_dir = None
         while self.owned_paths:
             path = self.owned_paths[-1]
             if path.exists() or path.is_symlink():
@@ -312,7 +330,8 @@ class EnvConfig:
         self._closed = True
 
     def __del__(self):
-        if getattr(self, "owns_workspace", False) or getattr(self, "owned_paths", ()):
+        if (getattr(self, "cli_socket_dir", None) is not None
+                or getattr(self, "owns_workspace", False) or getattr(self, "owned_paths", ())):
             try:
                 self.close()
             except Exception as error:

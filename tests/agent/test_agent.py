@@ -8,7 +8,7 @@ from threading import Event, Thread
 import pytest
 
 from agentrig import (
-    Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, CliTool, Compaction, EnvConfigBuilder,
+    Agent, AgentConfigBuilder, AgentContext, Answer, ApiFormat, CliTool, Compaction, EnvConfigBuilder, File,
     ModelSpec, Prompt, ProviderSpec, Reasoning, ReasoningState, Status, SubagentToolCall,
 )
 import agentrig.agent as agent_module
@@ -50,7 +50,7 @@ class Factory(HarnessFactory):
     name = "test-product"
 
     @classmethod
-    def validate(cls, builder):
+    def canCfgBuilderWorks(cls, builder):
         pass
 
     @classmethod
@@ -62,7 +62,7 @@ class Factory(HarnessFactory):
         return True
 
     @classmethod
-    def createHarness(cls, config):
+    def getHarness(cls, config):
         return Product(config, Serializer())
 
 
@@ -215,7 +215,7 @@ def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkey
 def test_input_validation_precedes_append_and_releases_context(agent):
     existing = Prompt("old")
     context = AgentContext(turns=[existing])
-    for bad_prompt in (existing, object()):
+    for bad_prompt in (existing, object(), ("old tuple", []), [set()]):
         with pytest.raises(ValueError):
             agent.run(context, bad_prompt)
         assert context.turns == [existing]
@@ -223,6 +223,24 @@ def test_input_validation_precedes_append_and_releases_context(agent):
         with pytest.raises(RuntimeError):
             agent.arun(context, "locked")
     assert agent.run(context, "recovered").status is Status.SUCCEEDED
+
+
+def test_arun_preserves_input_order_and_does_not_grant_file_access(agent, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    attachment = tmp_path / "figure.png"
+    attachment.touch()
+    context = AgentContext()
+    context.persist.skills["review"] = ("review guidance", "inline guidance")
+    grants = agent.cfg.env.paths
+    result = agent.arun(context, ["before", Path("figure.png"), {"review"}, "after"]).join()
+
+    assert result.status is Status.SUCCEEDED
+    prompt = context.turns[0]
+    assert result.getTurns()[0] is prompt
+    before, material, skills, after = prompt.content
+    assert isinstance(material, File) and material.path == attachment.resolve()
+    assert (before, skills, after) == ("before", {"review"}, "after")
+    assert agent.cfg.env.paths == grants
 
 
 @pytest.mark.parametrize("entry", ["run", "arun"])
@@ -249,8 +267,11 @@ def test_native_run_rejects_compaction_without_replaying_history(tmp_path, monke
     model = ModelSpec("test", api_format, "mock-model")
     provider = ProviderSpec("test", api_format, "https://example.test/v1", "test-key")
     builder = AgentConfigBuilder().harness.name("native").env.workspace(tmp_path)
-    builder.provider.providers([provider]).provider.model(model)
-    prompt = Prompt("start", ["no-longer-present.txt"])
+    builder.provider.provider(provider).provider.model(model)
+    attachment = tmp_path / "no-longer-present.txt"
+    attachment.touch()
+    prompt = Prompt(["start", attachment])
+    attachment.unlink()
     context = AgentContext(turns=[prompt, Compaction("summary", prompt.id)])
     original_turns = tuple(context.turns)
     next_prompt = Prompt("continue")
@@ -270,7 +291,13 @@ def test_native_run_rejects_compaction_without_replaying_history(tmp_path, monke
     assert tuple(context.turns) == original_turns
 
 
-@pytest.mark.parametrize("error, expected", [(NotImplementedError, Status.UNSUPPORTED), (ValueError, Status.FAILED)])
+@pytest.mark.parametrize("error, expected", [
+    (NotImplementedError(), Status.UNSUPPORTED),
+    (NotImplementedError(Status.UNSUPPORTED_IMAGE), Status.UNSUPPORTED_IMAGE),
+    (NotImplementedError(Status.UNSUPPORTED_PDF), Status.UNSUPPORTED_PDF),
+    (NotImplementedError(Status.FAILED), Status.UNSUPPORTED),
+    (ValueError(), Status.FAILED),
+])
 def test_projection_failure_leaves_history_reusable(agent, monkeypatch, error, expected):
     existing = Prompt("old")
     context = AgentContext(turns=[existing])
@@ -281,12 +308,25 @@ def test_projection_failure_leaves_history_reusable(agent, monkeypatch, error, e
 
     with monkeypatch.context() as fault:
         fault.setattr(Serializer, "serialize", fail)
+        if isinstance(error, NotImplementedError):
+            assert agent.tokenUsage(context) is None
         result = agent.run(context, prompt)
     assert result.status is expected
+    assert result.events[-1].status is expected and result.getTurns() == []
     assert context.turns == [existing]
     retry = agent.run(context, prompt)
     assert retry.status is Status.SUCCEEDED
     assert context.turns[1] is prompt
+
+
+@pytest.mark.parametrize("status", [Status.UNSUPPORTED_IMAGE, Status.UNSUPPORTED_PDF])
+def test_product_modal_terminal_passes_through_harness_to_agent(agent, monkeypatch, status):
+    monkeypatch.setattr(Product, "run", lambda self, execution, hctx, emit: status)
+    context = AgentContext()
+    result = agent.arun(context, "input").join()
+    assert result.status is status and result.status.base() is Status.UNSUPPORTED
+    assert result.events[-1].status is status and context.turns == []
+    assert agent._harness.state is HarnessState.READY
 
 
 @pytest.mark.parametrize("with_child", [False, True], ids=["no-output", "child-only"])
@@ -508,7 +548,7 @@ def test_cli_skill_conflict_and_cleanup_after_aborted_round(cli_builder, monkeyp
 
 def test_construction_failure_releases_harness_and_workspace(builder, monkeypatch):
     created = []
-    create = Factory.createHarness
+    create = Factory.getHarness
 
     def create_product(config):
         harness = create(config)
@@ -519,7 +559,7 @@ def test_construction_failure_releases_harness_and_workspace(builder, monkeypatc
         assert config.env.workspace.is_dir()
         raise RuntimeError
 
-    monkeypatch.setattr(Factory, "createHarness", create_product)
+    monkeypatch.setattr(Factory, "getHarness", create_product)
     monkeypatch.setattr(agent_module, "Execution", fail_execution)
     with pytest.raises(RuntimeError):
         Agent(builder)

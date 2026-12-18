@@ -5,7 +5,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from enum import Enum
 import platform
 from pathlib import Path
@@ -25,25 +24,6 @@ if TYPE_CHECKING:
     from ..utils.configbuilder import AgentConfigBuilder
 
 
-@dataclass(frozen=True)
-class RequiredPath:
-    """A product path grant with explicit configuration ownership."""
-
-    path: Path
-    writable: bool = False
-    owned: bool = False
-
-    def __post_init__(self):
-        if not isinstance(self.path, (str, Path)) or isinstance(self.path, str) and not self.path.strip():
-            raise ValueError("RequiredPath path must be a path")
-        if type(self.writable) is not bool or type(self.owned) is not bool:
-            raise ValueError("RequiredPath flags must be bool values")
-        path = Path(self.path)
-        if self.owned and (not self.writable or not path.is_absolute() or ".." in path.parts):
-            raise ValueError("Owned RequiredPath must be a writable absolute path without '..'")
-        object.__setattr__(self, "path", path)
-
-
 class HarnessFactory(ABC):
     """Stateless construction contract for a matching product family."""
 
@@ -51,7 +31,7 @@ class HarnessFactory(ABC):
 
     @classmethod
     @abstractmethod
-    def validate(cls, builder: AgentConfigBuilder) -> None:
+    def canCfgBuilderWorks(cls, builder: AgentConfigBuilder) -> None:
         raise NotImplementedError
 
     @classmethod
@@ -74,11 +54,17 @@ class HarnessFactory(ABC):
         return False
 
     @classmethod
-    def getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[RequiredPath, ...]:
+    def getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[tuple[Path, bool], ...]:
+        """Declare existing sandbox paths and their write permissions."""
         return ()
 
     @classmethod
-    def getPosixRuntimePaths(cls, executable: Path) -> tuple[RequiredPath, ...]:
+    def getOwnedPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[Path, ...]:
+        """Declare exclusive writable cache directories for the builder to create."""
+        return ()
+
+    @classmethod
+    def getPosixRuntimePaths(cls, executable: Path) -> tuple[Path, ...]:
         executable = Path(executable)
         candidates = [executable]
         if executable.exists():
@@ -95,8 +81,8 @@ class HarnessFactory(ABC):
             candidates.extend(Path(root) / loader for root in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"))
             if isinstance(multiarch, str) and multiarch:
                 candidates.append(Path("/lib") / multiarch / loader)
-        verify = ssl.get_default_verify_paths()
-        candidates.extend(Path(value) for value in (verify.openssl_cafile, verify.openssl_capath,
+        cert_paths = ssl.get_default_verify_paths()
+        candidates.extend(Path(value) for value in (cert_paths.openssl_cafile, cert_paths.openssl_capath,
                           "/etc/ssl/certs", "/etc/ssl/cert.pem",
                           "/etc/pki/tls/certs/ca-bundle.crt",
                           "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
@@ -109,14 +95,13 @@ class HarnessFactory(ABC):
             for path in (candidate, candidate.resolve()):
                 if path in forbidden or path.is_relative_to("/proc") or path.is_relative_to("/dev"):
                     continue
-                item = RequiredPath(path)
-                if item not in paths:
-                    paths.append(item)
+                if path not in paths:
+                    paths.append(path)
         return tuple(paths)
 
     @classmethod
     @abstractmethod
-    def createHarness(cls, config: AgentConfig) -> Harness:
+    def getHarness(cls, config: AgentConfig) -> Harness:
         raise NotImplementedError
 
 
@@ -161,6 +146,7 @@ class Harness(ABC):
                 terminal = {
                     Status.SUCCEEDED, Status.FAILED, Status.CANCELLED,
                     Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED,
+                    Status.UNSUPPORTED_IMAGE, Status.UNSUPPORTED_PDF,
                     Status.FAILED_EARLY_EXIT, Status.FAILED_USAGE, Status.CANCELLED_INTERRUPT,
                 }
                 running_children: set[str] = set()
@@ -237,7 +223,10 @@ class Harness(ABC):
                     product = self.serializer.serialize(actx, self.cfg.env.workspace)
                     if not isinstance(product, HarnessContext):
                         raise TypeError("serialize must return a HarnessContext")
-                except NotImplementedError:
+                except NotImplementedError as error:
+                    if (len(error.args) == 1 and isinstance(error.args[0], Status)
+                            and error.args[0].base() is Status.UNSUPPORTED):
+                        return error.args[0]
                     return Status.UNSUPPORTED
                 active = True
                 try:

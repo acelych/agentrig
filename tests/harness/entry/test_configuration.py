@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentrig.harness import RequiredPath
 from agentrig.harness.entry import OpenCodeHarnessFactory
 from agentrig.utils.config import ApiFormat, ModelSpec, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder
@@ -19,7 +18,7 @@ def test_default_overwrites_previous_provider_and_model(monkeypatch, tmp_path):
     previous = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "previous")
     local = ModelSpec("other", ApiFormat.OPENAI, "local")
     builder = AgentConfigBuilder().env.env_vals({"RUNTIME_ONLY": "yes"})
-    builder.provider.providers([provider]).provider.model(previous)
+    builder.provider.provider(provider).provider.model(previous)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
     monkeypatch.setattr(OpenCodeHarnessFactory, "getProvidedModelList", classmethod(lambda cls: (local,)))
@@ -27,13 +26,13 @@ def test_default_overwrites_previous_provider_and_model(monkeypatch, tmp_path):
     builder.harness.default(OpenCodeHarnessFactory)
     assert builder.harness.name() == "opencode"
     assert builder.harness.options() == {"npmOffline": True, "permissions": {"*": "allow", "question": "deny"}, "agent": "reviewer"}
-    assert builder.provider.providers() == {}
+    assert builder.provider.provider() is None
     assert builder.provider.model() == local
     assert builder.env.env_vals() == {"RUNTIME_ONLY": "yes"}
 
     # Caller can chain custom provider and model afterwards via overwrite semantics.
-    builder.provider.providers([provider]).provider.model(previous)
-    assert builder.provider.providers() == {"vendor": provider}
+    builder.provider.provider(provider).provider.model(previous)
+    assert builder.provider.provider() == provider
     assert builder.provider.model() == previous
 
 
@@ -143,12 +142,12 @@ def test_sandbox_default_uses_host_environment_without_model_probe(monkeypatch, 
     env = {"OPENCODE_CONFIG": str(path), "PATH": "/sandbox/bin"}
     builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals(env)
     provider = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")
-    builder.provider.providers([provider]).provider.model(ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "previous"))
+    builder.provider.provider(provider).provider.model(ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "previous"))
     monkeypatch.setattr("agentrig.harness.entry.opencode.runtime.subprocess.run", lambda *args, **kwargs: pytest.fail("sandbox default must not start OpenCode"))
     with pytest.warns(Warning):
         builder.harness.default(OpenCodeHarnessFactory)
     assert builder.provider.model() is None
-    assert builder.provider.providers() == {}
+    assert builder.provider.provider() is None
     assert "agent" not in builder.harness.options()
     assert builder.env.env_vals() == env
 
@@ -182,7 +181,7 @@ def test_host_validation_uses_host_path(monkeypatch):
         "agentrig.harness.entry.opencode.runtime.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="1.19.4", stderr=""),
     )
-    OpenCodeHarnessFactory.validate(AgentConfigBuilder().harness.name("opencode"))
+    OpenCodeHarnessFactory.canCfgBuilderWorks(AgentConfigBuilder().harness.name("opencode"))
     assert seen[0]["PATH"] == "/host/bin"
 
 
@@ -198,11 +197,11 @@ def test_sandbox_validation_defers_version_probe(monkeypatch):
         lambda *args, **kwargs: pytest.fail("sandbox validation must not start OpenCode"),
     )
     builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals({"PATH": "/sandbox/bin"})
-    OpenCodeHarnessFactory.validate(builder.harness.name("opencode"))
+    OpenCodeHarnessFactory.canCfgBuilderWorks(builder.harness.name("opencode"))
     assert seen == [{"PATH": "/sandbox/bin"}]
     builder.harness.options({"npmOffline": "false"})
     with pytest.raises(ValueError):
-        OpenCodeHarnessFactory.validate(builder)
+        OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
 
 @pytest.mark.integration
@@ -216,14 +215,12 @@ def test_required_paths_use_explicit_path_and_precise_cache(monkeypatch, tmp_pat
     with pytest.raises(FileNotFoundError):
         OpenCodeHarnessFactory.getRequiredPaths({}, tmp_path / "cache")
     paths = OpenCodeHarnessFactory.getRequiredPaths({"PATH": str(host)}, tmp_path / "cache")
-    assert RequiredPath(binary) in paths
-    writable = [item.path for item in paths if item.writable]
-    assert len(writable) == 1
-    assert writable[0].parent == (tmp_path / "cache" / "opencode").absolute()
-    assert writable[0].name.startswith("agent-")
-    second = OpenCodeHarnessFactory.getRequiredPaths({"PATH": str(host)}, tmp_path / "cache")
-    assert [item.path for item in second if item.writable] != writable
-    assert RequiredPath((tmp_path / "cache" / "opencode").absolute(), True) not in paths
+    assert (binary, False) in paths
+    assert all(not writable for _, writable in paths)
+    owned, = OpenCodeHarnessFactory.getOwnedPaths({}, tmp_path / "cache")
+    assert owned.parent == tmp_path / "cache" / "opencode"
+    assert owned.name.startswith("agent-")
+    assert OpenCodeHarnessFactory.getOwnedPaths({}, tmp_path / "cache") != (owned,)
     assert not (tmp_path / "cache").exists()
 
 
@@ -237,7 +234,7 @@ def test_required_paths_include_explicit_config_link_target(tmp_path):
     link = tmp_path / "config.json"
     link.symlink_to(target)
     paths = OpenCodeHarnessFactory.getRequiredPaths({"PATH": str(tmp_path), "OPENCODE_CONFIG": str(link)}, tmp_path / "cache")
-    assert {RequiredPath(link), RequiredPath(target)} <= set(paths)
+    assert {(link, False), (target, False)} <= set(paths)
 
 
 @pytest.mark.unit
@@ -252,7 +249,7 @@ def test_unknown_option_fails_without_disclosing_values(monkeypatch):
     builder = AgentConfigBuilder().harness.name("opencode").harness.options({"unknown": "secret-value"})
     monkeypatch.setattr("shutil.which", lambda *args, **kwargs: None)
     with pytest.raises(ValueError) as error:
-        OpenCodeHarnessFactory.validate(builder)
+        OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
     assert "harness.options" in str(error.value)
     assert "secret-value" not in str(error.value)
 
@@ -263,24 +260,24 @@ def test_interactive_permissions_are_rejected(monkeypatch, permissions):
     builder = AgentConfigBuilder().harness.name("opencode").harness.options({"permissions": permissions})
     monkeypatch.setattr("shutil.which", lambda *args, **kwargs: None)
     with pytest.raises(ValueError, match="harness.options.permissions"):
-        OpenCodeHarnessFactory.validate(builder)
+        OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
 
 @pytest.mark.unit
 def test_selected_unknown_effort_fails_closed(monkeypatch):
     model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("custom",), "custom")
     builder = AgentConfigBuilder().harness.name("opencode").provider.model(model)
-    builder.provider.providers({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")})
+    builder.provider.provider(ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret"))
     monkeypatch.setattr("shutil.which", lambda *args, **kwargs: None)
     with pytest.raises(ValueError, match="model.effort"):
-        OpenCodeHarnessFactory.validate(builder)
+        OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
 
 @pytest.mark.unit
 def test_max_effort_is_accepted_with_provider_overlay(monkeypatch):
     model = ModelSpec("vendor", ApiFormat.OPENAI, "model", ("high", "max"), "max")
     builder = AgentConfigBuilder().harness.name("opencode").provider.model(model)
-    builder.provider.providers({"vendor": ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")})
+    builder.provider.provider(ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret"))
     monkeypatch.setattr(
         OpenCodeHarnessFactory, "executable",
         staticmethod(lambda env: Path("/opt/opencode")),
@@ -289,7 +286,7 @@ def test_max_effort_is_accepted_with_provider_overlay(monkeypatch):
         "agentrig.harness.entry.opencode.runtime.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="1.19.4", stderr=""),
     )
-    OpenCodeHarnessFactory.validate(builder)
+    OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
 
 @pytest.mark.unit
@@ -307,7 +304,7 @@ def test_native_catalog_effort_is_forwarded_without_provider_overlay(monkeypatch
         ),
     )
 
-    OpenCodeHarnessFactory.validate(builder)
+    OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
 
 @pytest.mark.unit
@@ -326,7 +323,7 @@ def test_host_validation_reports_clear_version_reason_without_leaking_output(mon
         lambda *args, **kwargs: probe_result,
     )
     with pytest.raises(ValueError) as error:
-        OpenCodeHarnessFactory.validate(AgentConfigBuilder().harness.name("opencode"))
+        OpenCodeHarnessFactory.canCfgBuilderWorks(AgentConfigBuilder().harness.name("opencode"))
     message = str(error.value)
     assert expected in message
     assert "secret" not in message
@@ -346,4 +343,4 @@ def test_host_validation_reports_version_probe_timeout(monkeypatch):
 
     monkeypatch.setattr("agentrig.harness.entry.opencode.runtime.subprocess.run", raise_timeout)
     with pytest.raises(ValueError, match="probe timed out after 10 seconds"):
-        OpenCodeHarnessFactory.validate(AgentConfigBuilder().harness.name("opencode"))
+        OpenCodeHarnessFactory.canCfgBuilderWorks(AgentConfigBuilder().harness.name("opencode"))

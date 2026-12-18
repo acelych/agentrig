@@ -110,7 +110,7 @@ def test_default_ask_permissions_allow_commands_and_validate(isolatedOpenCodeDef
     builder.harness.default(OpenCodeHarnessFactory)
     assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert list(builder.harness.options()["permissions"].items())[-1] == ("question", "deny")
-    OpenCodeHarnessFactory.validate(builder)
+    OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
 
 @pytest.mark.integration
@@ -158,8 +158,12 @@ def test_projection_rejects_unsupported_reasoning_and_missing_files(tmp_path):
     serializer = OpenCodeSerializer()
     with pytest.raises(NotImplementedError):
         serializer.serialize(AgentContext(turns=[Reasoning(ReasoningState.SUMMARY, "summary"), Prompt("go")]), tmp_path)
-    with pytest.raises(ValueError):
-        serializer.serialize(AgentContext(turns=[Prompt("go", ["missing.txt"])]), tmp_path)
+    material = tmp_path / "missing.txt"
+    material.touch()
+    prompt = Prompt(["go", material])
+    material.unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        serializer.serialize(AgentContext(turns=[prompt]), tmp_path)
     context = AgentContext()
     context.persist.instructions.append(Path("CLAUDE.md"))
     with pytest.raises(ValueError):
@@ -169,7 +173,7 @@ def test_projection_rejects_unsupported_reasoning_and_missing_files(tmp_path):
 @pytest.mark.unit
 def test_token_usage_accepts_a_completed_history(tmp_path):
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("question"), Answer("answer")])
 
     assert harness.tokenUsage(context, "tokens") is None
@@ -197,6 +201,26 @@ def replayedPart(serializer, tmp_path, turn):
         AgentContext(turns=[Prompt("old"), turn, Prompt("next")]), tmp_path,
     )
     return replay.document["messages"][-1]["parts"][0]
+
+
+@pytest.mark.unit
+def test_read_attachment_cannot_reopen_a_symlink_outside_workspace(tmp_path, monkeypatch):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    outside = tmp_path / "outside.png"
+    outside.touch()
+    linked = workspace / "linked.png"
+    linked.symlink_to(outside)
+    monkeypatch.setattr(OpenCodeSerializer, "_readFile", staticmethod(
+        lambda *_: pytest.fail("OpenCode tried to reopen the tool path"),
+    ))
+    state = {
+        "status": "completed", "input": {"filePath": linked.name},
+        "output": "Image read successfully", "metadata": {"truncated": False},
+        "attachments": [{"type": "file", "mime": "image/png", "url": "data:image/png;base64,AA=="}],
+    }
+    with pytest.raises(NotImplementedError, match="outside the workspace"):
+        toolFromExport(workspace, "read", state)
 
 
 def nativeMessage(session, identifier, role, parts, **info):
@@ -438,6 +462,24 @@ def test_skills_remain_validated_path_references(tmp_path):
         OpenCodeSerializer().serialize(context, tmp_path)
 
 
+@pytest.mark.unit
+def test_opencode_keeps_data_prefixed_file_as_text(tmp_path):
+    path = tmp_path / "notes.pdf"
+    text = "data:text/plain;base64,SGVsbG8="
+    path.write_text(text, encoding="utf-8")
+    serializer = OpenCodeSerializer()
+    projected = serializer.serialize(AgentContext(turns=[Prompt([path])]), tmp_path)
+    assert Json.loads(projected.message) == {"path": str(path), "content": text}
+
+    context = AgentContext(persist=PersistContext(instructions=[Path(path.name)]))
+    literal = "data:application/pdf;base64,SGVsbG8="
+    path.write_text(literal, encoding="utf-8")
+    assert Json.loads(serializer.serialize(context, tmp_path).system)["instructions"][0]["content"] == literal
+    path.write_bytes(b"%PDF-1.4\nstartxref\n0\n%%EOF\n")
+    with pytest.raises(ValueError, match="instruction must be UTF-8 text"):
+        serializer.serialize(context, tmp_path)
+
+
 @pytest.mark.integration
 def test_host_serializer_reads_explicit_material_outside_sandbox_grants(tmp_path):
     workspace = tmp_path / "workspace"
@@ -448,7 +490,7 @@ def test_host_serializer_reads_explicit_material_outside_sandbox_grants(tmp_path
     context = AgentContext()
     context.persist.instructions.append(material)
     try:
-        harness = OpenCodeHarnessFactory.createHarness(config)
+        harness = OpenCodeHarnessFactory.getHarness(config)
         assert harness.tokenUsage(context, "tokens") is None
     finally:
         config.close()
@@ -457,10 +499,10 @@ def test_host_serializer_reads_explicit_material_outside_sandbox_grants(tmp_path
 @pytest.mark.integration
 def test_prompt_skill_is_projected_and_unknown_skill_rejected(tmp_path):
     (tmp_path / "skill").mkdir()
-    context = AgentContext(turns=[Prompt("go", skills=["example"])])
+    context = AgentContext(turns=[Prompt(["go", {"example"}])])
     context.persist.skills["example"] = ("Use it", Path("skill"))
     assert '"name": "example"' in OpenCodeSerializer().serialize(context, tmp_path).message
-    context.turns[-1].skills.append("missing")
+    context.turns[-1].content[-1].add("missing")
     with pytest.raises(ValueError):
         OpenCodeSerializer().serialize(context, tmp_path)
 
@@ -679,6 +721,8 @@ class ScriptedExecution:
         self.calls.append((argv, kwargs))
         if argv[1] == "--version":
             return ExecutionResult(Status.SUCCEEDED, 0, "1.19.4")
+        if argv[1] == "models":
+            return ExecutionResult(Status.SUCCEEDED, 0, "")
         if argv[1] == "import":
             from pathlib import Path
             self.imported = Json.readFile(Path(argv[2]))
@@ -819,7 +863,7 @@ def test_nested_subagent_exports_are_independent_and_deduplicated(tmp_path, unfi
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(document))
 
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     persist = PersistContext("caller guidance", ["caller instruction"])
     history = (Prompt("old"), Answer("old answer"), Prompt("go"))
     source = AgentContext(persist=persist, turns=list(history))
@@ -899,25 +943,24 @@ def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_ev
     model = ModelSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "model", ("high",), "high", 8192, 512)
     spec = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")
     config = agentConfig(tmp_path, spec=spec, model=model)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("question")])
     execution = ScriptedExecution(status, error_event)
     result = AgentResult()
     assert runScript(harness, context, execution, result) is expected
     assert result.getTurns() == context.turns
+    assert [argv[1] for argv, _ in execution.calls] == ["--version", "import", "run", "export"]
     if status == Status.CANCELLED:
-        assert [call[0][1] for call in execution.calls] == ["--version", "import", "run", "export"]
         assert execution.calls[-1][1]["timeout"] == 30
         assert execution.calls[-1][1]["cleanup"] is True
         assert execution.cancelled
         assert len(context.turns) == 5 and context.turns[1].content == "answer"
         assert isinstance(context.turns[3], BashToolCall)
     else:
-        assert [call[0][1] for call in execution.calls] == ["--version", "import", "run", "export"]
         assert "cleanup" not in execution.calls[-1][1]
         assert len(context.turns) == 2
         assert isinstance(context.turns[1], Answer) and context.turns[1].content == "answer"
-    run, args = execution.calls[2]
+    run, args = execution.calls[-2]
     assert args["stdin"] == "question" and run[run.index("--variant") + 1] == "high"
     assert args["env"]["OPENCODE_DISABLE_PRUNE"] == "1"
     assert all(kwargs["env"]["npm_config_offline"] == "true" for _, kwargs in execution.calls)
@@ -937,7 +980,7 @@ def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_ev
 def test_run_cache_is_isolated_and_cleaned(tmp_path, status, error_event):
     config = agentConfig(tmp_path, mode="sandbox",
                          env_vals={"HOME": "/explicit", "OPENCODE_DB": ":memory:"})
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     keys = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR")
 
     class InspectExecution(ScriptedExecution):
@@ -969,7 +1012,7 @@ def test_run_cache_is_isolated_and_cleaned(tmp_path, status, error_event):
 @pytest.mark.parametrize("warning_as_error", [False, True])
 def test_cleanup_failure_does_not_replace_run_result(tmp_path, monkeypatch, warning_as_error):
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
 
     def fail(_path):
@@ -985,14 +1028,14 @@ def test_cleanup_failure_does_not_replace_run_result(tmp_path, monkeypatch, warn
 
 
 @pytest.mark.integration
-def test_sandbox_recreates_deleted_owned_cache(tmp_path):
+def test_sandbox_rejects_deleted_owned_cache(tmp_path):
     config = agentConfig(tmp_path, mode="sandbox")
     cache = config.env.owned_paths[0]
     shutil.rmtree(cache)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
-    assert runScript(harness, context, ScriptedExecution()) is Status.SUCCEEDED
-    assert cache.is_dir() and not list(cache.iterdir())
+    assert runScript(harness, context, ScriptedExecution()) is Status.FAILED
+    assert not cache.exists()
 
 
 @pytest.mark.integration
@@ -1001,7 +1044,7 @@ def test_sandbox_owned_cache_survives_process_chdir(tmp_path, monkeypatch):
     other = tmp_path / "other"
     other.mkdir()
     monkeypatch.chdir(other)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     assert runScript(harness, context, ScriptedExecution()) is Status.SUCCEEDED
 
@@ -1010,7 +1053,7 @@ def test_sandbox_owned_cache_survives_process_chdir(tmp_path, monkeypatch):
 def test_sandbox_rejects_stale_private_cache_data(tmp_path):
     config = agentConfig(tmp_path, mode="sandbox")
     (config.env.owned_paths[0] / "stale").write_text("private", encoding="utf-8")
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = ScriptedExecution()
     assert runScript(harness, context, execution) is Status.FAILED
@@ -1028,7 +1071,7 @@ def test_sandbox_uses_owned_cache_when_caller_grant_has_same_shape(tmp_path):
         tmp_path, mode="sandbox", paths=((owned, True), (caller, True)),
         owned_paths=(owned,),
     )
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     assert runScript(harness, context, ScriptedExecution()) is Status.SUCCEEDED
     assert not list(owned.iterdir())
@@ -1037,7 +1080,7 @@ def test_sandbox_uses_owned_cache_when_caller_grant_has_same_shape(tmp_path):
 @pytest.mark.integration
 def test_sandbox_requires_one_private_cache_grant(tmp_path):
     config = agentConfig(tmp_path, mode="sandbox", owned_paths=())
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = ScriptedExecution()
     assert runScript(harness, context, execution) is Status.FAILED
@@ -1047,7 +1090,7 @@ def test_sandbox_requires_one_private_cache_grant(tmp_path):
 @pytest.mark.integration
 def test_repeated_runs_probe_each_time_and_fail_before_import(tmp_path):
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     class Probes(ScriptedExecution):
         def execute(self, argv, **kwargs):
             if argv[1] == "--version" and self.calls:
@@ -1065,7 +1108,7 @@ def test_repeated_runs_probe_each_time_and_fail_before_import(tmp_path):
 def test_sandbox_home_defaults_and_explicit_overrides(tmp_path):
     overrides = {"XDG_DATA_HOME": "/custom/data", "TMPDIR": "/custom/tmp", "OPENCODE_CONFIG": "/custom/config", "OPENCODE_DB": "/custom/db"}
     config = agentConfig(tmp_path, mode="sandbox", env_vals=overrides, options={"npmOffline": False})
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     keys = ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR")
 
     class InspectExecution(ScriptedExecution):
@@ -1093,7 +1136,7 @@ def test_symlink_cache_is_rejected_before_creating_run(tmp_path):
     target = tmp_path / "target"
     target.mkdir()
     (config.env.home_cache / "opencode").symlink_to(target, target_is_directory=True)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = ScriptedExecution()
     assert runScript(harness, context, execution) is Status.FAILED
@@ -1114,11 +1157,11 @@ def test_permission_overlay_disables_question_for_selected_agent(tmp_path, permi
     host = {"permission": {"question": "allow"}, "agent": {"review": {"permission": "ask"}}}
     config = agentConfig(tmp_path, options=options,
                          env_vals={"OPENCODE_CONFIG_CONTENT": json.dumps(host)})
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = ScriptedExecution()
     assert runScript(harness, context, execution) is Status.SUCCEEDED
-    argv, kwargs = execution.calls[2]
+    argv, kwargs = execution.calls[-2]
     assert argv[argv.index("--agent") + 1] == "review"
     overlay = Json.loads(kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
     for policy in (overlay["permission"], overlay["agent"]["review"]["permission"]):
@@ -1131,7 +1174,7 @@ def test_session_permission_expands_cli_home_and_preserves_literal_command_keys(
         "*": "allow", "bash": {"question": "allow", "todowrite": "allow"},
         "read": {"~/one": "allow", "$HOME/two": "allow"},
     }})
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = ScriptedExecution()
     assert runScript(harness, context, execution) is Status.SUCCEEDED
@@ -1181,7 +1224,7 @@ def test_events_reject_foreign_session_and_keep_prior_parts(tmp_path):
 ])
 def test_export_reconciles_streamed_parts(tmp_path, export_options, expected):
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     result = AgentResult()
     assert runScript(harness, context, ScriptedExecution(**export_options), result) is expected
@@ -1248,7 +1291,7 @@ def test_bad_export_after_answer_delivers_verified_prefix(tmp_path, parts, extra
             export["messages"].extend(extra_messages)
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     result = AgentResult()
     assert runScript(harness, context, BadExport(run_status=run_status), result) is expected
@@ -1278,8 +1321,6 @@ def test_export_preserves_unknown_tool_and_stops_at_incomplete_record(tmp_path, 
             state = {
                 "status": "completed", "input": request, "output": output, "title": "Extension review",
                 "metadata": {"details": [1, None]}, "time": {"start": 1, "end": 2},
-                "attachments": [{**links, "id": "prt_attachment", "type": "file", "mime": "text/plain",
-                                 "url": "data:text/plain;base64,b2s="}],
             }
             part = {**tool, **links, "state": state, "id": "prt_extension"}
             reply["parts"].append(part)
@@ -1296,7 +1337,7 @@ def test_export_preserves_unknown_tool_and_stops_at_incomplete_record(tmp_path, 
             ], parentID="msg_prompt", finish="stop"))
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(document))
 
-    harness = OpenCodeHarnessFactory.createHarness(agentConfig(tmp_path))
+    harness = OpenCodeHarnessFactory.getHarness(agentConfig(tmp_path))
     prompt = Prompt("go")
     context = AgentContext(turns=[prompt])
     result = AgentResult()
@@ -1355,7 +1396,7 @@ def test_duplicate_ids_stop_writeback(tmp_path, monkeypatch, duplicate):
                 reply["parts"][0]["id"] = self.imported["messages"][1]["parts"][0]["id"]
             return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(export))
 
-    harness = OpenCodeHarnessFactory.createHarness(agentConfig(tmp_path))
+    harness = OpenCodeHarnessFactory.getHarness(agentConfig(tmp_path))
     prompt = Prompt("go")
     history = [Prompt("old"), Answer("old answer"), prompt]
     context = AgentContext(turns=history.copy())
@@ -1544,7 +1585,7 @@ def test_second_cancel_interrupts_export_without_delivering_cached_parts(tmp_pat
                 self.cancelled_at_export = self.cancellationRequested()
             return super().execute(argv, **kwargs)
 
-    harness = OpenCodeHarnessFactory.createHarness(agentConfig(tmp_path))
+    harness = OpenCodeHarnessFactory.getHarness(agentConfig(tmp_path))
     context = AgentContext(turns=[Prompt("go")])
     execution = InterruptedExport(run_status=Status.CANCELLED, export_status=Status.CANCELLED)
     result = AgentResult()
@@ -1583,7 +1624,7 @@ def test_version_probe_blocks_import(tmp_path, probe, expected):
             self.calls.append((argv, kwargs))
             return probe
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = FailedProbe()
     assert runScript(harness, context, execution) is expected
@@ -1597,7 +1638,7 @@ def test_cancelled_probe_stops_before_import_and_cleans(tmp_path):
             self.calls.append((argv, kwargs))
             return ExecutionResult(Status.CANCELLED, None)
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     execution = CancelledProbe()
     assert runScript(harness, context, execution) is Status.CANCELLED
@@ -1618,7 +1659,7 @@ def test_completed_run_events_require_successful_export(
     tmp_path, run_status, export_status, expected,
 ):
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("question")])
     execution = ScriptedExecution(run_status=run_status, export_status=export_status)
 
@@ -1635,7 +1676,7 @@ def test_completed_run_events_require_successful_export(
 ])
 def test_tool_state_and_session_finish_determine_outcome(tmp_path, finish, tool_state, expected):
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     assert runScript(harness, context, ScriptedExecution(finish=finish, tool_state=tool_state)) is expected
 
@@ -1665,7 +1706,7 @@ def test_cancelled_export_distinguishes_bad_tool_identity_from_unfinished_tool(t
                 return ExecutionResult(Status.SUCCEEDED, 0, json.dumps(document))
             return response
 
-    harness = OpenCodeHarnessFactory.createHarness(agentConfig(tmp_path))
+    harness = OpenCodeHarnessFactory.getHarness(agentConfig(tmp_path))
     context = AgentContext(turns=[Prompt("go")])
     result = AgentResult()
     assert runScript(harness, context, CancelledWithTool(), result) is expected
@@ -1699,7 +1740,7 @@ def test_cancelled_run_with_independently_malformed_part_fails(tmp_path):
             return super().execute(argv, **kwargs)
 
     config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
     assert runScript(harness, context, CancelledWithBadPart()) is Status.FAILED
 
@@ -1716,11 +1757,12 @@ def test_provider_overlay_includes_custom_headers_when_present(tmp_path):
         {"x-api-vkey": "vk-secret"},
     )
     config = agentConfig(tmp_path, spec=spec, model=model)
-    harness = OpenCodeHarnessFactory.createHarness(config)
+    harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("question")])
     execution = ScriptedExecution()
     assert runScript(harness, context, execution) is Status.SUCCEEDED
-    overlay = Json.loads(execution.calls[2][1]["env"]["OPENCODE_CONFIG_CONTENT"])
+    run = next(kwargs for argv, kwargs in execution.calls if argv[1] == "run")
+    overlay = Json.loads(run["env"]["OPENCODE_CONFIG_CONTENT"])
     assert overlay["provider"]["cannbot"]["options"] == {
         "baseURL": "https://cannbot.hicann.cn/gateway/compatible-mode/v1",
         "apiKey": "jwt-secret",

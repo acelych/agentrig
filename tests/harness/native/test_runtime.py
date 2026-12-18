@@ -55,8 +55,8 @@ def harness(tmp_path, allowed=(), timeout=60):
     spec = ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")
     builder = AgentConfigBuilder().env.workspace(tmp_path)
     builder.harness.options({"allowedTools": list(allowed), "requestTimeout": timeout})
-    builder.provider.providers([spec]).provider.model(model)
-    return NativeHarnessFactory.createHarness(builder.build())
+    builder.provider.provider(spec).provider.model(model)
+    return NativeHarnessFactory.getHarness(builder.build())
 
 
 def call(id="c", arguments='{"argv":["false"]}'):
@@ -94,8 +94,12 @@ def test_compacted_opencode_history_cannot_be_counted_by_native(tmp_path):
 
 def test_native_token_usage_still_validates_projected_material(tmp_path):
     product = harness(tmp_path)
+    material = tmp_path / "material.txt"
+    material.write_text("body", encoding="utf-8")
+    context = AgentContext(turns=[Prompt(["work", material])])
+    material.unlink()
     with pytest.raises(ValueError):
-        product.tokenUsage(AgentContext(turns=[Prompt("work", ["missing.txt"])]), "tokens")
+        product.tokenUsage(context, "tokens")
 
 
 def test_tool_loop_delivers_completed_turns(tmp_path):
@@ -343,7 +347,7 @@ def test_reasoning_alias_and_extra_gateway_fields_succeed_end_to_end(tmp_path):
 def test_agent_owns_prompt_commit_and_main_terminal_status(tmp_path, monkeypatch):
     model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m")
     spec = ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")
-    builder = AgentConfigBuilder().env.workspace(tmp_path).provider.providers([spec]).provider.model(model)
+    builder = AgentConfigBuilder().env.workspace(tmp_path).provider.provider(spec).provider.model(model)
     timeout = ExecutionResult(Status.TIMEOUT, None, error="deadline")
     execution = ScriptedExecution([timeout, KeyboardInterrupt(), completion("one"), completion("two")])
     context = AgentContext()

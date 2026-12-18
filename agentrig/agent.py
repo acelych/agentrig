@@ -1,11 +1,7 @@
 """The configured work subject and its result value."""
 
-import os
 from pathlib import Path
 import shutil
-import sys
-import sysconfig
-import tempfile
 from threading import Event, Lock, Thread
 from typing import Literal
 import warnings
@@ -37,65 +33,12 @@ class Agent:
         self.exe = None
         self.cfg = None
         self._cli_tools: dict[str, CliTool] = {}
-        self._cli_socket_dir: Path | None = None
         try:
-            declarations = builder.clits.tools()
-            factory = builder.harness.resolveFactory()
-            if declarations:
-                if not factory.canExecuteCommands(builder):
-                    raise ValueError("CLI tools require explicit Harness command execution permission")
-                runtime_builder = AgentConfigBuilder(builder)
-                declared_paths = runtime_builder.env.paths()
-                declared_env = runtime_builder.env.env_vals()
-                socket_root = Path(runtime_builder.env.HOME_CACHE).absolute() / "clits"
-                socket_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                self._cli_socket_dir = Path(tempfile.mkdtemp(prefix="", dir=socket_root))
-                self._cli_socket_dir.chmod(0o700)
-                # Leave room for the terminator in sockaddr_un.sun_path.
-                socket_path_limit = 107 if sys.platform.startswith("linux") else 103
-                for name in declarations:
-                    socket_path = self._cli_socket_dir / f"{name}.sock"
-                    if len(os.fsencode(socket_path)) > socket_path_limit:
-                        raise ValueError(
-                            f"CLI tool socket path is too long ({socket_path_limit} bytes maximum): {socket_path}"
-                        )
-                env = declared_env.copy()
-                path = env.get("PATH", os.environ.get("PATH", ""))
-                env.update(
-                    PATH=os.pathsep.join((str(_CLITS_DIR), path)) if path else str(_CLITS_DIR),
-                    AGENTRIG_TOOL=str(_CLITS_DIR / "AGENTRIG_TOOL"),
-                    AGENTRIG_TOOL_SOCKET_DIR=str(self._cli_socket_dir),
-                    AGENTRIG_TOOL_PYTHON=sys.executable,
-                    AGENTRIG_TOOL_CLIENT=str(_CLITS_DIR / "client.py"),
-                )
-                runtime_builder.env.env_vals(env)
-                if runtime_builder.env.mode() == "sandbox":
-                    shell = Path("/bin/sh")
-                    read_only = [_CLITS_DIR, shell, shell.resolve(strict=True)]
-                    read_only.extend(item.path for item in factory.getPosixRuntimePaths(Path(sys.executable)))
-                    for value in (
-                        sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"),
-                        sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("LIBPL"),
-                    ):
-                        if isinstance(value, str) and value and (path := Path(value)).exists():
-                            read_only.extend((path, path.resolve()))
-                    workspace = runtime_builder.env.workspace()
-                    if workspace in read_only:
-                        raise ValueError(f"Conflicting path permissions: {workspace}")
-                    runtime_builder.env.paths((
-                        *declared_paths,
-                        *((path, False) for path in dict.fromkeys(read_only)),
-                        (self._cli_socket_dir, True),
-                    ))
-                self.cfg = runtime_builder.build()
-                # Keep CLI overlays in cfg.env and out of the derivation blueprint.
-                self.cfg.builder.env.paths(declared_paths)
-                self.cfg.builder.env.env_vals(declared_env)
-            else:
-                self.cfg = builder.build()
-            self._harness = factory.createHarness(self.cfg)
+            self.cfg = builder.build()
+            factory = self.cfg.builder.harness.resolveFactory()
+            self._harness = factory.getHarness(self.cfg)
             self.exe = Execution(self.cfg)
-            for name, (tool_type, args, kwargs) in declarations.items():
+            for name, (tool_type, args, kwargs) in self.cfg.builder.clits.tools().items():
                 self._cli_tools[name] = tool_type(self.cfg, *args, **kwargs)
         except BaseException as error:
             try:
@@ -165,8 +108,7 @@ class Agent:
 
     def run(
         self, context: AgentContext,
-        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
-        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
+        prompt: Prompt | str | list[str | Path | set[str]],
     ) -> AgentResult:
         """Run a round and return its result after cleanup."""
         result = self.arun(context, prompt)
@@ -192,8 +134,7 @@ class Agent:
 
     def arun(
         self, context: AgentContext,
-        prompt: Prompt | str | tuple[str, list[str | Path] | tuple[str | Path, ...]]
-        | tuple[str, list[str | Path] | tuple[str | Path, ...], list[str]],
+        prompt: Prompt | str | list[str | Path | set[str]],
     ) -> AgentResult:
         """Start a round and return its result while the worker runs."""
         if not isinstance(context, AgentContext):
@@ -311,7 +252,7 @@ class Agent:
                 for name, tool in self._cli_tools.items():
                     if self.exe.cancellationRequested():
                         break
-                    record = tool.start(self._cli_socket_dir / f"{name}.sock")
+                    record = tool.start(self.cfg.env.cli_socket_dir / f"{name}.sock")
                     started.append((name, tool))
                     if not isinstance(record, CliToolResult) or record.name != name:
                         raise ValueError(f"CLI tool {name} returned an invalid round record")
@@ -440,12 +381,6 @@ class Agent:
             if self.exe is not None:
                 self.exe.close()
                 self.exe = None
-            if self._cli_socket_dir is not None:
-                try:
-                    self._cli_socket_dir.rmdir()
-                except FileNotFoundError:
-                    pass
-                self._cli_socket_dir = None
             if self.cfg is not None:
                 self.cfg.close()
             self._cli_tools.clear()

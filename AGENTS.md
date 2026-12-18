@@ -2,7 +2,17 @@
 
 开展设计、审查或修改文档／代码前，先阅读 [设计契约](docs/AGENT.md)、[设计哲学与设计模式](docs/PHILOSOPHY.md) 与 [类模型](docs/mmds/agent-class-model.mmd)。`AGENT.md` 定义通用执行包的公开契约与边界，`PHILOSOPHY.md` 阐明软件本体论、五种对象范畴与模式取舍，`docs/mmds/agent-class-model.mmd` 是结构模型基线。
 
-遇到设计冲突或确需人工决定的问题，先用[设计议事厅](docs/work/README.md)的 `list` 和 `show` 查重，再用 `create` 提交具体场景、原因和可选方案。审批由人操作，Agent 不得代批、改写清单或把讨论当作批准。退回（`comment`）后用 `reply` 在原帖补充；拒绝（`deny`）后停止该案。
+遇到设计冲突或确需人工决定的问题，先用[设计议事厅](docs/work/README.md)的 `list` 和 `show` 查重，再用 `create` 提交具体场景、原因和方案。审批由人操作，Agent 不得代批或把讨论当作批准。退回（`comment`）后用 `reply` 在原帖补充；拒绝（`deny`）后停止该案。
+
+**默认只提交一份成熟方案。** Agent 先调查、比较并作出判断。只有现行契约和证据无法决定、确实需要人权衡的取舍，才允许提交多个方案。此时必须在缘由中写清需要人决定什么、为什么不能同时满足、各自要放弃什么。探索中的想法、已淘汰的做法、同一方案的实施步骤和历次修订都不得列为并列选项。
+
+方案在议案顶部维护。用 `solution edit ID NUMBER --body-file PATH` 改写指定方案，只有确需新增独立选项时才用 `solution add`。每条方案都是可以单独批准、直接实施、独立验收的标准。禁止用摘要和楼层引用代替正文。
+
+补录讨论用 `discussion add` 或 `discussion insert`，按真实发言主体传 `--author user` 或 `--author agent`，保留用户原话。批量整理先 `discussion export ID`，修改导出结果后用 `discussion import ID --file PATH --dry-run` 核对，再导入。不得重写整份清单来整理楼层。普通讨论不改变审阅状态；退回后修改方案再用 `reply ID --comment TEXT` 回复送审。
+
+议事厅凡涉及架构变更的方案，新增或改变架构时必须传 `--architecture-mmd PATH`（完整拟议类图，`-` 表示标准输入）。由工具对照正式 MMD 生成并单独存储 `architecture_diff`。`solution edit` 只改正文时保留原差异。正文写行为、理由、迁移与验收，不重复差异清单。新增普通方案显式传 `--no-architecture`。审阅和实施以同一方案的差异与正文为准；审批前不得改动正式类图来生成差异。
+
+提交前按[方案写作与自检](docs/work/README.md#方案写作与自检)单独读一遍每条方案：审阅人能否看懂批准后会发生什么？换一个没参加讨论的实施者，能否仅凭这条方案和现行契约确定改哪里、怎么改、遇到例外怎么办、怎样证明改对了？若仍需猜测设计意图，先调查或继续讨论。退回后改变实施标准时，直接改好原方案再回复，不能让实施者从多层回复里拼接决定。
 
 用 `python docs/work/work.py list --status approved` 查找已通过、待实施的议案。实施前必须从仓库根目录执行 `python docs/work/work.py --json check ID`，仅成功时按返回的选定方案修改；未通过时继续其他独立工作。实施并验证后，Agent 必须执行 `python docs/work/work.py complete ID --report '完成情况'`，写清实际改动、验证结果和验证范围。尚未做完时保留「通过」，不得提前报完成。
 

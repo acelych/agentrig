@@ -10,8 +10,10 @@ import select
 import sys
 
 if __package__:
+    from .board import Board
     from .markdown_view import Markdown
 else:
+    from board import Board
     from markdown_view import Markdown
 
 
@@ -30,6 +32,7 @@ class Feed:
         "create": "发起议案",
         "update": "修订原帖",
         "reply": "回复",
+        "discussion": "讨论",
         "delete": "撤下议案",
     }
     _outcomes = {"approve": "approved", "comment": "returned", "deny": "denied", "complete": "completed"}
@@ -147,7 +150,13 @@ class Feed:
                     index = bisect_right(starts, row) - 1
                 anchor = (keys[index], offset - starts[index])
                 post, record, _, _ = events[index]
-                if self._detail(post, record["rev"]):
+                self._refresh()
+                current = next((item for item in self._posts if item["id"] == post["id"]), None)
+                if current is None or not any(r["rev"] == record["rev"] and r["at"] == record["at"]
+                                              for r in current["history"]):
+                    self._notice = self._notice or "议案已更新，请重新打开。"
+                    continue
+                if self._detail(current, record["rev"]):
                     return
 
     def _detail(self, post: dict, revision: int) -> bool:
@@ -180,9 +189,11 @@ class Feed:
                 hint = "查看回复" if post["history"][revision - 1]["action"] == "reply" else "查看动态"
                 hints.append(f"t {hint}")
             if pending:
-                hints.extend(("a 通过", "c 退回", "d 拒绝"))
+                if post["solutions"]:
+                    hints.append("a 通过")
+                hints.extend(("c 退回", "d 拒绝"))
             hints.append("Esc 返回")
-            compact = ("t " if target else "") + ("a c d " if pending else "") + "Esc"
+            compact = ("t " if target else "") + ("a " if pending and post["solutions"] else "") + ("c d " if pending else "") + "Esc"
             if draft is not None:
                 note_label = self._review_notes[review_key][1]
                 empty_note = f"请写明{note_label}。"
@@ -267,7 +278,16 @@ class Feed:
                 if target and (jumped_to_reply or (not at_end and target_visible)):
                     editor_focus = "target"
                 continue
-            elif key == "a" and pending:
+            elif key == "a" and pending and post["solutions"]:
+                self._refresh()
+                current = next((item for item in self._posts if item["id"] == post["id"]), None)
+                if current is None:
+                    return False
+                if current != post:
+                    post = current
+                    offset = 0
+                    self._notice = "议案已更新，请重新审阅。"
+                    continue
                 try:
                     answer = self._choose(post)
                 except KeyboardInterrupt:
@@ -291,19 +311,17 @@ class Feed:
             jumped_to_reply = False
             offset = 0
 
-    def _events(self) -> list[tuple[dict, dict, dict, list[str]]]:
+    def _events(self) -> list[tuple[dict, dict, dict, list[str | dict]]]:
         events = []
         for post in self._posts:
             status = post["status"]
             if (self._filter is None and status == "deleted") or (self._filter and self._filter != status):
                 continue
-            root, plans = post["history"][0], []
+            root = post["history"][0]
             for record in post["history"]:
-                events.append((post, record, root, plans))
+                events.append((post, record, root, post["solutions"]))
                 if record["action"] in ("create", "update"):
-                    root, plans = record, record["solutions"]
-                elif record["action"] == "reply":
-                    plans = plans + record.get("solutions", [])
+                    root = record
         return sorted(events, key=lambda event: self._eventKey(event[1]), reverse=True)
 
     def _refresh(self, notice: str = "") -> None:
@@ -349,7 +367,7 @@ class Feed:
         left = self._preview(left, remaining)
         return self._tui.pad_right(left, width - self._tui.display_width(right)) + right
 
-    def _layoutEvents(self, events: list[tuple[dict, dict, dict, list[str]]],
+    def _layoutEvents(self, events: list[tuple[dict, dict, dict, list[str | dict]]],
                       width: int) -> tuple[list[int], list[str]]:
         starts, lines = [], []
         replies = {}
@@ -369,10 +387,6 @@ class Feed:
             lines.extend((muted(f"╰{rule}╯"), ""))
         return starts, lines or [self._theme.dim("当前筛选没有事件。")]
 
-    @staticmethod
-    def _author(action: str) -> str:
-        return "审阅人" if action in ("approve", "comment", "deny") else "Agent"
-
     def _actionStyle(self, action: str) -> tuple[str, str]:
         if action in self._outcomes:
             return self._statuses[self._outcomes[action]]
@@ -387,11 +401,11 @@ class Feed:
     def _postTitle(post: dict) -> str:
         return f"#{post['id']} {post['title']}"
 
-    def _card(self, record: dict, root: dict, plans: list[str], replies: int,
+    def _card(self, record: dict, root: dict, plans: list[str | dict], replies: int,
               status: str, width: int) -> tuple[str, list[str]]:
         action = record["action"]
         at = datetime.fromisoformat(record["at"]).astimezone()
-        author = self._author(action)
+        author = Board.author(record)
         value_width = width - 6
         time = at.strftime("%m-%d %H:%M" if value_width >= 11 else "%H:%M")
         body = []
@@ -405,7 +419,7 @@ class Feed:
             else:
                 fields.extend(((label, author, None, "", ""), ("时间", time, None, "muted", "")))
             label, color = self._statuses[status]
-            stats = f"{len(record['solutions'])} 个方案 · {replies} 条回复"
+            stats = f"{len(plans)} 个方案 · {replies} 条回复"
             fields.extend((("缘由", record["reason"], 3, "", ""),
                            ("进展", f"{label} · {stats}", None, color, label)))
         else:
@@ -417,18 +431,15 @@ class Feed:
                     field = "意见" if action == "comment" else "理由"
                     fields.append((field, f"{action_label} · {record['comment']}", 3, color, action_label))
                 else:
-                    fields.append(("回复", record["comment"], 3, "", ""))
+                    fields.append((action_label, record["comment"], 3, "", ""))
             if action == "approve":
                 choice = record["choice"]
                 marker = f"方案 {choice}"
-                fields.append(("通过", f"{marker} · {plans[choice - 1]}", 2, color, marker))
+                plan = plans[choice - 1]
+                preview = plan["solution"] if isinstance(plan, dict) else plan
+                fields.append(("通过", f"{marker} · {preview}", 2, color, marker))
             elif action == "complete":
                 fields.append(("报告", f"完成 · {record['report']}", 3, color, "完成"))
-            elif record.get("solutions"):
-                solutions = record["solutions"]
-                extra = f" · 另有 {len(solutions) - 1} 项" if len(solutions) > 1 else ""
-                text = f"方案 {len(plans) + 1}{extra} · {solutions[0]}"
-                fields.append(("追加", text, 2, "", ""))
             reference = self._postTitle(root)
             fields.extend((("原帖", reference, 1, "", ""), ("", root["reason"], 1, "dim", "")))
 
@@ -449,7 +460,7 @@ class Feed:
         lines = self._postHeading(post, width)
         lines.extend(self._section("缘由"))
         lines.extend(self._markdown.rows(post["reason"], width))
-        lines.extend(self._section("方案"))
+        lines.extend(self._section(f"方案（共 {len(post['solutions'])} 份）" if post["solutions"] else "尚无方案"))
         for number, solution in enumerate(post["solutions"], 1):
             if number > 1:
                 lines.append("")
@@ -461,15 +472,13 @@ class Feed:
         has_entry = False
         target = latest = (0, 1)
         previous = {}
-        previous_plans: list[str] = []
         for record in post["history"]:
             action = record["action"]
-            author = self._author(action)
+            author = Board.author(record)
             action_label, action_color = self._actionStyle(action)
             at = datetime.fromisoformat(record["at"]).astimezone().strftime("%m-%d %H:%M")
             chosen_floor = revision == record["rev"]
             body = []
-            plans = record.get("solutions", [])
             if action in ("create", "update"):
                 for field, field_label in (("title", "标题"), ("reason", "缘由")):
                     value = record[field]
@@ -479,22 +488,6 @@ class Feed:
                 previous = record
             if record.get("comment"):
                 body.extend(self._markdown.rows(record["comment"], width))
-            start = len(previous_plans) if action == "reply" else 0
-            for index, solution in enumerate(plans, start):
-                if index < len(previous_plans) and solution == previous_plans[index]:
-                    continue
-                heading = "追加方案" if action == "reply" else "当时方案"
-                plan_label = self._styledRows([(f"  {heading} {index + 1}", "dim")], width)
-                if index < len(post["solutions"]) and solution == post["solutions"][index]:
-                    if action == "reply":
-                        body.extend(plan_label)
-                else:
-                    body.extend(plan_label)
-                    body.extend(self._markdown.rows(solution, width, "    "))
-            if action in ("create", "update"):
-                previous_plans = plans
-            elif action == "reply":
-                previous_plans = previous_plans + plans
             if action == "approve":
                 body.extend(self._styledRows([(f"  方案 {record['choice']}", action_color)], width))
             elif action == "complete":
@@ -533,9 +526,9 @@ class Feed:
         lines.append(self._theme.dim("─" * width))
         return lines
 
-    def _plan(self, text: str, number: int, width: int, mark: str = " ") -> list[str]:
+    def _plan(self, text: str | dict, number: int, width: int, mark: str = " ") -> list[str]:
         label = self._theme.bold(f"{number:02d}")
-        return self._markdown.rows(text, width, f"{mark} {label}  ")
+        return self._markdown.plan(text, width, f"{mark} {label}  ")
 
     def _choose(self, post: dict) -> int | None:
         solutions = post["solutions"]

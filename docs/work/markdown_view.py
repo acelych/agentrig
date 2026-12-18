@@ -130,6 +130,24 @@ class Markdown:
             if index == 0:
                 yield self._theme.muted("─┼─".join("─" * size for size in sizes))
 
+    def plan(self, plan: str | dict, width: int, prefix: str) -> list[str]:
+        if isinstance(plan, str):
+            return self.rows(plan, width, prefix)
+        lines = self.rows("**架构变更**", width, prefix)
+        for line in plan["architecture_diff"].splitlines():
+            paint = self._theme.dim
+            if line.startswith("@@"):
+                paint = self._theme.accent
+            elif line.startswith("+"):
+                paint = self._theme.ok
+            elif line.startswith("-"):
+                paint = self._theme.err
+            for row in self.wrap(line, width - 2, keep_spaces=True):
+                lines.append(paint("  " + row))
+        lines.extend(("", self._theme.bold("  方案正文")))
+        lines.extend(self.rows(plan["solution"], width))
+        return lines
+
     def rows(self, text: str, width: int, prefix: str = "  ") -> list[str]:
         rows = []
         indent = " " * self.tui.display_width(prefix)

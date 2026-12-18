@@ -1,9 +1,15 @@
-"""Append-only proposal journal for the repository's design review tool."""
+"""Proposal journal for the repository's design review tool."""
 
 import json
+import os
+from io import BytesIO
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import UTC, datetime
+from difflib import unified_diff
 from fcntl import LOCK_EX, LOCK_SH, flock
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import BinaryIO
 from unicodedata import category
 
@@ -15,6 +21,7 @@ class Board:
         "create": {"title", "reason", "solutions"},
         "update": {"title", "reason", "solutions"},
         "reply": {"comment", "solutions"},
+        "discussion": {"author", "comment"},
         "delete": set(),
         "approve": {"choice"},
         "comment": {"comment"},
@@ -22,8 +29,8 @@ class Board:
         "complete": {"report"},
     }
     _allowed_actions = {
-        "pending": {"update", "reply", "delete", "approve", "comment", "deny"},
-        "returned": {"reply", "delete"},
+        "pending": {"update", "reply", "discussion", "delete", "approve", "comment", "deny"},
+        "returned": {"reply", "discussion", "delete"},
         "approved": {"complete"},
     }
     _status_labels = {
@@ -35,22 +42,30 @@ class Board:
         "deleted": "撤下",
     }
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, expected_rev=None, dry_run=False):
         if not isinstance(path, Path):
             raise ValueError("清单路径必须是 Path")
         self._path = path
+        self.expected_rev = expected_rev
+        self.dry_run = dry_run
+        self.preview = ""
+
+    @contextmanager
+    def _locked(self, mode, lock):
+        while True:
+            with self._path.open(mode) as journal:
+                flock(journal.fileno(), lock)
+                # A writer may have replaced the file while we waited for its lock.
+                if os.path.samestat(os.fstat(journal.fileno()), self._path.stat()):
+                    yield journal
+                    return
 
     def all(self) -> list[dict]:
         try:
-            journal = self._path.open("rb")
+            with self._locked("rb", LOCK_SH) as journal:
+                proposals, _ = self._read(journal)
         except FileNotFoundError:
             return []
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"无法打开议案清单：{exc}") from exc
-        try:
-            with journal:
-                flock(journal.fileno(), LOCK_SH)
-                proposals, _ = self._read(journal)
         except OSError as exc:
             raise ValueError(f"无法读取议案清单：{exc}") from exc
         return list(proposals.values())
@@ -62,22 +77,25 @@ class Board:
                 return proposal
         raise ValueError(f"议案 {id} 不存在")
 
-    def create(self, title: str, reason: str, solutions: list[str]) -> dict:
+    def create(self, title: str, reason: str, solutions: list[str | dict] | None = None) -> dict:
         self._text(title, "标题")
         self._text(reason, "背景")
-        self._solutions(solutions)
-        return self._append("create", title=title, reason=reason, solutions=solutions)
+        return self._append("create", title=title, reason=reason, solutions=[] if solutions is None else solutions)
 
-    def update(self, id: int, title: str | None = None, reason: str | None = None,
-               solutions: list[str] | None = None) -> dict:
-        content = {"title": title, "reason": reason, "solutions": solutions}
-        if all(value is None for value in content.values()):
-            raise ValueError("修订须提供标题、背景或方案")
-        return self._append("update", id, **content)
+    def update(self, id: int, title: str | None = None, reason: str | None = None) -> dict:
+        if title is None and reason is None:
+            raise ValueError("修订须提供标题或缘由")
+        return self._append("update", id, title=title, reason=reason)
 
-    def reply(self, id: int, comment: str = "", solutions: list[str] | None = None) -> dict:
-        return self._append("reply", id, comment=comment,
-                            solutions=[] if solutions is None else solutions)
+    def edit(self, id: int, number: int, solution: str | dict) -> dict:
+        self._positiveInt(number, "方案编号")
+        return self.solutions(id, "edit", number, solution)
+
+    def add(self, id: int, solution: str | dict) -> dict:
+        return self.solutions(id, "add", None, solution)
+
+    def reply(self, id: int, comment: str) -> dict:
+        return self._append("reply", id, comment=comment)
 
     def delete(self, id: int) -> dict:
         return self._append("delete", id)
@@ -97,8 +115,9 @@ class Board:
         if status != "approved":
             raise ValueError(f"议案 {id} 当前状态为{self._status_labels[status]}（{status}），不能实施")
         choice = proposal["choice"]
+        plan = proposal["solutions"][choice - 1]
         return {"id": id, "rev": proposal["rev"], "title": proposal["title"],
-                "choice": choice, "solution": proposal["solutions"][choice - 1]}
+                "choice": choice, **(plan if isinstance(plan, dict) else {"solution": plan})}
 
     def complete(self, id: int, report: str) -> dict:
         return self._append("complete", id, report=report)
@@ -108,17 +127,16 @@ class Board:
         creating = action == "create"
         if not creating:
             self._positiveInt(id, "议案编号")
+        if creating:
+            self._text(content["title"], "标题")
+            self._text(content["reason"], "背景")
+            self._solutions(content["solutions"], allow_empty=True)
+        if creating and self.dry_run and not self._path.exists():
+            return self._commit(b"", [{"id": 1, "rev": 1, "action": action,
+                                      "at": datetime.now(UTC).isoformat(), **content}], 1)
         try:
-            journal = self._path.open("a+b" if creating else "r+b")
-        except FileNotFoundError as exc:
-            message = "议案清单所在目录不存在" if creating else f"议案 {id} 不存在"
-            raise ValueError(message) from exc
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"无法打开议案清单：{exc}") from exc
-        try:
-            with journal:
-                flock(journal.fileno(), LOCK_EX)
-                proposals, needs_newline = self._read(journal)
+            with self._locked("a+b" if creating else "rb", LOCK_EX) as journal:
+                proposals, _ = self._read(journal)
                 if creating:
                     id = max(proposals, default=0) + 1
                     rev = 1
@@ -126,7 +144,8 @@ class Board:
                     proposal = proposals.get(id)
                     if proposal is None:
                         raise ValueError(f"议案 {id} 不存在")
-                    rev = proposal["rev"] + 1
+                    self._checkVersion(proposal)
+                    rev = len(proposal["history"]) + 1
                     if action in ("approve", "comment", "deny"):
                         self._positiveInt(reviewed_rev, "审阅版本")
                         if reviewed_rev != proposal["rev"]:
@@ -136,14 +155,173 @@ class Board:
                                    for key, value in content.items()}
                 record = {"id": id, "rev": rev, "action": action,
                           "at": datetime.now(UTC).isoformat(), **content}
-                proposal = self._apply(proposals, record)
-                line = json.dumps(record, ensure_ascii=False).encode("utf-8") + b"\n"
-                journal.seek(0, 2)
-                journal.write((b"\n" if needs_newline else b"") + line)
-                journal.flush()
-                return proposal
+                journal.seek(0)
+                return self._commit(journal.read(), [record], id)
         except OSError as exc:
             raise ValueError(f"无法写入议案清单：{exc}") from exc
+
+    def _checkVersion(self, post):
+        if self.expected_rev is not None and self.expected_rev != post["rev"]:
+            raise ValueError(f"议案版本已过期，当前版本为 {post['rev']}")
+
+    def _commit(self, original, records, id, *, replace=False):
+        lines = original.splitlines(keepends=True)
+        encoded = [json.dumps(row, ensure_ascii=False).encode() + b"\n" for row in records]
+        if replace:
+            slots = [i for i, line in enumerate(lines) if json.loads(line)["id"] == id]
+            for n, index in enumerate(slots):
+                lines[index] = encoded[n] if n < len(encoded) else b""
+            lines[slots[-1]+1:slots[-1]+1] = encoded[len(slots):]
+        else:
+            if original and not original.endswith(b"\n"):
+                lines.append(b"\n")
+            lines.extend(encoded)
+        data = b"".join(lines)
+        updated, _ = self._read(BytesIO(data))
+        if self.dry_run:
+            def display(raw):
+                rows = [r for r in map(json.loads, raw.splitlines()) if r["id"] == id]
+                return json.dumps(rows, ensure_ascii=False, indent=2).splitlines()
+            self.preview = "\n".join(unified_diff(display(original), display(data),
+                                                   "当前议案", "预览", n=1, lineterm=""))
+        elif data != original:
+            with NamedTemporaryFile(dir=self._path.parent, delete=False) as target:
+                temporary = Path(target.name)
+                try:
+                    os.fchmod(target.fileno(), self._path.stat().st_mode & 0o777)
+                    target.write(data)
+                    target.flush()
+                    os.fsync(target.fileno())
+                    os.replace(temporary, self._path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        return updated[id]
+
+    def _rewrite(self, id, change):
+        self._positiveInt(id, "议案编号")
+        with self._locked("rb", LOCK_EX) as journal:
+            posts, _ = self._read(journal)
+            post = posts.get(id)
+            if post is None or post["status"] not in ("pending", "returned"):
+                raise ValueError("只能修改待审或退回议案")
+            self._checkVersion(post)
+            history = post["history"]
+            before = deepcopy(history)
+            change(post)
+            if history == before:
+                return post
+            for floor, record in enumerate(history, 1):
+                record["rev"] = floor
+            # Deleting a floor must also invalidate any outstanding review.
+            history[0]["edits"] = max(history[0].get("edits", 0), post["rev"] + 1 - len(history))
+            if not history[0]["edits"]:
+                del history[0]["edits"]
+            journal.seek(0)
+            return self._commit(journal.read(), history, id, replace=True)
+
+    def solutions(self, id, operation, number=None, plan=None, *, body=None, model=None, clear=False):
+        def change(post):
+            plans = post["solutions"]
+            if operation == "add":
+                plans.append(plan)
+            else:
+                self._positiveInt(number, "方案编号")
+                if number > len(plans):
+                    raise ValueError("方案编号不存在")
+                if operation == "delete":
+                    plans.pop(number - 1)
+                elif operation == "edit":
+                    if plan is None:
+                        old = plans[number - 1]
+                        text = old["solution"] if isinstance(old, dict) else old
+                        if body is not None:
+                            text = body
+                        if model is not None:
+                            updated = self.architectureSolution(text, model)
+                        elif isinstance(old, dict) and not clear:
+                            updated = dict(old, solution=text)
+                        else:
+                            updated = text
+                    else:
+                        updated = plan
+                    plans[number - 1] = updated
+                else:
+                    raise ValueError("未知方案操作")
+            post["history"][0]["solutions"] = plans
+            for record in post["history"][1:]:
+                record.pop("solutions", None)
+        return self._rewrite(id, change)
+
+    @staticmethod
+    def author(record):
+        if record["action"] == "discussion":
+            return "用户" if record["author"] == "user" else "Agent"
+        return "审阅人" if record["action"] in ("approve", "comment", "deny") else "Agent"
+
+    @staticmethod
+    def discussion(post):
+        entries = []
+        for record in post["history"][1:]:
+            action = record["action"]
+            entry = {"floor": record["rev"], "at": record["at"]}
+            if action != "discussion":
+                entry["locked"] = action
+            if "comment" in record:
+                author = "user" if action in ("comment", "deny") else "agent"
+                entry.update(author=record.get("author", author), body=record["comment"])
+            entries.append(entry)
+        return {"id": post["id"], "rev": post["rev"], "entries": entries}
+
+    def discuss(self, id, operation, floor=None, *, author=None, body=None, at=None, document=None):
+        def change(post):
+            history = post["history"]
+            if operation == "import":
+                if isinstance(document, list) and self.expected_rev is not None:
+                    incoming = document
+                elif (isinstance(document, dict) and document.keys() == {"id", "rev", "entries"}
+                      and type(document["id"]) is int and document["id"] == id
+                      and type(document["rev"]) is int and document["rev"] == post["rev"]
+                      and isinstance(document["entries"], list)):
+                    incoming = document["entries"]
+                else:
+                    raise ValueError("请使用当前议案导出的版本；直接导入数组须提供 --rev")
+                locked = [entry for entry in self.discussion(post)["entries"] if "locked" in entry]
+                if [e for e in incoming if isinstance(e, dict) and "locked" in e] != locked:
+                    raise ValueError("不得增删、修改或调换只读记录")
+                result = []
+                for entry in incoming:
+                    if not isinstance(entry, dict):
+                        raise ValueError("讨论条目必须是对象")
+                    if "locked" in entry:
+                        self._positiveInt(entry["floor"], "楼层")
+                        result.append(history[entry["floor"] - 1])
+                    elif {"author", "body"} <= entry.keys() <= {"floor", "author", "body", "at"}:
+                        result.append({"id": id, "rev": len(result) + 2, "action": "discussion",
+                                       "author": entry["author"], "comment": entry["body"],
+                                       "at": entry.get("at", datetime.now(UTC).isoformat())})
+                    else:
+                        raise ValueError("发言只允许 author、body、at 和 floor")
+                history[1:] = result
+                return
+            if operation != "add":
+                self._positiveInt(floor, "楼层")
+                if not 2 <= floor <= len(history):
+                    raise ValueError("讨论楼层不存在")
+            if operation in ("add", "insert"):
+                index = len(history) if operation == "add" else floor - 1
+                history.insert(index, {"id": id, "action": "discussion", "author": author, "comment": body,
+                                       "at": datetime.now(UTC).isoformat() if at is None else at})
+            elif history[floor - 1]["action"] != "discussion":
+                raise ValueError("该楼层为只读记录")
+            elif operation == "delete":
+                del history[floor - 1]
+            elif operation == "edit":
+                for key, value in (("author", author), ("comment", body), ("at", at)):
+                    if value is not None:
+                        history[floor - 1][key] = value
+            else:
+                raise ValueError("未知讨论操作")
+        return self._rewrite(id, change)
 
     def _read(self, journal: BinaryIO) -> tuple[dict[int, dict], bool]:
         proposals = {}
@@ -170,7 +348,13 @@ class Board:
         action = record.get("action") if isinstance(record, dict) else None
         if not isinstance(action, str) or action not in self._payload_keys:
             raise ValueError("记录的操作类型无效")
-        if record.keys() != {"id", "rev", "action", "at"} | self._payload_keys[action]:
+        keys = {"id", "rev", "action", "at"} | self._payload_keys[action]
+        if action == "create" and "edits" in record:
+            self._positiveInt(record["edits"], "编辑次数")
+            keys.add("edits")
+        if action in ("update", "reply") and "solutions" not in record:
+            keys.remove("solutions")
+        if record.keys() != keys:
             raise ValueError(f"{action} 记录的字段不完整或含有未知字段")
         id, rev = record["id"], record["rev"]
         self._positiveInt(id, "议案编号")
@@ -184,7 +368,7 @@ class Board:
                         "report": None, "history": []}
         else:
             proposal = proposals.get(id)
-            if proposal is None or rev != proposal["rev"] + 1:
+            if proposal is None or rev != len(proposal["history"]) + 1:
                 raise ValueError("议案未创建或版本不连续")
             status = proposal["status"]
             if action not in self._allowed_actions.get(status, ()):
@@ -195,16 +379,20 @@ class Board:
                 raise ValueError("议案已经审阅，请通过回复补充")
             self._text(record["title"], "标题")
             self._text(record["reason"], "背景")
-            self._solutions(record["solutions"])
-            proposal.update(title=record["title"], reason=record["reason"],
-                            solutions=record["solutions"].copy())
+            proposal.update(title=record["title"], reason=record["reason"])
+            if "solutions" in record:
+                self._solutions(record["solutions"], allow_empty=True)
+                proposal["solutions"] = record["solutions"].copy()
+        elif action == "discussion":
+            if record["author"] not in ("user", "agent"):
+                raise ValueError("发言人必须为 user 或 agent")
+            self._text(record["comment"], "发言")
         elif action == "reply":
-            comment, solutions = record["comment"], record["solutions"]
-            self._text(comment, "评论", allow_empty=True)
-            self._solutions(solutions, allow_empty=True)
-            if not comment and not solutions:
-                raise ValueError("回复须提供评论或新增方案")
-            proposal["solutions"].extend(solutions)
+            # Older approvals used indices that included proposals appended in replies.
+            legacy = record.get("solutions", [])
+            self._solutions(legacy, allow_empty=True)
+            self._text(record["comment"], "评论", allow_empty=bool(legacy))
+            proposal["solutions"].extend(legacy)
             proposal["status"] = "pending"
         elif action == "approve":
             choice = record["choice"]
@@ -223,8 +411,8 @@ class Board:
         elif action == "delete":
             proposal["status"] = "deleted"
 
-        proposal["rev"] = rev
         proposal["history"].append(record)
+        proposal["rev"] = rev + proposal["history"][0].get("edits", 0)
         proposals[id] = proposal
         return proposal
 
@@ -258,8 +446,34 @@ class Board:
         if any(char not in "\t\n" and category(char) in {"Cc", "Cf", "Cs"} for char in value):
             raise ValueError(f"{label}含有控制字符或无效字符")
 
-    def _solutions(self, values: list[str], *, allow_empty: bool = False) -> None:
+    @staticmethod
+    def architectureSolution(text: str, model: str, previous: dict | None = None) -> dict | str:
+        path = Path(__file__).resolve().parents[1] / "mmds" / "agent-class-model.mmd"
+        original = path.read_text(encoding="utf-8").splitlines()
+        proposed = model.splitlines()
+        if not proposed or proposed[0].strip() != "classDiagram":
+            raise ValueError("请提交以 classDiagram 开头的完整拟议类图")
+        delta = "\n".join(unified_diff(original, proposed, "a/docs/mmds/agent-class-model.mmd",
+                                       "b/docs/mmds/agent-class-model.mmd", n=2, lineterm=""))
+        if not delta:
+            if previous is not None and "architecture_diff" in previous:
+                return {"solution": text, "architecture_diff": previous["architecture_diff"]}
+            raise ValueError("新增架构方案必须产生架构差异；无架构变更请声明 --no-architecture")
+        return {"solution": text, "architecture_diff": delta}
+
+    def _solutions(self, values: list[str | dict], *, allow_empty: bool = False) -> None:
         if not isinstance(values, list) or (not values and not allow_empty):
-            raise ValueError("方案必须是文本列表，且须至少有一个方案")
+            raise ValueError("方案必须是列表，且须至少有一个方案")
         for value in values:
+            if isinstance(value, dict):
+                if value.keys() != {"solution", "architecture_diff"}:
+                    raise ValueError("架构方案须包含正文和 architecture_diff")
+                diff = value["architecture_diff"]
+                self._text(diff, "架构差异")
+                lines = diff.splitlines()
+                if (lines[:2] != ["--- a/docs/mmds/agent-class-model.mmd", "+++ b/docs/mmds/agent-class-model.mmd"]
+                        or len(lines) < 4 or not lines[2].startswith("@@ ")
+                        or not any(line.startswith(("+", "-")) for line in lines[3:])):
+                    raise ValueError("架构差异须为类图的统一差异格式")
+                value = value["solution"]
             self._text(value, "方案")

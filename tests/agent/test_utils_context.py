@@ -277,6 +277,17 @@ def test_context_public_lock_present_and_excluded_from_json():
         restored.lock.release()
 
 
+def test_context_adopts_records_but_owns_its_history_list():
+    answer = Answer("original")
+    supplied = [answer]
+    context = AgentContext(turns=supplied)
+    supplied.clear()
+    assert context.turns[0] is answer
+    branch = context.fork()
+    branch.turns[0].content = "edited"
+    assert answer.content == "original"
+
+
 def test_context_fork_creates_isolated_branch_and_saves_independently(tmp_path):
     context = AgentContext(
         persist=PersistContext(

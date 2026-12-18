@@ -530,7 +530,9 @@ class AgentContext:
         if persist is not None and not isinstance(persist, PersistContext):
             raise ValueError("invalid context contents")
         self.persist = PersistContext() if persist is None else deepcopy(persist)
-        self.turns = [] if turns is None else turns
+        if turns is not None and not isinstance(turns, list):
+            raise ValueError("invalid context contents")
+        self.turns = [] if turns is None else list(turns)
         self.lock = Lock()
         self.validate()
 

@@ -560,7 +560,7 @@ classDiagram
     HarnessFactory ..> RequiredPath : declares
     HarnessFactory ..> ModelSpec : 构建期类方法返回
     AgentContext *-- PersistContext : persist
-    AgentContext o-- "0..*" TurnContext : turns／可编辑有序列表
+    AgentContext *-- "0..*" TurnContext
     AgentContext ..> EnvConfigBuilder : 默认 contexts 目录
     PersistContext *-- "0..*" ToolDesc
     ToolDesc ..> Json : 校验与复制声明值

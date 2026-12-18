@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -394,7 +395,7 @@ print(wheel_path)
     return Path(proc.stdout.strip())
 
 
-def verify_installation(python_bin: str) -> None:
+def validate_installation(python_bin: str) -> None:
     code = """
 from importlib.resources import files
 from pathlib import Path
@@ -410,8 +411,8 @@ print(Path(agentrig.__file__).resolve())
 """
     proc = _run_py(python_bin, code)
     if proc.returncode != 0:
-        raise SetupError(f"post-install verification failed: {proc.stderr.strip()}")
-    status_ok(f"verified: {proc.stdout.strip()}")
+        raise SetupError(f"post-install validation failed: {proc.stderr.strip()}")
+    status_ok(f"validated: {proc.stdout.strip()}")
 
 
 def run_pip_install(
@@ -431,39 +432,31 @@ def run_pip_install(
         cmd.append("--force-reinstall")
 
     setuptools_ok = has_setuptools(python.executable)
-    if not with_test and not setuptools_ok:
-        with tempfile.TemporaryDirectory(prefix="agentrig-wheel-") as tmp:
+    offline = not with_test and not setuptools_ok
+    staging = tempfile.TemporaryDirectory(prefix="agentrig-wheel-") if offline else nullcontext()
+    with staging as tmp:
+        if offline:
             wheel = build_local_wheel(python.executable, Path(tmp), editable, target_desc)
             cmd.extend(["--no-deps", "--no-index", str(wheel)])
-            status_info(
-                f"installing {PKG_NAME} {target_ver} ({target_desc}) via {installer} "
-                f"[offline, {mode_label}] -> {python.executable}"
-            )
-            res = subprocess.run(cmd)
-            if res.returncode != 0:
-                raise SetupError(f"{installer} install failed with exit code {res.returncode}")
-        verify_installation(python.executable)
-        return
-
-    target = f"{REPO_ROOT}[test]" if with_test else str(REPO_ROOT)
-    if not with_test:
-        cmd.append("--no-deps")
-    if setuptools_ok:
-        cmd.append("--no-build-isolation")
-    if editable:
-        cmd.extend(["-e", target])
-    else:
-        cmd.append(target)
-
-    status_info(
-        f"installing {PKG_NAME} {target_ver} ({target_desc}) via {installer} "
-        f"[{mode_label}] -> {python.executable}"
-    )
-    res = subprocess.run(cmd)
-    if res.returncode != 0:
-        raise SetupError(f"{installer} install failed with exit code {res.returncode}")
-    record_git_describe_metadata(python.executable, target_desc)
-    verify_installation(python.executable)
+            mode_label = f"offline, {mode_label}"
+        else:
+            if not with_test:
+                cmd.append("--no-deps")
+            if setuptools_ok:
+                cmd.append("--no-build-isolation")
+            if editable:
+                cmd.append("-e")
+            cmd.append(f"{REPO_ROOT}[test]" if with_test else str(REPO_ROOT))
+        status_info(
+            f"installing {PKG_NAME} {target_ver} ({target_desc}) via {installer} "
+            f"[{mode_label}] -> {python.executable}"
+        )
+        res = subprocess.run(cmd)
+        if res.returncode != 0:
+            raise SetupError(f"{installer} install failed with exit code {res.returncode}")
+    if not offline:
+        record_git_describe_metadata(python.executable, target_desc)
+    validate_installation(python.executable)
 
 
 def run_pip_uninstall(python_bin: str, installer: str) -> None:

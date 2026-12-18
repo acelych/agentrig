@@ -150,46 +150,56 @@ class ConfigManager:
         self.directory = EnvConfigBuilder.home(root) if root is not None else EnvConfigBuilder.home()
         self.config_file = self.directory / "config.json"
 
-    def load(self) -> tuple[AgentConfigBuilder | None, dict | None, str | None]:
-        """Return (builder, display document, load_error)."""
+    def load(self) -> tuple[AgentConfigBuilder | None, dict[str, ProviderSpec], dict | None, str | None]:
+        """Return the default blueprint, provider library, display document and load error."""
         if not self.config_file.exists() and not self.config_file.is_symlink():
-            return None, None, None
+            return None, {}, None, None
         try:
+            providers = {spec.name: spec for spec in AgentConfigBuilder.getProviderList()}
             builder = AgentConfigBuilder.readHomeConfig()
             doc = Json.readFile(self.config_file)
-            return builder, sanitize_document(doc), None
+            return builder, providers, sanitize_document(doc), None
         except Exception as error:
-            return None, None, str(error)
+            return None, {}, None, str(error)
 
     def ensure_initialized(self, initial_sections: dict | None = None) -> AgentConfigBuilder | None:
-        return self.apply_patch(None, initial_sections or {})
+        return self.apply_patch(None, {}, initial_sections or {})
 
-    def apply_patch(self, builder: AgentConfigBuilder | None, patch: dict) -> AgentConfigBuilder | None:
+    def apply_patch(
+        self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec], patch: dict,
+        *, native_model: bool = False,
+    ) -> AgentConfigBuilder | None:
         try:
             if builder is not None and "default_options" in patch:
                 # The JSON editor submits a complete replacement, including deleted keys.
                 candidate = AgentConfigBuilder().harness.name(builder.harness.name())
-                candidate.provider.providers(builder.provider.providers()).provider.model(builder.provider.model())
+                candidate.provider.provider(builder.provider.provider()).provider.model(builder.provider.model())
             else:
                 candidate = AgentConfigBuilder(builder)
-            if "provider_config" in patch:
-                providers = candidate.provider.providers()
-                for name, entry in patch["provider_config"].items():
-                    if entry is None:
-                        providers.pop(name, None)
-                    else:
-                        if not isinstance(entry, ProviderSpec) or entry.name != name:
-                            raise ValueError("provider patch must contain matching ProviderSpec values")
-                        providers[name] = entry
-                candidate.provider.providers(providers)
+            updated_providers = dict(providers)
+            provider_patch = patch.get("provider_config", {})
+            for name, entry in provider_patch.items():
+                if entry is None:
+                    updated_providers.pop(name, None)
+                else:
+                    if not isinstance(entry, ProviderSpec) or entry.name != name:
+                        raise ValueError("provider patch must contain matching ProviderSpec values")
+                    updated_providers[name] = entry
             if "default_harness" in patch:
                 candidate.harness.name(patch["default_harness"] or "native")
+            selected = candidate.provider.provider()
             if "default_model" in patch:
-                value = patch["default_model"]
-                candidate.provider.model(value)
+                candidate.provider.model(patch["default_model"])
+                model = candidate.provider.model()
+                selected = None if model is None or native_model else updated_providers.get(model.provider)
+            elif selected is not None and selected.name in provider_patch:
+                selected = updated_providers.get(selected.name)
+                if selected is None:
+                    candidate.provider.model(None)
+            candidate.provider.provider(selected)
             if "default_options" in patch:
                 candidate.harness.options(patch["default_options"] or {})
-            candidate.writeHomeConfig()
+            candidate.writeHomeConfig(providers=list(updated_providers.values()))
             action = "created" if builder is None else "saved"
             status_ok(f"{action} {self.config_file}")
             return candidate
@@ -199,7 +209,9 @@ class ConfigManager:
 
     # ── Rendering ─────────────────────────────────────────────────────────────
 
-    def render_dashboard(self, builder: AgentConfigBuilder | None, doc: dict | None, load_err: str | None) -> None:
+    def render_dashboard(
+        self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec], load_err: str | None,
+    ) -> None:
         if load_err is not None:
             render_panel(
                 "AgentRig Config",
@@ -210,7 +222,7 @@ class ConfigManager:
             )
             return
 
-        if builder is None or doc is None:
+        if builder is None:
             render_panel(
                 "AgentRig Config",
                 [
@@ -224,7 +236,6 @@ class ConfigManager:
             )
             return
 
-        providers = builder.provider.providers()
         prov_summary = (
             f"{len(providers)} ({', '.join(providers)})"
             if providers
@@ -253,12 +264,11 @@ class ConfigManager:
 
     def flow_providers(self) -> None:
         while True:
-            builder, _, load_err = self.load()
+            builder, providers, _, load_err = self.load()
             if load_err:
                 status_err(load_err)
                 return
 
-            providers = builder.provider.providers() if builder else {}
             options: list[Option] = [
                 Option("__add__", "+ Add provider", "register a new API provider", shortcut="a"),
             ]
@@ -277,16 +287,14 @@ class ConfigManager:
             if choice is None or choice == "__back__":
                 return
             if choice == "__add__":
-                self.flow_add_provider(builder)
+                self.flow_add_provider(builder, providers)
             elif isinstance(choice, str) and choice in providers:
                 self.flow_provider_detail(choice)
 
-    def flow_add_provider(self, builder: AgentConfigBuilder | None) -> None:
-        existing = builder.provider.providers() if builder else {}
-
+    def flow_add_provider(self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec]) -> None:
         def check_new_name(val: str) -> None:
             ProviderConfig.validateName(val)
-            if val in existing:
+            if val in providers:
                 raise ValueError(f"provider '{val}' already exists")
 
         print()
@@ -348,14 +356,14 @@ class ConfigManager:
             status_err(str(error))
             return
 
-        self.apply_patch(builder, {"provider_config": {name: spec}})
+        self.apply_patch(builder, providers, {"provider_config": {name: spec}})
 
     def flow_provider_detail(self, name: str) -> None:
         while True:
-            builder, doc, load_err = self.load()
+            builder, providers, _, load_err = self.load()
             if load_err or builder is None:
                 return
-            spec = builder.provider.providers().get(name)
+            spec = providers.get(name)
             if spec is None:
                 return
 
@@ -393,7 +401,7 @@ class ConfigManager:
                 [
                     Option("edit", "Edit connection", "api_format, gateway, api_key, headers", shortcut="1"),
                     Option("models", "Manage models", "fetch / add / edit / remove declared models", shortcut="2"),
-                    Option("verify", "Verify connectivity", "test /models endpoint (and optional model)", shortcut="3"),
+                    Option("validate", "Validate connectivity", "test /models endpoint (and optional model)", shortcut="3"),
                     Option("delete", "Delete provider", "remove from config.json", shortcut="4"),
                     Option("back", "Back", "return to provider list", shortcut="q"),
                 ],
@@ -402,16 +410,18 @@ class ConfigManager:
             if choice is None or choice == "back":
                 return
             if choice == "edit":
-                self._edit_provider_connection(builder, name, spec)
+                self._edit_provider_connection(builder, providers, name, spec)
             elif choice == "models":
                 self._manage_provider_models(name)
-            elif choice == "verify":
-                self._verify_provider(name, spec)
+            elif choice == "validate":
+                self._validate_provider(name, spec)
             elif choice == "delete":
-                if self._delete_provider(builder, name):
+                if self._delete_provider(builder, providers, name):
                     return
 
-    def _edit_provider_connection(self, builder: AgentConfigBuilder, name: str, spec: ProviderSpec) -> None:
+    def _edit_provider_connection(
+        self, builder: AgentConfigBuilder, providers: dict[str, ProviderSpec], name: str, spec: ProviderSpec,
+    ) -> None:
         default_idx = 0 if spec.api_format == ApiFormat.OPENAI_COMPATIBLE else 1
         api_format = select_one(
             "API format",
@@ -467,7 +477,7 @@ class ConfigManager:
         current_default = builder.provider.model()
         if (
             current_default is not None
-            and current_default.provider == name
+            and builder.provider.provider() == spec
             and current_default.api_format != api_format
         ):
             status_warn("default_model api_format will also be updated to match the provider")
@@ -481,14 +491,14 @@ class ConfigManager:
                 max_tokens=current_default.max_tokens,
             )
 
-        self.apply_patch(builder, patch)
+        self.apply_patch(builder, providers, patch)
 
     def _manage_provider_models(self, name: str) -> None:
         while True:
-            builder, _, _ = self.load()
+            builder, providers, _, _ = self.load()
             if builder is None:
                 return
-            spec = builder.provider.providers().get(name)
+            spec = providers.get(name)
             if spec is None:
                 return
 
@@ -544,13 +554,13 @@ class ConfigManager:
                     status_info("no new models or efforts to update")
                     continue
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, tuple(merged), spec.headers)
-                self.apply_patch(builder, {"provider_config": {name: new_spec}})
+                self.apply_patch(builder, providers, {"provider_config": {name: new_spec}})
             elif choice == "add":
                 model = self._prompt_model_spec(name, spec.api_format, existing_names={m.name for m in spec.models})
                 if model is None:
                     continue
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, (*spec.models, model), spec.headers)
-                self.apply_patch(builder, {"provider_config": {name: new_spec}})
+                self.apply_patch(builder, providers, {"provider_config": {name: new_spec}})
             elif choice == "edit":
                 picked = select_one(
                     "Select model to edit",
@@ -564,7 +574,7 @@ class ConfigManager:
                     continue
                 updated_models = tuple(edited if m.name == picked.name else m for m in spec.models)
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, updated_models, spec.headers)
-                self.apply_patch(builder, {"provider_config": {name: new_spec}})
+                self.apply_patch(builder, providers, {"provider_config": {name: new_spec}})
             elif choice == "remove":
                 to_remove = select_many(
                     "Select models to remove",
@@ -575,7 +585,7 @@ class ConfigManager:
                 remove_set = set(to_remove)
                 kept = tuple(m for m in spec.models if m.name not in remove_set)
                 new_spec = ProviderSpec(name, spec.api_format, spec.gateway, spec.api_key, kept, spec.headers)
-                self.apply_patch(builder, {"provider_config": {name: new_spec}})
+                self.apply_patch(builder, providers, {"provider_config": {name: new_spec}})
 
     def _prompt_model_spec(
         self,
@@ -672,14 +682,14 @@ class ConfigManager:
             return None
         return [by_name[n] for n in picked_names if isinstance(n, str) and n in by_name]
 
-    def _verify_provider(self, name: str, spec: ProviderSpec) -> None:
+    def _validate_provider(self, name: str, spec: ProviderSpec) -> None:
         target_model: ModelSpec | None = None
         if spec.models:
             choice = select_one(
-                "Verify target",
+                "Validation target",
                 [
                     Option("__provider__", "Provider reachability only", "GET /models"),
-                    *[Option(m, f"Model: {m.name}", "verify remote identity exists") for m in spec.models],
+                    *[Option(m, f"Model: {m.name}", "check whether the model exists remotely") for m in spec.models],
                 ],
                 allow_cancel=True,
             )
@@ -687,37 +697,36 @@ class ConfigManager:
                 return
             target_model = choice if isinstance(choice, ModelSpec) else None
 
-        status_info(f"verifying '{name}' ({spec.gateway})...")
+        status_info(f"validating '{name}' ({spec.gateway})...")
         try:
-            ok = ProviderConfigBuilder.verified(spec, model=target_model)
+            ok = ProviderConfigBuilder.validate(spec, model=target_model)
         except Exception as error:
-            status_err(f"verification failed: {error}")
+            status_err(f"validation failed: {error}")
             return
         if ok:
             label = target_model.format() if target_model else name
-            status_ok(f"verified: {label}")
+            status_ok(f"validated: {label}")
         else:
             status_warn(f"provider reachable, but model '{target_model.name}' was not found on remote /models")
 
-    def _delete_provider(self, builder: AgentConfigBuilder, name: str) -> bool:
+    def _delete_provider(self, builder: AgentConfigBuilder, providers: dict[str, ProviderSpec], name: str) -> bool:
         current_default = builder.provider.model()
         patch: dict = {"provider_config": {name: None}}
-        if current_default is not None and current_default.provider == name:
+        if current_default is not None and builder.provider.provider() == providers[name]:
             status_warn(f"default_model ({current_default.format()}) currently references provider '{name}'")
             if not prompt_confirm(f"Delete '{name}' AND clear default_model?", default=False):
                 return False
-            patch["default_model"] = None
         else:
             if not prompt_confirm(f"Delete provider '{name}'?", default=False):
                 return False
 
-        return self.apply_patch(builder, patch) is not None
+        return self.apply_patch(builder, providers, patch) is not None
 
     # ── Defaults CRUD ─────────────────────────────────────────────────────────
 
     def flow_defaults(self) -> None:
         while True:
-            builder, doc, load_err = self.load()
+            builder, providers, doc, load_err = self.load()
             if load_err:
                 status_err(load_err)
                 return
@@ -749,13 +758,15 @@ class ConfigManager:
             if choice is None or choice == "back":
                 return
             if choice == "harness":
-                self._set_default_harness(builder, effective_harness)
+                self._set_default_harness(builder, providers, effective_harness)
             elif choice == "model":
-                self._set_default_model(builder)
+                self._set_default_model(builder, providers)
             elif choice == "options":
-                self._set_default_options(builder, doc)
+                self._set_default_options(builder, providers, doc)
 
-    def _set_default_harness(self, builder: AgentConfigBuilder | None, current_effective: str) -> None:
+    def _set_default_harness(
+        self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec], current_effective: str,
+    ) -> None:
         factories = discover_harness_factories()
         options = [
             Option(
@@ -774,10 +785,9 @@ class ConfigManager:
         next_effective = "native" if new_value is None else new_value
         if next_effective != current_effective:
             status_info(f"switching effective harness ({current_effective} -> {next_effective}) will clear incompatible default_options")
-        self.apply_patch(builder, {"default_harness": new_value})
+        self.apply_patch(builder, providers, {"default_harness": new_value})
 
-    def _set_default_model(self, builder: AgentConfigBuilder | None) -> None:
-        providers = builder.provider.providers() if builder else {}
+    def _set_default_model(self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec]) -> None:
         declared_models: list[ModelSpec] = [m for spec in providers.values() for m in spec.models]
 
         source = select_one(
@@ -794,7 +804,7 @@ class ConfigManager:
         if source is None:
             return
         if source == "clear":
-            self.apply_patch(builder, {"default_model": None})
+            self.apply_patch(builder, providers, {"default_model": None})
             return
 
         chosen: ModelSpec | None = None
@@ -877,9 +887,11 @@ class ConfigManager:
                 return
             chosen = chosen.selectEffort(None if effort_choice == "__none__" else str(effort_choice))
 
-        self.apply_patch(builder, {"default_model": chosen})
+        self.apply_patch(builder, providers, {"default_model": chosen}, native_model=source == "factory")
 
-    def _set_default_options(self, builder: AgentConfigBuilder | None, doc: dict | None) -> None:
+    def _set_default_options(
+        self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec], doc: dict | None,
+    ) -> None:
         active = builder or AgentConfigBuilder()
         try:
             matches = [f for f in discover_harness_factories() if f.name == active.harness.name()]
@@ -904,12 +916,12 @@ class ConfigManager:
             except ValueError as error:
                 status_err(f"invalid options: {error}")
                 return
-        self.apply_patch(builder, {"default_options": value})
+        self.apply_patch(builder, providers, {"default_options": value})
 
     # ── Validate & Preview ────────────────────────────────────────────────────
 
     def cmd_validate(self) -> int:
-        builder, _, load_err = self.load()
+        builder, _, _, load_err = self.load()
         if load_err:
             status_err(f"failed to load config: {load_err}")
             return 1
@@ -928,8 +940,8 @@ class ConfigManager:
         return 0
 
     def cmd_show(self) -> int:
-        builder, doc, load_err = self.load()
-        self.render_dashboard(builder, doc, load_err)
+        builder, providers, doc, load_err = self.load()
+        self.render_dashboard(builder, providers, load_err)
         if load_err:
             return 1
         if doc is not None:
@@ -939,8 +951,8 @@ class ConfigManager:
 
     def run_interactive(self) -> int:
         while True:
-            builder, doc, load_err = self.load()
-            self.render_dashboard(builder, doc, load_err)
+            builder, providers, doc, load_err = self.load()
+            self.render_dashboard(builder, providers, load_err)
 
             options: list[Option] = []
             if load_err:
@@ -950,7 +962,7 @@ class ConfigManager:
                 if builder is None:
                     options.append(Option("init", "Initialize config.json", "create an empty config.json", shortcut="0"))
                 options.extend([
-                    Option("providers", "Providers", "create / edit / verify / delete providers & models", shortcut="1"),
+                    Option("providers", "Providers", "create / edit / validate / delete providers & models", shortcut="1"),
                     Option("defaults", "Defaults", "set or clear default_harness, default_model, default_options", shortcut="2"),
                     Option("validate", "Validate", "run AgentConfigBuilder.validate() against active harness", shortcut="3"),
                     Option("json", "View JSON", "display sanitized config.json (API keys masked)", shortcut="4"),

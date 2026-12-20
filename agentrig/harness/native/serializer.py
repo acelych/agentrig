@@ -414,7 +414,7 @@ class NativeSerializer(HarnessSerializer):
                 if document is None:
                     fragment = PersistContext(system=content)
                 else:
-                    PersistContext.validateKeys(document, ("system", "instructions", "tools", "skills"))
+                    Json.expectKeys(document, ("system", "instructions", "tools", "skills"))
                     if not all(isinstance(document[key], list) for key in ("instructions", "tools", "skills")):
                         raise ValueError("Invalid Native system material")
                     skills = {}

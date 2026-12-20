@@ -31,7 +31,9 @@ class ModelSpec:
     max_tokens: int | None = None
 
     def __post_init__(self):
-        ProviderConfig.validateName(self.provider)
+        if not isinstance(self.provider, str) or not self.provider or any(
+                c.isspace() or ord(c) < 32 or ord(c) == 127 for c in self.provider):
+            raise ValueError("Provider name must be nonempty and contain no whitespace or control characters")
         try:
             object.__setattr__(self, "api_format", ApiFormat(self.api_format))
         except (ValueError, TypeError) as error:
@@ -82,12 +84,25 @@ class ProviderSpec:
     headers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}), repr=False)
 
     def __post_init__(self):
-        ProviderConfig.validateName(self.name)
+        if not isinstance(self.name, str) or not self.name or any(
+                c.isspace() or ord(c) < 32 or ord(c) == 127 for c in self.name):
+            raise ValueError("Provider name must be nonempty and contain no whitespace or control characters")
         try:
             object.__setattr__(self, "api_format", ApiFormat(self.api_format))
         except (TypeError, ValueError) as error:
             raise ValueError("Invalid provider api_format") from error
-        ProviderConfig.validateGateway(self.gateway)
+        if not isinstance(self.gateway, str) or not self.gateway or any(
+                c.isspace() or ord(c) < 32 or ord(c) == 127 for c in self.gateway):
+            raise ValueError("Provider gateway must be an absolute HTTP or HTTPS URL")
+        try:
+            parts = urlsplit(self.gateway)
+            port = parts.port
+            if (parts.scheme not in {"http", "https"} or not parts.hostname or
+                parts.username is not None or parts.password is not None or
+                "?" in self.gateway or "#" in self.gateway or (port is not None and not 0 < port < 65536)):
+                raise ValueError
+        except ValueError:
+            raise ValueError("Provider gateway must be an absolute HTTP or HTTPS URL without credentials, query or fragment") from None
         if (not isinstance(self.api_key, str) or not self.api_key.strip()
                 or any(ord(char) < 32 or ord(char) == 127 for char in self.api_key)):
             raise ValueError("Provider api_key must be a nonempty string")
@@ -164,23 +179,12 @@ class ProviderConfig:
 
     @staticmethod
     def validateName(value):
-        if not isinstance(value, str) or not value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
-            raise ValueError("Provider name must be nonempty and contain no whitespace or control characters")
+        ModelSpec(value, ApiFormat.OPENAI, "m")
         return value
 
     @staticmethod
     def validateGateway(value):
-        if not isinstance(value, str) or not value or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
-            raise ValueError("Provider gateway must be an absolute HTTP or HTTPS URL")
-        try:
-            parts = urlsplit(value)
-            port = parts.port
-            if (parts.scheme not in {"http", "https"} or not parts.hostname or
-                parts.username is not None or parts.password is not None or
-                "?" in value or "#" in value or (port is not None and not 0 < port < 65536)):
-                raise ValueError
-        except ValueError:
-            raise ValueError("Provider gateway must be an absolute HTTP or HTTPS URL without credentials, query or fragment") from None
+        ProviderSpec("p", ApiFormat.OPENAI, value, "k")
         return value
 
     def __eq__(self, other):

@@ -6,7 +6,7 @@ import os
 from base64 import b64encode
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from pathlib import Path
@@ -182,6 +182,11 @@ class Json:
             visit(value)
         except RecursionError as error:
             raise ValueError("JSON value is nested too deeply") from error
+
+    @staticmethod
+    def expectKeys(value: object, keys: Iterable[str]) -> None:
+        if not isinstance(value, Mapping) or set(value) != set(keys):
+            raise ValueError("invalid document fields")
 
     @staticmethod
     def copy(value: object) -> JsonValue:

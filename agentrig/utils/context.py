@@ -32,17 +32,6 @@ class PersistContext:
         self.skills = {} if skills is None else dict(skills)
         self.validate()
 
-    @staticmethod
-    def path(value: str | Path) -> Path:
-        if not isinstance(value, (str, Path)):
-            raise TypeError("path must be str or Path")
-        return Path(value)
-
-    @staticmethod
-    def validateKeys(value, keys):
-        if not isinstance(value, Mapping) or set(value) != set(keys):
-            raise ValueError("invalid document fields")
-
     def validate(self):
         if self.system is not None and not isinstance(self.system, str):
             raise ValueError("system must be a string or None")
@@ -88,7 +77,7 @@ class PersistContext:
 
     @classmethod
     def fromJson(cls, value):
-        cls.validateKeys(value, ("system", "instructions", "tools", "skills"))
+        Json.expectKeys(value, ("system", "instructions", "tools", "skills"))
         if not isinstance(value["instructions"], list) or not isinstance(value["tools"], list):
             raise ValueError("instructions and tools must be arrays")
         if not isinstance(value["skills"], dict):
@@ -97,10 +86,10 @@ class PersistContext:
         def decodeMaterial(entry):
             if isinstance(entry, str):
                 return entry
-            cls.validateKeys(entry, ("path",))
+            Json.expectKeys(entry, ("path",))
             if not isinstance(entry["path"], str):
                 raise ValueError("path must be a string in JSON")
-            return cls.path(entry["path"])
+            return Path(entry["path"])
 
         skills = {}
         for name, pair in value["skills"].items():
@@ -141,7 +130,7 @@ class ToolDesc:
     def fromJson(cls, value):
         if isinstance(value, Mapping) and ("harness" in value or "custom" in value):
             return CustomToolDesc.fromJson(value)
-        PersistContext.validateKeys(value, ("name", "description", "parameters", "strict", "defer_loading"))
+        Json.expectKeys(value, ("name", "description", "parameters", "strict", "defer_loading"))
         return cls(**value)
 
 
@@ -168,8 +157,7 @@ class CustomToolDesc(ToolDesc):
 
     @classmethod
     def fromJson(cls, value):
-        PersistContext.validateKeys(value, ("name", "description", "parameters", "strict", "defer_loading",
-                                            "harness", "custom"))
+        Json.expectKeys(value, ("name", "description", "parameters", "strict", "defer_loading", "harness", "custom"))
         return cls(**value)
 
 
@@ -193,6 +181,10 @@ class TurnContext(ABC):
         raise NotImplementedError
 
     @classmethod
+    def _parseFields(cls, arguments: dict, raw: Mapping) -> tuple[dict, Mapping]:
+        return arguments, raw
+
+    @classmethod
     def fromJson(cls, value):
         if not isinstance(value, Mapping) or not isinstance(value.get("type"), str):
             raise ValueError("turn document requires type")
@@ -208,47 +200,9 @@ class TurnContext(ABC):
         target = types[kind]
         if not issubclass(target, cls):
             raise ValueError("turn document type does not match target class")
-        if kind == "prompt":
-            PersistContext.validateKeys(value, ("type", "id", "content"))
         arguments = dict(value)
         del arguments["type"]
-        expected = value
-        if kind in ("prompt", "read") and isinstance(arguments.get("content"), list):
-            content = []
-            parts = []
-            for entry in arguments["content"]:
-                if not isinstance(entry, Mapping):
-                    raise ValueError("mixed content requires tagged objects")
-                tag = entry.get("type")
-                if tag == "text":
-                    PersistContext.validateKeys(entry, ("type", "text"))
-                    if not isinstance(entry["text"], str):
-                        raise ValueError("text content must be a string")
-                    content.append(entry["text"])
-                elif tag == "file":
-                    PersistContext.validateKeys(entry, ("type", "path"))
-                    if not isinstance(entry["path"], str) or not Path(entry["path"]).is_absolute():
-                        raise ValueError("file reference requires an absolute path")
-                    attachment = File(Path(entry["path"]))
-                    content.append(attachment)
-                    entry = {"type": "file", "path": str(attachment.path)}
-                elif tag == "skills" and kind == "prompt":
-                    PersistContext.validateKeys(entry, ("type", "names"))
-                    names = entry["names"]
-                    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
-                        raise ValueError("skill names must be an array of strings")
-                    content.append(set(names))
-                else:
-                    raise ValueError("unknown mixed content tag")
-                parts.append(entry)
-            arguments["content"] = content
-            expected = dict(value, content=parts)
-        if issubclass(target, ToolCall):
-            statuses = {status.name.lower(): status for status in Status}
-            status = arguments.get("status")
-            if not isinstance(status, str) or status not in statuses:
-                raise ValueError("invalid tool status document")
-            arguments["status"] = statuses[status]
+        arguments, expected = target._parseFields(arguments, value)
         try:
             turn = target(**arguments)
         except TypeError as error:
@@ -273,6 +227,41 @@ class Prompt(TurnContext):
         else:
             self.content = content
         self.validate()
+
+    @classmethod
+    def _parseFields(cls, arguments: dict, raw: Mapping) -> tuple[dict, Mapping]:
+        Json.expectKeys(raw, ("type", "id", "content"))
+        if isinstance(arguments.get("content"), list):
+            content = []
+            parts = []
+            for entry in arguments["content"]:
+                if not isinstance(entry, Mapping):
+                    raise ValueError("mixed content requires tagged objects")
+                tag = entry.get("type")
+                if tag == "text":
+                    Json.expectKeys(entry, ("type", "text"))
+                    if not isinstance(entry["text"], str):
+                        raise ValueError("text content must be a string")
+                    content.append(entry["text"])
+                elif tag == "file":
+                    Json.expectKeys(entry, ("type", "path"))
+                    if not isinstance(entry["path"], str) or not Path(entry["path"]).is_absolute():
+                        raise ValueError("file reference requires an absolute path")
+                    attachment = File(Path(entry["path"]))
+                    content.append(attachment)
+                    entry = {"type": "file", "path": str(attachment.path)}
+                elif tag == "skills":
+                    Json.expectKeys(entry, ("type", "names"))
+                    names = entry["names"]
+                    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                        raise ValueError("skill names must be an array of strings")
+                    content.append(set(names))
+                else:
+                    raise ValueError("unknown mixed content tag")
+                parts.append(entry)
+            arguments["content"] = content
+            return arguments, dict(raw, content=parts)
+        return arguments, raw
 
     def validate(self):
         super().validate()
@@ -372,6 +361,15 @@ class ToolCall(TurnContext, ABC):
         self.status: Status = status
         self.error = error
 
+    @classmethod
+    def _parseFields(cls, arguments: dict, raw: Mapping) -> tuple[dict, Mapping]:
+        statuses = {status.name.lower(): status for status in Status}
+        status = arguments.get("status")
+        if not isinstance(status, str) or status not in statuses:
+            raise ValueError("invalid tool status document")
+        arguments["status"] = statuses[status]
+        return arguments, raw
+
     @abstractmethod
     def validate(self):
         super().validate()
@@ -396,10 +394,39 @@ class ReadToolCall(ToolCall):
     def __init__(self, call_id, status, path, content: str | list[str | File], truncated,
                  offset=None, limit=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.path, self.offset, self.limit = PersistContext.path(path), offset, limit
+        self.path, self.offset, self.limit = Path(path), offset, limit
         self.content = list(content) if isinstance(content, list) else content
         self.truncated = truncated
         self.validate()
+
+    @classmethod
+    def _parseFields(cls, arguments: dict, raw: Mapping) -> tuple[dict, Mapping]:
+        arguments, expected = super()._parseFields(arguments, raw)
+        if isinstance(arguments.get("content"), list):
+            content = []
+            parts = []
+            for entry in arguments["content"]:
+                if not isinstance(entry, Mapping):
+                    raise ValueError("mixed content requires tagged objects")
+                tag = entry.get("type")
+                if tag == "text":
+                    Json.expectKeys(entry, ("type", "text"))
+                    if not isinstance(entry["text"], str):
+                        raise ValueError("text content must be a string")
+                    content.append(entry["text"])
+                elif tag == "file":
+                    Json.expectKeys(entry, ("type", "path"))
+                    if not isinstance(entry["path"], str) or not Path(entry["path"]).is_absolute():
+                        raise ValueError("file reference requires an absolute path")
+                    attachment = File(Path(entry["path"]))
+                    content.append(attachment)
+                    entry = {"type": "file", "path": str(attachment.path)}
+                else:
+                    raise ValueError("unknown mixed content tag")
+                parts.append(entry)
+            arguments["content"] = content
+            return arguments, dict(expected, content=parts)
+        return arguments, expected
 
     def validate(self):
         super().validate()
@@ -423,7 +450,7 @@ class ReadToolCall(ToolCall):
 class WriteToolCall(ToolCall):
     def __init__(self, call_id, status, path, content, existed=None, output="", error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.path, self.content, self.existed, self.output = PersistContext.path(path), content, existed, output
+        self.path, self.content, self.existed, self.output = Path(path), content, existed, output
         self.validate()
 
     def validate(self):
@@ -438,7 +465,7 @@ class WriteToolCall(ToolCall):
 class EditToolCall(ToolCall):
     def __init__(self, call_id, status, path, line, before, after, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.path, self.line, self.before, self.after = PersistContext.path(path), line, before, after
+        self.path, self.line, self.before, self.after = Path(path), line, before, after
         self.validate()
 
     def validate(self):
@@ -453,7 +480,7 @@ class EditToolCall(ToolCall):
 class GrepToolCall(ToolCall):
     def __init__(self, call_id, status, pattern, matches, truncated, path=None, include=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.pattern, self.path, self.include = pattern, None if path is None else PersistContext.path(path), include
+        self.pattern, self.path, self.include = pattern, None if path is None else Path(path), include
         if not isinstance(matches, (tuple, list)):
             raise ValueError("matches must be a sequence")
         self.matches, self.truncated = tuple(Json.copy(match) for match in matches), truncated
@@ -477,8 +504,8 @@ class GlobToolCall(ToolCall):
         super().__init__(call_id, status, error, id=id)
         if not isinstance(matches, (tuple, list)):
             raise ValueError("matches must be a sequence")
-        self.pattern, self.path = pattern, None if path is None else PersistContext.path(path)
-        self.matches, self.truncated = tuple(PersistContext.path(p) for p in matches), truncated
+        self.pattern, self.path = pattern, None if path is None else Path(path)
+        self.matches, self.truncated = tuple(Path(p) for p in matches), truncated
         self.validate()
 
     def validate(self):
@@ -534,7 +561,7 @@ class SkillToolCall(ToolCall):
         super().__init__(call_id, status, error, id=id)
         self.name = name
         self.output = output
-        self.directory = None if directory is None else PersistContext.path(directory)
+        self.directory = None if directory is None else Path(directory)
         self.validate()
 
     def validate(self):
@@ -550,7 +577,7 @@ class SkillToolCall(ToolCall):
 class BashToolCall(ToolCall):
     def __init__(self, call_id, status, command, stdout, stderr, workdir=None, input=None, exit_code=None, error=None, *, id=None):
         super().__init__(call_id, status, error, id=id)
-        self.command, self.workdir, self.input = command, None if workdir is None else PersistContext.path(workdir), input
+        self.command, self.workdir, self.input = command, None if workdir is None else Path(workdir), input
         self.exit_code, self.stdout, self.stderr = exit_code, stdout, stderr
         self.validate()
 
@@ -641,7 +668,7 @@ class AgentContext:
 
     @classmethod
     def fromJson(cls, value):
-        PersistContext.validateKeys(value, ("id", "revision", "persist", "turns"))
+        Json.expectKeys(value, ("id", "revision", "persist", "turns"))
         if not isinstance(value["id"], str) or not value["id"]:
             raise ValueError("context document requires id")
         if type(value["revision"]) is not int or value["revision"] < 0:
@@ -687,7 +714,7 @@ class AgentContext:
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"Context target is not a regular file: {identifier}")
             existing = Json.readFile(path)
-            PersistContext.validateKeys(existing, ("id", "revision", "persist", "turns"))
+            Json.expectKeys(existing, ("id", "revision", "persist", "turns"))
             if existing["id"] != identifier:
                 raise ValueError(f"Context id does not match its file: {identifier}")
             if type(existing["revision"]) is not int or existing["revision"] != self.revision:

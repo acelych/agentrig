@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from importlib.util import resolve_name
 from inspect import Parameter, Signature
 import re
+import warnings
 
 
 @dataclass(frozen=True)
@@ -425,10 +426,18 @@ class PythonRelations:
                 issues.append(f"missing ownership evidence (part, reference, or exclusive lifecycle): {edge.describe()}")
             edges.append(edge)
 
+        # Accessing a member owned via composition or aggregation is already
+        # covered by that whole-part relation and needs no extra dependency.
+        owned_pairs = {
+            (edge.left, edge.right) for edge in edges
+            if edge.kind in {"composition", "aggregation"}
+        }
         # Multiple uses within one member are evidence for one dependency role.
         # Different members remain available to match explicit roles on parallel edges.
         groups = defaultdict(list)
         for edge in self.uses:
+            if (edge.left, edge.right) in owned_pairs or edge.right in self.enums:
+                continue
             groups[edge.left, edge.right, edge.role].append(edge.location)
         for (left, right, role), locations in sorted(groups.items()):
             sites = list(dict.fromkeys(locations))
@@ -937,6 +946,49 @@ def compareRelations(model, source):
     expected = list(model.relations)
     issues = list(model.issues)
     issues.extend(inheritanceIssues(expected, model.classes))
+    generalization_parents = defaultdict(set)
+    held_targets = defaultdict(set)
+    owned_targets = defaultdict(set)
+    for edge in source:
+        if edge.kind == "generalization":
+            generalization_parents[edge.left].add(edge.right)
+        elif edge.kind in {"composition", "aggregation", "association"}:
+            held_targets[edge.left].add(edge.right)
+            if edge.kind in {"composition", "aggregation"}:
+                owned_targets[edge.left].add(edge.right)
+
+    def strictAncestors(name):
+        ancestors = set()
+        stack = list(generalization_parents.get(name, ()))
+        while stack:
+            parent = stack.pop()
+            if parent == name or parent in ancestors:
+                continue
+            ancestors.add(parent)
+            stack.extend(generalization_parents.get(parent, ()))
+        return ancestors
+
+    def vassalTargets(name):
+        """Parts owned directly or transitively through any held member."""
+        vassals = set()
+        stack = []
+        for owner in (name, *strictAncestors(name)):
+            for direct in held_targets.get(owner, ()):
+                if direct in owned_targets.get(owner, ()):
+                    vassals.add(direct)
+                stack.append(direct)
+        seen = set(stack)
+        while stack:
+            current = stack.pop()
+            for child in owned_targets.get(current, ()):
+                vassals.add(child)
+                if child not in seen:
+                    seen.add(child)
+                    stack.append(child)
+        return vassals
+
+    matched_dependencies = set()
+    matched_model_dependencies = []
 
     def orient(expected_edge, actual_edge):
         if (expected_edge.left, expected_edge.right) == (actual_edge.left, actual_edge.right):
@@ -1003,6 +1055,9 @@ def compareRelations(model, source):
             chosen = candidates[0]
             expected.remove(edge)
             actual.remove(chosen)
+            if stage <= 1 and edge.kind == "dependency" and chosen.kind == "dependency":
+                matched_dependencies.add((edge.left, edge.right))
+                matched_model_dependencies.append(edge)
             if stage <= 1 and edge.kind == "dependency" and not exact:
                 for candidate in candidates[1:]:
                     actual.remove(candidate)
@@ -1010,10 +1065,31 @@ def compareRelations(model, source):
                 difference = "direction" if stage == 3 else "kind" if edge.kind != chosen.kind else "multiplicity"
                 issues.append(f"{difference} mismatch: model {edge.describe()} | Python {chosen.describe()}")
 
+    def coveredDependency(edge):
+        if edge.kind != "dependency":
+            return False
+        if edge.right in vassalTargets(edge.left):
+            return True
+        left_ancestors = strictAncestors(edge.left)
+        right_ancestors = strictAncestors(edge.right)
+        # Rule 1a: base class dispatching to its own subclass needs no reverse edge.
+        if edge.left in right_ancestors:
+            return True
+        # Rule 1b & Rule 2: a matched dependency from self or an ancestor to
+        # target or an ancestor covers this subclass/subtype dependency.
+        for sup in (edge.left, *left_ancestors):
+            for base in (edge.right, *right_ancestors):
+                if (sup, base) != (edge.left, edge.right) and (sup, base) in matched_dependencies:
+                    return True
+        return False
+
     for stage in range(4):
         match(stage)
+    for edge in matched_model_dependencies:
+        if coveredDependency(edge):
+            warnings.warn(f"redundant model dependency: {edge.describe()}", UserWarning, stacklevel=2)
     issues.extend(f"model-only: {edge.describe()}" for edge in expected)
     for edge in actual:
-        if edge.kind != "unresolved ownership":
+        if edge.kind != "unresolved ownership" and not coveredDependency(edge):
             issues.append(f"Python-only: {edge.describe()}")
     return issues

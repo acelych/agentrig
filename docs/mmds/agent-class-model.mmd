@@ -40,6 +40,7 @@ classDiagram
         class Json {
             <<stateless mediator>>
             +validate(value)$
+            +expectKeys(value, keys)$
             +copy(value) JsonValue$
             +loads(text, *, jsonc=False) JsonValue$
             +decode(text, index=0) Tuple$
@@ -192,8 +193,6 @@ classDiagram
             +instructions : List~String | Path~
             +tools : List~ToolDesc~
             +skills : Mapping&lt;String, Tuple&lt;String, String | Path&gt;&gt;
-            +path(value) Path$
-            +validateKeys(value, keys)$
             +validate()
             +toJson() Mapping
             +fromJson(value) PersistContext$
@@ -219,6 +218,7 @@ classDiagram
         class TurnContext {
             <<abstract>>
             +id : String
+            #_parseFields(arguments, raw) Tuple$
             +validate()*
             +toJson() Mapping*
             +fromJson(value) TurnContext$
@@ -542,13 +542,12 @@ classDiagram
     Agent *-- AgentConfig : cfg
     Agent *-- Harness : harness
     Agent *-- Execution : exe
-    Agent ..> CliTool : 根据 cfg.clits 装配
     Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
+    Agent ..> PersistContext : 临时注入 CLI 技能提示
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> Prompt : 规范化本轮输入
     Agent ..> AgentContext : 暂存 Prompt／无主输出时移除
     Agent ..> AgentResult : «create»
-    Agent ..> AgentConfigBuilder : 构造参数
     AgentResult --> Status : status
     AgentResult *-- "0..*" AgentEvent : events
     AgentEvent --> Status : status
@@ -574,6 +573,15 @@ classDiagram
     AgentConfigBuilder *-- HarnessConfigBuilder : harness
     AgentConfigBuilder *-- ProviderConfigBuilder : provider
     AgentConfigBuilder *-- CliToolConfigBuilder : clits
+    EnvConfigBuilder --> "1" AgentConfigBuilder : root
+    HarnessConfigBuilder --> "1" AgentConfigBuilder : root
+    ProviderConfigBuilder --> "1" AgentConfigBuilder : root
+    CliToolConfigBuilder --> "1" AgentConfigBuilder : root
+    EnvConfigBuilder ..> HarnessFactory : 查询必需与独占路径
+    HarnessConfigBuilder ..> AgentConfigBuilder : 默认装配返回根构建器
+    HarnessConfigBuilder ..> HarnessFactory : 解析与校验产品工厂
+    HarnessConfigBuilder ..> Json : 校验选项快照
+    CliToolConfigBuilder ..> HarnessFactory : 校验产品可执行命令
     CliToolConfigBuilder ..> CliToolConfig : build 候选
     CliToolConfigBuilder ..> CliTool : 仅登记类型与业务参数
     ProviderConfigBuilder *-- "0..1" ProviderSpec : provider
@@ -587,25 +595,26 @@ classDiagram
     OpenCodeHarness ..> Json : 配置与导出解码
     NativeHarness ..> Json : worker 响应解码
     AgentConfigBuilder ..> HarnessFactory : 从 harness.__all__ 解析／校验
-    ProviderConfigBuilder ..> ModelSpec : provider 发现／验证
     HarnessFactory ..> AgentConfig : getHarness(config)
-    AgentConfigBuilder ..> ProviderSpec : 全局库读写
+    HarnessFactory ..> AgentConfigBuilder : 校验与填充构建选项
     AgentConfigBuilder ..> HarnessConfig : 固定产品和选项
     EnvConfigBuilder ..> EnvConfig : build 物化环境并接管资源
     ProviderConfigBuilder ..> ProviderConfig : build 固定供应商和模型
-    HarnessConfigBuilder ..> HarnessConfig : build 固定产品和选项
+    HarnessConfigBuilder ..> HarnessConfig : 固定与校验产品和选项
     AgentConfigBuilder ..> ProviderConfig : 固定供应商和模型
     AgentConfigBuilder ..> EnvConfig : 装配环境并移交资源
     AgentConfigBuilder ..> CliToolConfig : 合并 CLI 环境与路径
     HarnessFactory ..> ModelSpec : 构建期类方法返回
     AgentContext *-- PersistContext : persist
     AgentContext *-- "0..*" TurnContext
+    AgentContext ..> Compaction : 校验压缩边界
     AgentContext ..> EnvConfigBuilder : 默认 contexts 目录
     PersistContext *-- "0..*" ToolDesc
+    PersistContext ..> Json : 校验文档字段
     ToolDesc ..> Json : 校验与复制声明值
     CustomToolDesc --|> ToolDesc
     Prompt --|> TurnContext
-    Prompt ..> PersistContext : content 中的技能按名称引用
+    %% Prompt.content 中的技能按名称引用 PersistContext.skills
     Prompt o-- "0..*" File : 输入材料
     ReadToolCall o-- "0..*" File : 工具回执
     File --> FileType : type
@@ -614,6 +623,8 @@ classDiagram
     Reasoning --|> TurnContext
     Answer --|> TurnContext
     Compaction --|> TurnContext
+    Prompt ..> Json : 校验文档字段
+    ReadToolCall ..> Json : 校验文档字段
     ToolCall --|> TurnContext
     Reasoning --> ReasoningState : state
     ToolCall --> Status : status
@@ -631,18 +642,15 @@ classDiagram
     CustomToolCall --|> ToolCall
     Harness ..> AgentContext : 原会话投影与增量写回
     Harness ..> AgentResult : 交付主记录／登记子会话并通知
-    Harness ..> SubagentToolCall : 按本轮父会话回执结束一次子调用
-    Harness ..> Status : 返回产品执行状态
     Harness ..> TurnContext : 共享新增记录引用
     Harness ..> Execution : 传给产品 run
-    Harness ..> ExecutionResult : 消费命令结果
+    %% 具体 Harness 实现消费 Execution.execute 返回的 ExecutionResult
     Harness --> AgentConfig : cfg
     Harness *-- HarnessSerializer : serializer
-    Harness ..> HarnessContext : run 接收投影／emit 提交片段
+    Harness ..> HarnessContext : 接收投影／提交片段／统计用量
     Harness --> HarnessState : state
     HarnessFactory ..> Harness : creates
-    HarnessFactory ..> HarnessSerializer : creates
-    HarnessSerializer ..> AgentContext : serialize 投影／deserialize 合入
+    HarnessSerializer ..> AgentContext : 投影／合入上下文
     HarnessSerializer ..> PersistContext : deserialize 可选返回本次常驻内容
     HarnessSerializer ..> TurnContext : deserialize 可选返回本次新增列表
     HarnessSerializer ..> HarnessContext : creates／consumes
@@ -658,11 +666,15 @@ classDiagram
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates
     OpenCodeHarnessFactory ..> OpenCodeSerializer : creates
     OpenCodeSerializer ..> OpenCodeContext : creates
+    OpenCodeSerializer ..> Json : 解析事件与工具参数
+    OpenCodeSerializer ..> ToolDesc : 序列化工具声明
     OpenCodeHarness ..> OpenCodeContext : executes
+    OpenCodeHarness ..> OpenCodeHarnessFactory : 复用产品辅助能力
     NativeHarnessFactory --|> HarnessFactory
     NativeHarnessFactory ..> NativeHarness : creates
     NativeHarnessFactory ..> NativeSerializer : creates
     NativeSerializer ..> NativeContext : creates
+    NativeSerializer ..> ToolDesc : 编解码工具声明
     NativeSerializer ..> Json : 严格解析原生协议文本
     NativeHarness ..> NativeContext : executes
     Execution --> AgentConfig : cfg

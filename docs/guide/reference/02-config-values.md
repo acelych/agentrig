@@ -341,6 +341,7 @@ JsonValue: TypeAlias = (
 **入口**：`from agentrig import Json`。
 
 - `Json.validate(value) -> None`：只校验，不修改输入。接受 `None`、布尔值、整数、有限浮点数、字符串，以及由这些值组成的列表和字符串键 `Mapping`。非字符串键、非有限数、循环引用或其他非法值抛出 `ValueError`。
+- `Json.expectKeys(value, keys) -> None`：校验 `value` 为 `Mapping` 且顶层键集合恰好等于 `keys`，否则抛出 `ValueError`。
 - `Json.copy(value) -> JsonValue`：按相同规则校验，递归创建独立的列表和普通字典，标量保持原值。只需判断合法性时使用 `validate`。
 - `Json.loads(text, *, jsonc=False)` 解析完整文本，`Json.decode(text, index=0)` 解析前缀并返回结束游标；两者拒绝重复键和非有限数。
 - `Json.readFile(path, *, jsonc=False)` 读取 UTF-8 普通文件，`Json.writeFile(path, value)` 以 `0600` 权限原子写入严格 JSON。

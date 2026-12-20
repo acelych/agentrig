@@ -865,3 +865,85 @@ def test_factory_result_consumption_and_subclass_test_preserve_distinct_evidence
     assert graphs(code, diagram) == []
     issues = graphs(code.replace("if issubclass(target, Part):", "if target:"), diagram)
     assert len(issues) == 1 and "model-only: Consumer" in issues[0] and "create()" in issues[0]
+
+
+@pytest.mark.parametrize("kind,arrow", [("composition", "*--"), ("aggregation", "o--")])
+@pytest.mark.unit
+def test_owned_member_access_does_not_require_extra_dependency(graphs, kind, arrow):
+    code = """
+        from .types import Part
+        class Holder:
+            def __init__(self, item: Part):
+                if not isinstance(item, Part):
+                    item = Part()
+                self.item = item
+            def inspect(self, value: Part):
+                return isinstance(value, Part)
+        """
+    ownership = {("Holder", "item", "Part"): kind}
+    diagram = f'class Holder\nHolder {arrow} "1" Part : item\n'
+    assert graphs(code, diagram, ownership) == []
+    extra = graphs(code, diagram + "Holder ..> Part : inspect()\n", ownership)
+    assert len(extra) == 1 and "model-only: Holder" in extra[0] and "inspect()" in extra[0]
+
+
+@pytest.mark.unit
+def test_polymorphic_and_inherited_dependencies_exempt_duplicates_only(graphs):
+    code = """
+        from .types import Part
+        class Unrelated: pass
+        class Base:
+            def build(self):
+                return Child()
+        class Child(Base): pass
+        class Super:
+            def consume(self, item: Base):
+                return item
+        class Sub(Super):
+            def consume(self, item: Child):
+                return item
+            def leak(self):
+                return Unrelated()
+        """
+    diagram = """\
+        class Unrelated
+        class Base
+        class Child
+        class Super
+        class Sub
+        %% relation: Child --|> Base
+        %% relation: Sub --|> Super
+        Super ..> Base : consume()
+        """
+    issues = graphs(code, diagram)
+    assert len(issues) == 1 and "Python-only: Sub" in issues[0] and "Unrelated" in issues[0]
+    ok = graphs(code, diagram + "Sub ..> Unrelated : leak()\n")
+    assert ok == [], ok
+
+
+@pytest.mark.unit
+def test_enum_method_use_is_exempt_but_field_association_is_required(graphs):
+    code = """
+        from enum import Enum
+        class Mode(Enum):
+            FAST = "fast"
+        class Worker:
+            def __init__(self, mode: Mode):
+                self.mode = mode
+            def defaultMode(self):
+                return Mode.FAST
+        """
+    diagram = """\
+        class Mode
+        class Worker {
+            +mode : Mode
+            +defaultMode()
+        }
+        Worker --> "1" Mode : mode
+        """
+    ownership = {("Worker", "mode", "Mode"): "association"}
+    assert graphs(code, diagram, ownership) == []
+    missing_field = graphs(code, diagram.replace('Worker --> "1" Mode : mode\n', ""), ownership)
+    assert any("Python-only: Worker" in issue and "association" in issue for issue in missing_field)
+    stale_dep = graphs(code, diagram + "Worker ..> Mode : defaultMode()\n", ownership)
+    assert any("model-only: Worker" in issue and "defaultMode()" in issue for issue in stale_dep)

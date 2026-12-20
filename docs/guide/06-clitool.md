@@ -152,10 +152,14 @@ builder = (
 )
 
 ctx = AgentContext()
-task = ("检查 pool.py 中借出连接后没有归还的风险。查询 submit_finding 的格式，"
-        "逐条提交发现，引用一行原文。若被拒收，按反馈更正。", ["pool.py"])
 with Agent(builder) as agent:
-    (agent.cfg.env.workspace / "pool.py").write_text(snapshot["pool.py"], encoding="utf-8")
+    pool_file = agent.cfg.env.workspace / "pool.py"
+    pool_file.write_text(snapshot["pool.py"], encoding="utf-8")
+    task = [
+        pool_file,
+        "检查 pool.py 中借出连接后没有归还的风险。查询 submit_finding 的格式，"
+        "逐条提交发现，引用一行原文。若被拒收，按反馈更正。",
+    ]
     result = agent.arun(ctx, task)
     try:
         for item in result.getClitsIter(ReviewFinding.name):
@@ -206,7 +210,7 @@ with builder.build() as cfg:
 
 ### 把示例接入自己的应用
 
-- **必须显式放开命令执行权限**：`Native` 需要在 `options` 中打开 `allowedTools: ["run_command"]`，`OpenCode` 需要通过 `permissions` 放行 `bash`（如 `{"permissions": {"bash": "allow"}}`）。有工具声明却未授权时，`Agent(builder)` 会在构造工具前报错。
+- **必须显式放开命令执行权限**：`Native` 需要在 `options` 中打开 `allowedTools: ["run_command"]`，`OpenCode` 需要通过 `permissions` 放行 `bash`（如 `{"permissions": {"bash": "allow"}}`）。有工具声明却未授权时，`builder.validate()`、`builder.build()` 和 `Agent(builder)` 都会在构造工具前直接报错。
 - **声明只在内存中传递**：`AgentConfigBuilder(builder)` 保留声明和同一条 `inbox` 队列。`builder.save(path)` 不处理 `clits`，`AgentConfigBuilder.load(path)` 返回的工具表为空。加载后用 `add()` 登记本次需要的工具。
 - **运行期技能**：执行和计量时，`Agent` 在独占上下文期间临时登记 `agentrig-cli-tools`，释放占用前移除。请勿用同名技能，冲突时会在受理前报错。
 - **追踪提交**：`start(socket_path)` 创建并返回本轮记录。`result.getClitsIter(FindingTool.name)` 可在后台任务运行时逐项读取已接受的 JSON；每个迭代器独立计数。`stop()` 返回同一记录。
@@ -217,9 +221,9 @@ with builder.build() as cfg:
 ## 第三步：运行期与沙箱下发生了什么
 
 1. **包内固定目录，零代码生成**：`agentrig/clits/` 下固定分发 `clits.py`、`client.py`、`AGENTRIG_TOOL` 薄可执行入口与 `agentrig-cli-tools/SKILL.md`。运行时 `agentrig/clits/` 会被加到 `PATH` 头部，模型在 bash 中直接执行 `AGENTRIG_TOOL <name>`（触发 `hookQuery()`）或 `AGENTRIG_TOOL <name> '<json>'`（或 `--file <path>` / `stdin` 管道，严格拒绝重复键与 `NaN`/`Infinity`，触发 `hookReply(data)`）；在 Native `run_command` 中也可直接以 `argv: ["AGENTRIG_TOOL", "<name>", "<json>"]` 调用。
-2. **每个 Agent 独占连接**：用同一个 `builder` 构造两个 Agent，会得到两个 `FindingTool` 实例。它们可以向同一条 `inbox` 队列提交结果，各自的 `AGENTRIG_TOOL_SOCKET_DIR` 则指向 `HOME_CACHE/clits/` 下不同的短目录，客户端按 `<工具名>.sock` 连接。
+2. **每个 Agent 独占连接与回收**：`builder.build()` 通过 `CliToolConfig` 为每次构建规划独立的 `socket_dir` 路径和环境变量，不提前创建目录。用同一个 `builder` 构造两个 Agent，会各自创建 `0700` Socket 短目录和独立的 `FindingTool` 实例：它们可以向同一条 `inbox` 队列提交结果，各自的 `AGENTRIG_TOOL_SOCKET_DIR` 指向 `HOME_CACHE/clits/` 下不同的短目录，客户端按 `<工具名>.sock` 连接；`Agent.close()` 在停止工具服务后亲自以 `rmdir` 回收该空目录。
 3. **每轮服务与记录**：服务线程直接累积本轮记录；默认 `stop()` 等待在途处理与清理，重复调用返回同一对象。`stop(cancel=True)` 只发布取消请求并立即返回，已进入的回调仍运行到返回。仅清理失败时为 `FAILED_CLEANUP`，重试成功后恢复成功或取消；服务本身失败则保持 `FAILED`。两者都可用 `record.status.base() is Status.FAILED` 判断。下一轮 `start()` 创建新记录，不清空调用方持有的旧结果。
-4. **`sandbox` 自动透传**：Agent 将客户端、入口、Skill、Python 运行依赖和本实例的 Socket 子目录合并进生效白名单，`agent.cfg.builder` 仍是调用方原始蓝图。隔离覆盖客户端子进程；`validator` 和钩子在宿主以应用权限运行，调用方负责限定它们的实际访问。
+4. **`sandbox` 在构建事务内自动透传**：`AgentConfigBuilder.build()` 在构建事务内将 `CliToolConfig` 规划的只读客户端、入口、Skill、Python 运行依赖和本实例可写的 Socket 子目录合并进生效的 `cfg.env.paths` 与环境变量，`agent.cfg.builder` 仍是调用方原始蓝图。隔离覆盖客户端子进程；`validator` 和钩子在宿主以应用权限运行，调用方负责限定它们的实际访问。
 
 ---
 

@@ -1,8 +1,8 @@
 # 二、配置值与模型规格
 
-本节涵盖构建后冻结下来的 7 个类：`AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat`，文末附 `JsonValue` 类型别名说明。
+本节涵盖构建后冻结下来的 8 个类：`AgentConfig`、`EnvConfig`、`HarnessConfig`、`CliToolConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat`，文末附 `JsonValue` 类型别名说明。
 
-`AgentConfigBuilder.build()` 返回的 `AgentConfig` 是整个运行期的唯一真相源：`Agent`、`Harness`、`Execution` 都从这份对象读取配置，各自不保存副本；构建期分配的独占目录也统一由它归口回收。
+`AgentConfigBuilder.build()` 返回的 `AgentConfig` 是整个运行期唯一的**配置与运行时场地服务提供方**：它只承担“配置”这一职能，四个子配置（`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`CliToolConfig`）在构建事务中把路径长度计算、客户端环境注入、沙箱白名单合并、专属缓存目录与工作区物化及静态兼容性校验一次性收口算清并冻结。`Agent`、`Harness`、`Execution`、`CliTool` 均单向消费这份对象提供的配置数据、场地资源和方法，各自不保存副本；构建期分配的独占环境目录也统一由它归口回收。
 
 ---
 
@@ -13,20 +13,21 @@
 ### 契约
 
 - **构造方法**
-  - `AgentConfig(*, harness: HarnessConfig, provider: ProviderConfig, env: EnvConfig, builder: AgentConfigBuilder)`  
-    四个参数全部必填；生产调用方始终经 `AgentConfigBuilder.build()` 构造，由 `build()` 独立克隆当前蓝图快照并传入 `builder`。不接受 `builder=None`，也不从运行态子配置反推静态蓝图。
+  - `AgentConfig(*, harness: HarnessConfig, provider: ProviderConfig, env: EnvConfig, builder: AgentConfigBuilder, clits: CliToolConfig | None = None)`
+    前四个关键字参数必填，`clits` 省略或为 `None` 时建立空 `CliToolConfig`；生产调用方始终经 `AgentConfigBuilder.build()` 构造，由 `build()` 独立克隆当前蓝图快照并传入 `builder`。不接受 `builder=None`，也不从运行态子配置反推静态蓝图。
 - **公开字段**（均为普通公开字段，不加 `__setattr__` 拦截或 `@property` 备份槽）
   - `harness: HarnessConfig`：根据传入的产品名和选项重新构造，独立冻结选项树。
   - `provider: ProviderConfig`：用生效的不可变 `spec` 与 `model` 建立独立配置。
   - `env: EnvConfig`：运行期生效的目录、白名单与动态环境变量对象。
-  - `builder: AgentConfigBuilder`：构建期克隆的内存蓝图快照，保留原始配置、所选供应商和 `clits` 声明。声明容器独立，业务参数按引用保留。`AgentConfig` 不另存工具表，实例由 Agent 创建并持有。可经 `AgentConfigBuilder(cfg.builder)` 派生新配置。
+  - `builder: AgentConfigBuilder`：构建期克隆的内存蓝图快照，保留原始配置、所选供应商和 `clits` 声明。声明容器独立，业务参数按引用保留。可经 `AgentConfigBuilder(cfg.builder)` 派生新配置。
+  - `clits: CliToolConfig`：保存冻结的 CLI 工具构建计划（工具声明快照、预定 Socket 目录路径、客户端环境增量与沙箱路径授权增量）；活工具实例与实际 Socket 服务仍由 `Agent` 创建并持有。
 - **资源释放**
   - `close() -> None`：委托 `self.env.close()` 释放全部独占目录（`owned_paths` 与自动创建的临时工作区）并标记已关闭。如果某目录删除失败，未删项会留在列表中，支持再次调用 `close()` 重试。
   - `__enter__() -> AgentConfig` / `__exit__(...) -> bool`：支持独立 `with builder.build() as cfg:` 用法，进入时检查 `not self.env._closed`（已关闭则抛 `RuntimeError`），退出时调用 `close()`。
 
 ### 为什么这样设计
 
-把临时工作区与独占 cache 归口在 `AgentConfig` / `EnvConfig` 上，同时直接挂着一份独立的 `builder` 蓝图快照，既保证独占资源有唯一清理者，又让运行态 `EnvConfig` 与 `ProviderConfig` 不必为了反推蓝图而重复存两份静态字段。
+`AgentConfig` 作为专职的配置与场地服务提供方，把繁琐的运行时配置准备工作（工作区与专属 cache 物化、CLI 环境增量与沙箱路径综合、产品与供应商参数冻结）全部收口在 `Config` 体系内部，并直接携带一份独立的 `builder` 蓝图快照。这既保证配置与环境场地有唯一真相源和清理者、运行态子配置无需为反推蓝图重复存储静态字段，又让上层 `Agent` 在管理 `_harness`、`exe`、`_cli_tools` 三套活执行组件时保持纯粹轻量的调度 Facade，避免 `Config ↔ 活执行组件` 的双向循环引用。
 
 ### 用法
 
@@ -60,22 +61,21 @@ with base.build() as cfg:
 `EnvConfig` 只保存运行期真实生效的目录、白名单与动态环境变量；原始静态输入统一留在 `AgentConfig.builder.env` 中。
 
 - **构造方法**
-  - `EnvConfig(workspace=None, paths=(), env_vals=None, mode="host", *, owned_paths=(), home, home_contexts, home_cache, cli_socket_dir=None)`
+  - `EnvConfig(workspace=None, paths=(), env_vals=None, mode="host", *, owned_paths=(), home, home_contexts, home_cache)`
     `home`、`home_contexts`、`home_cache` 为必填关键字参数。`workspace` 为 `None` 时在 `__init__` 末尾直接创建临时目录（`agent-workspace-*`）并将 `owns_workspace` 置为 `True`。`owned_paths` 为 `tuple[Path, ...]`，其中每条路径必须唯一且在 `paths` 中标记为可写。
 - **公开字段**
   - `home: Path`、`home_contexts: Path`、`home_cache: Path`：构建瞬间冻结的根目录路径。
   - `workspace: Path | None`：实际生效的工作区目录；`close()` 释放自有临时工作区后置为 `None`。
   - `owns_workspace: bool`：当前运行工作区是否归本对象所有并在关闭时删除。
   - `paths: tuple[tuple[Path, bool], ...]`：生效的沙箱原路径白名单（合并调用方、产品和工具客户端的授权）。
-  - `owned_paths: tuple[Path, ...]`：由构建期预创建、退出时由本对象负责删除的独占目录清单。
-  - `cli_socket_dir: Path | None`：有工具时由构建器创建的独占 Socket 目录；只在为空时回收，不列入 `owned_paths`。
+  - `owned_paths: tuple[Path, ...]`：由构建期预创建、退出时由本对象负责递归删除的产品专属缓存目录清单。
   - `mode: str`：`"host"` 或 `"sandbox"`。
 - **动态环境变量与资源回收方法**
-  - `getEnv() -> MappingProxyType[str, str]`：加锁返回当前运行期环境变量的只读拷贝。初始值在 `"host"` 模式下取 `os.environ` 副本叠加蓝图 `env_vals`，在 `"sandbox"` 模式下从空字典起步叠加蓝图 `env_vals`。
+  - `getEnv() -> MappingProxyType[str, str]`：加锁返回当前运行期环境变量的只读拷贝。初始值在 `"host"` 模式下取 `os.environ` 副本叠加生效静态变量，在 `"sandbox"` 模式下从空字典起步叠加生效静态变量。
   - `setEnv(key: str, value: str) -> None`：校验并写入单个运行期环境变量。
   - `updateEnv(values: Mapping[str, str]) -> None`：校验并批量更新。
   - `unsetEnv(key: str) -> None`：校验键名后移除，不存在时忽略。
-  - `close() -> None`：先用 `rmdir` 删除 `cli_socket_dir`（非空则保留重试），再按逆序删除 `owned_paths` 和自有临时 `workspace`，全部完成后置 `_closed = True`。
+  - `close() -> None`：按逆序递归删除 `owned_paths` 和自有临时 `workspace`，全部完成后置 `_closed = True`。
   - `__del__() -> None`：GC 兜底回收残留临时目录并发出 `ResourceWarning`。
 
 ### 为什么这样设计
@@ -126,7 +126,39 @@ timeout = agent.cfg.harness.options.get("requestTimeout", 60)
 
 ---
 
-## 4. `ProviderConfig`
+## 4. `CliToolConfig`
+
+**入口**：`from agentrig.utils import CliToolConfig`（不从根包导出，通常经由 `agent.cfg.clits` 访问，定义于 `agentrig/utils/config.py`）
+
+### 契约
+
+不可变值对象（`@dataclass(frozen=True)`），承载 `CliToolConfigBuilder.build()` 产出的冻结 CLI 工具装配计划。
+
+- **公开字段**
+  - `tools: Mapping[str, tuple[type[CliTool], tuple, dict]]`：冻结的工具装配声明快照，映射工具名到 `(工具类型, 位置参数, 关键字参数)`；无工具时为空映射。
+  - `socket_dir: Path | None`：有工具声明时规划的独占 Unix Socket 目录路径（位于 `HOME_CACHE / "clits" / <随机短名>`）；无工具时为 `None`。仅记录预定路径，构建配置时不在磁盘上创建该目录。
+  - `env_vals: Mapping[str, str]`：冻结的客户端环境变量增量（含前置客户端目录的 `PATH`、`AGENTRIG_TOOL`、`AGENTRIG_TOOL_SOCKET_DIR`、`AGENTRIG_TOOL_PYTHON`、`AGENTRIG_TOOL_CLIENT`），在根构建事务内合入 `EnvConfig`；无工具时为空映射。
+  - `paths: tuple[tuple[Path, bool], ...]`：`"sandbox"` 模式下所需的路径白名单授权增量（只读客户端／`/bin/sh`／Python 运行时依赖，以及可写的 `(socket_dir, True)`），在根构建事务内合入 `EnvConfig.paths`；`"host"` 模式或无工具时为 `()`。
+
+### 为什么这样设计
+
+把“冻结的 CLI 构建计划”与“依赖完整 `AgentConfig` 的活工具及目录资源”拆开：一方面让根 `AgentConfigBuilder.build()` 能在交付 `AgentConfig` 的瞬间一次锁定生效环境变量和沙箱白名单（交付后 `Agent` 无需再篡改 `cfg.env`）；另一方面保证单独调用 `builder.build()` 而不构造 `Agent` 时不在磁盘上白建 Socket 目录，且运行期动态修改 `cfg.env` 中的环境变量也不会改变 `Agent` 回收 Socket 目录的真实目标。
+
+### 用法
+
+```python
+with Agent(builder) as agent:
+    declared_names = list(agent.cfg.clits.tools)
+    socket_dir = agent.cfg.clits.socket_dir
+```
+
+### 职责归属
+
+`CliToolConfig` 只保存冻结的构建材料、预定路径和授权增量；活 `CliTool` 实例与 `0700` Socket 目录由 `Agent` 在构造时创建，并在停止服务后由 `Agent.close()` 以 `rmdir` 回收空目录。
+
+---
+
+## 5. `ProviderConfig`
 
 **入口**：`from agentrig.utils import ProviderConfig`（通常经由 `agent.cfg.provider` 访问，定义于 `agentrig/utils/config.py`）
 
@@ -160,7 +192,7 @@ model = agent.cfg.provider.model
 
 ---
 
-## 5. `ProviderSpec`
+## 6. `ProviderSpec`
 
 **入口**：`from agentrig import ProviderSpec`（定义于 `agentrig/utils/config.py`）
 
@@ -215,7 +247,7 @@ provider = ProviderSpec(
 
 ---
 
-## 6. `ModelSpec`
+## 7. `ModelSpec`
 
 **入口**：`from agentrig import ModelSpec`（定义于 `agentrig/utils/config.py`）
 
@@ -263,7 +295,7 @@ assert high_model.format() == "openai/gpt-5 (high)"
 
 ---
 
-## 7. `ApiFormat`
+## 8. `ApiFormat`
 
 **入口**：`from agentrig import ApiFormat`（定义于 `agentrig/utils/config.py`）
 

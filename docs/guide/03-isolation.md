@@ -90,7 +90,7 @@ with Agent(builder) as agent:
 # 自动工作区与 owned_paths 中的目录均由关闭流程回收。
 ```
 
-产品工厂通过 `getOwnedPaths()` 声明专属缓存目录，构建器创建并登记到 `owned_paths`。普通调用方配置 `workspace` 和 `paths` 即可。工具的 Socket 目录单独记在 `cli_socket_dir`，只有空目录才能回收。
+产品工厂通过 `getOwnedPaths()` 声明专属缓存目录，构建器创建并登记到 `owned_paths`。普通调用方配置 `workspace` 和 `paths` 即可。CLI 工具的 Socket 目录由 `CliToolConfig` 规划路径，仅在 `Agent` 生命周期内创建，并在停止工具服务后由 `Agent.close()` 以 `rmdir` 回收空目录，不进入 `EnvConfig.owned_paths`。
 
 因此，给已有资料目录配置 `builder.env.paths([("/srv/data", True)])`，表达的是沙箱可以读写它，**不会因为这个 `True` 就把整个目录交给关闭流程删除**。当然，可写权限仍允许运行中的命令修改或删除目录里的文件；这里区分的是 Agent 关闭时的自动清理责任。
 

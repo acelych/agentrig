@@ -93,7 +93,7 @@ python -m pytest -q tests/clits/test_clitool_e2e.py
 | --- | --- |
 | [手册目录](reference/README.md) | 建模类型的总索引、导入规则与命名约定 |
 | [01. 配置构建器](reference/01-builders.md) | `AgentConfigBuilder`、`EnvConfigBuilder`、`ProviderConfigBuilder`、`HarnessConfigBuilder`、`CliToolConfigBuilder` |
-| [02. 配置值与模型规格](reference/02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` |
+| [02. 配置值与模型规格](reference/02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`CliToolConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` |
 | [03. 运行时、执行设施与 CLI 工具](reference/03-runtime.md) | `Agent`、`AgentResult`、`AgentEvent`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` |
 | [04. 上下文与轮次模型](reference/04-context-turns.md) | `AgentContext`、工具声明、常驻材料、交互及工具记录 |
 | [05. Harness 扩展契约与内置产品](reference/05-harness-contracts.md) | `HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`，以及 Native 与 OpenCode 两套产品 |

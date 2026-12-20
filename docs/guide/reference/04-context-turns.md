@@ -1,6 +1,6 @@
 # 四、上下文与轮次模型
 
-本节介绍 `agentrig/utils/context.py` 中的上下文与轮次类型，以及 `agentrig/utils/misc.py` 中的公共 `Status`；这些类型从根包 `agentrig` 导出：
+本节介绍 `agentrig/utils/context.py` 中的上下文与轮次类型，以及 `agentrig/utils/misc.py` 中的 `File`、`FileType` 与公共 `Status`；这些类型均从根包 `agentrig` 导出：
 
 - **上下文与工具声明**：`AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`
 - **轮次基类与核心内容**：`TurnContext`、`Prompt`、`File`、`FileType`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`
@@ -231,9 +231,20 @@ from agentrig import Prompt
 p = Prompt([Path("docs/AGENT.md"), "核对接口变更", {"api-review"}])
 ```
 
-#### 使用约定
+#### `File` 与 `FileType`
 
-`File(path: Path)` 在构造时按进程当前目录解析绝对路径并检查普通文件。`path` 保存绝对路径，`type` 按后缀初判为 `FileType.UNKNOWN`、`TEXT`、`IMAGE` 或 `PDF`。`File` 和 `FileType` 均从包根导出。存档中的文件项仅含类型标记和绝对路径，加载时检查文件仍存在。发送时按当前字节判断格式。需要重现旧版本时，应用负责保留对应文件。
+**入口**：`from agentrig import File, FileType`（定义于 `agentrig/utils/misc.py`）
+
+- **`FileType(str, Enum)`**：`UNKNOWN = "unknown"`、`TEXT = "text"`、`IMAGE = "image"`、`PDF = "pdf"`。
+- **`File(path: Path)`**（不可变值对象，`@dataclass(frozen=True, slots=True)`）：
+  - **字段**：
+    - `path: Path`：构造时立即按进程当前目录 `resolve(strict=True)` 解析的普通文件绝对路径（缺失或非普通文件立即报错）。
+    - `type: FileType`：构造时按后缀初判的文件类别（`.png`/`.jpg`/`.jpeg`/`.webp` 为 `IMAGE`，`.pdf` 为 `PDF`，`.txt`/`.md`/`.markdown`/`.csv`/`.json`/`.svg` 为 `TEXT`，其余为 `UNKNOWN`）。
+  - **内容读取与无缓存编码方法**（每次调用均按 `self.path` 读取当前文件字节，不缓存文件内容或编码结果）：
+    - `read() -> tuple[str, str]`：读取当前字节并按魔数与结构完整性核验真实格式——支持 PNG（核验签名、`IHDR`、非空 `IDAT`、`IEND` 及各 chunk CRC32）、JPEG（核验 SOI/EOI）、WebP（核验 RIFF 长度与 `VP8 `/`VP8L`/`VP8X`）、PDF（核验 `%PDF-1.0`..`%PDF-2.0` 头与 `%%EOF` 尾），二进制媒体返回 `(ascii_base64, mime)`；否则按 UTF-8 文本解码，拒绝非法控制字符及伪装成保留媒体 Data URL 头的文本，返回 `(text, "text/plain")`；文件缺失、损坏或未知二进制格式抛出 `ValueError`。
+    - `toBase64() -> str`：读取当前文件字节并返回 ASCII Base64 字符串。
+    - `toDataUrl() -> str`：基于 `read()` 返回二进制媒体的 `data:<mime>;base64,<encoded>` 字符串；若当前内容为纯文本则抛出 `ValueError`。
+  - **归属与使用边界**：存档中的文件项仅保存类型标记和绝对路径，加载时重新检查普通文件存在，发送时按当前字节核验真实格式。`HarnessSerializer` 直接调用 `File` 方法读取和编码，仅在外部 CLI `-f`、沙箱路径核对与 JSON 存档等系统路径边界使用 `file.path`。需要重现旧版本内容时，应用负责保留对应文件。
 
 ---
 

@@ -12,13 +12,14 @@
 
 ### 契约
 
-`Agent` 将一份 `AgentConfigBuilder` 物化为可运行的执行主体，同构持有 `AgentConfig`、`Harness` 和 `Execution`。
+`Agent` 是面向调用方的轻量调度 Facade，将一份 `AgentConfigBuilder` 物化为可运行的执行主体：先通过 `builder.build()` 取得提供配置与场地服务的 `AgentConfig`，再构造、独占持有并跨轮调度 `Harness`（`_harness`）、`Execution`（`exe`）及可选的 `CliTool`（`_cli_tools`）三套本体同构的活体执行设施。
 
 - **构造方法**
   - `Agent(builder: AgentConfigBuilder)`
-    只接受根 Builder。若 `builder.clits` 有工具声明，先通过 `Factory.canExecuteCommands(builder)` 核验命令权限，未授权抛 `ValueError`。完成运行环境和 `cfg` 构建后，按声明顺序为本 Agent 各创建一个工具实例。构造失败只回滚本次取得的资源。
-
-    有工具时，`host` 和 `sandbox` 都在 `HOME_CACHE/clits/` 下创建 `0700` 独占短目录，设置本实例的 `AGENTRIG_TOOL_SOCKET_DIR`。完整 Socket 路径超出平台限制时明确报错。运行环境将 `agentrig/clits/` 加入 `PATH` 头部并配置 `AGENTRIG_TOOL`；沙箱额外开放只读客户端、`/bin/sh` 和 Python 依赖，只有本实例的 Socket 子目录获写权限。`cfg.builder` 保留调用方原始蓝图。
+    只接受根 Builder。内部调用 `self.cfg = builder.build()`，在同一构建事务中完成四个子构建器（含 CLI 命令执行权限校验、预定 `socket_dir` 路径字节长度核对、客户端环境变量注入与沙箱路径授权综合）并取得冻结的 `AgentConfig`。随后：
+    1. 仅当 `cfg.clits.tools` 非空时，在 `cfg.clits.socket_dir`（位于 `HOME_CACHE/clits/` 下）创建独占 `0700` 短目录，并按登记顺序为本 Agent 各创建一个 `CliTool` 实例（单独调用 `builder.build()` 而不构造 `Agent` 时不在磁盘创建该目录；若预定目录在创建前即已存在或创建失败，回滚绝不误删外部已有目录）；
+    2. 按已冻结的 `self.cfg` 创建配套 `Harness` 和常驻 `Execution`。
+    构造失败按依赖逆序回滚本次取得的活组件、由本实例创建的 Socket 目录及 `self.cfg`。`cfg.builder` 保留调用方原始蓝图快照。
 - **公开字段**
   - `cfg: AgentConfig`：当前实例独占的运行配置。
   - `exe: Execution`：当前实例独占的进程执行环境。
@@ -36,10 +37,11 @@
     独占上下文，按执行时的技能和投影规则计量，不追加记录。合法历史无法投影或无法准确统计时返回 `None`；非法输入仍报错。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
   - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
-  - `close() -> None`：运行中调用抛出 `RuntimeError`。先完成工具服务回收，再关闭 Harness、Execution，由 AgentConfig 关闭环境并回收独占 Socket 目录。失败保留待回收的资源以便重试；成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。
+  - `close() -> None`：运行中调用抛出 `RuntimeError`。先停止并回收全部 CLI 工具服务，再以 `rmdir` 回收本实例创建的独占 Socket 空目录（目录非空等清理错误将保留待回收状态以便重试，且不受运行期动态修改环境变量影响），随后依次关闭 `Harness`、`Execution` 与 `cfg`（由 `AgentConfig` 关闭环境并回收 `owned_paths` 及自有临时工作区）。成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。
 
 ### 为什么这样设计
 
+- **配置下沉，Facade 保持纯粹**：繁琐的运行时配置计算、环境变量注入、沙箱白名单合并与专属缓存目录物化已全部收口在 `AgentConfig` 体系内部。`Agent` 同时持有 `_harness`、`exe`、`_cli_tools` 三套单向消费 `self.cfg` 的同构活组件，既避免 `Config ↔ 活执行组件` 循环引用，又使自身只专注于跨轮串行锁、服务起停、结果事件和逆序关闭。
 - **只接受 `AgentConfigBuilder` 而不接受 `AgentConfig`**：防止两个 `Agent` 共享同一份带独占目录的 `AgentConfig`，避免一个关闭时删掉另一个正在用的临时目录。
 - **调用方持有 `AgentContext`**：对话记录独立于 Agent 存续，调用方可在更换模型或产品后继续使用同一段对话。
 

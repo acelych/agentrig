@@ -33,6 +33,9 @@ classDiagram
             +File(path : Path)
             +path : Path
             +type : FileType
+            +read() Tuple~String,String~
+            +toBase64() String
+            +toDataUrl() String
         }
         class Json {
             <<stateless mediator>>
@@ -87,11 +90,12 @@ classDiagram
             +getEventIter() Iterator~AgentEvent~
         }
         class AgentConfig {
-            +AgentConfig(*, harness, provider, env, builder)
+            +AgentConfig(*, harness, provider, env, builder, clits=None)
             +harness : HarnessConfig
             +provider : ProviderConfig
             +env : EnvConfig
             +builder : AgentConfigBuilder
+            +clits : CliToolConfig
             +close()
             +__enter__() AgentConfig
             +__exit__(exc_type, exc_val, exc_tb) bool
@@ -115,7 +119,7 @@ classDiagram
             OPENAI_COMPATIBLE
         }
         class EnvConfig {
-            +EnvConfig(workspace=None, paths=(), env_vals=None, mode=host, *, owned_paths=(), home, home_contexts, home_cache, cli_socket_dir=None)
+            +EnvConfig(workspace=None, paths=(), env_vals=None, mode=host, *, owned_paths=(), home, home_contexts, home_cache)
             +home : Path
             +home_contexts : Path
             +home_cache : Path
@@ -123,7 +127,6 @@ classDiagram
             +owns_workspace : bool
             +paths : Tuple~Tuple~
             +owned_paths : Tuple~Path~
-            +cli_socket_dir : Optional~Path~
             +mode : String
             -_env_vals : Dict~String,String~
             -_env_lock : Lock
@@ -155,6 +158,13 @@ classDiagram
         class HarnessConfig {
             +name : String
             +options : Mapping~String,Object~
+        }
+        class CliToolConfig {
+            <<value object>>
+            +tools : Mapping
+            +socket_dir : Optional~Path~
+            +env_vals : Mapping~String,String~
+            +paths : Tuple~Tuple~
         }
         class AgentContext {
             +id : String
@@ -342,6 +352,8 @@ classDiagram
             +remove(name) AgentConfigBuilder
             +clear() AgentConfigBuilder
             +tools() Mapping
+            +validate()
+            +build() CliToolConfig
         }
         class EnvConfigBuilder {
             +root : AgentConfigBuilder
@@ -404,7 +416,6 @@ classDiagram
             +serialize(context : AgentContext, workspace : Path) HarnessContext*
             +deserialize(actx : AgentContext, hctx : HarnessContext) Tuple&lt;Optional&lt;PersistContext&gt;, Optional&lt;List&lt;TurnContext&gt;&gt;&gt;*
             +tokenUsage(context : HarnessContext, unit) Optional~int~*
-            #_readFile(path : Path, workspace : Path) String$
             #_resolveSkills(skills, workspace : Path, names=None) List~Mapping~$
         }
         class HarnessContext {
@@ -528,6 +539,7 @@ classDiagram
     Agent *-- AgentConfig : cfg
     Agent *-- Harness : harness
     Agent *-- Execution : exe
+    Agent ..> CliTool : 根据 cfg.clits 装配
     Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> Prompt : 规范化本轮输入
@@ -549,6 +561,7 @@ classDiagram
     AgentConfig *-- HarnessConfig : harness
     AgentConfig *-- ProviderConfig : provider
     AgentConfig *-- AgentConfigBuilder : builder
+    AgentConfig *-- CliToolConfig : clits
     ProviderConfig *-- "0..1" ProviderSpec : spec
     ProviderConfig *-- "0..1" ModelSpec : model
     ModelSpec --> ApiFormat : api_format
@@ -558,6 +571,7 @@ classDiagram
     AgentConfigBuilder *-- HarnessConfigBuilder : harness
     AgentConfigBuilder *-- ProviderConfigBuilder : provider
     AgentConfigBuilder *-- CliToolConfigBuilder : clits
+    CliToolConfigBuilder ..> CliToolConfig : build 候选
     CliToolConfigBuilder ..> CliTool : 仅登记类型与业务参数
     ProviderConfigBuilder *-- "0..1" ProviderSpec : provider
     ProviderConfigBuilder *-- "0..1" ModelSpec : model
@@ -579,6 +593,7 @@ classDiagram
     HarnessConfigBuilder ..> HarnessConfig : build 固定产品和选项
     AgentConfigBuilder ..> ProviderConfig : 固定供应商和模型
     AgentConfigBuilder ..> EnvConfig : 装配环境并移交资源
+    AgentConfigBuilder ..> CliToolConfig : 合并 CLI 环境与路径
     HarnessFactory ..> ModelSpec : 构建期类方法返回
     AgentContext *-- PersistContext : persist
     AgentContext *-- "0..*" TurnContext

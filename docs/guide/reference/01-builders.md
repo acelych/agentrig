@@ -24,13 +24,13 @@
   - `clits: CliToolConfigBuilder`：本进程内的工具类型与初始化参数，见[工具声明](#5-clitoolconfigbuilder)。
 - **实例方法**
   - `validate() -> None`  
-    执行静态与产品级校验：
+    执行静态与产品级校验（不分配目录资源）：
     1. 检查 `harness.name` 非空、`harness.options` 为合法 JSON 对象，并通过 `harness.resolveFactory()` 在 `agentrig.harness.__all__` 中按 `Factory.name` 匹配唯一 `HarnessFactory`；
     2. 检查 `EnvConfigBuilder.HOME`、`HOME_CONTEXTS`、`HOME_CACHE` 保持父子路径关系；
-    3. 检查 `env` 与 `provider` 的静态输入格式合法性；
-    4. 在构建事务中调用匹配工厂的 `Factory.canCfgBuilderWorks(self)` 校验供应商、模型兼容度、产品选项、网络与运行环境。
+    3. 检查 `env`、`provider` 与 `clits`（含工具声明与产品命令执行权限）的局部合法性；
+    4. 调用匹配工厂的 `Factory.canCfgBuilderWorks(self)` 校验供应商、模型兼容度、产品选项、网络与运行环境。
   - `build() -> AgentConfig`  
-    按顺序调用 `harness.build()`、`provider.build()`、`env.build()`，各自完成一次局部校验。根构建器在三份候选配置返回后综合校验，成功才组装 `AgentConfig` 并克隆蓝图。综合校验或总装失败时关闭候选环境。调用方无需先调用 `validate()`。
+    在同一构建事务中依次调用 `harness.build()`、`provider.build()`、`env.build()`、`clits.build()` 四个无参子构建器，各自完成一次局部校验并产出候选配置。根构建器将 `CliToolConfig` 的客户端环境增量与沙箱路径授权合入候选 `EnvConfig`，执行 `Factory.canCfgBuilderWorks(self)` 及跨对象综合校验，成功才一次组装冻结的 `AgentConfig`（含 `clits` 和克隆的蓝图快照 `builder`）。综合校验或总装失败时调用 `env.close()` 回滚候选环境。调用方无需先调用 `validate()`。
   - `save(path: str | Path) -> None`  
     将静态蓝图原子写入指定 JSON 文件，文件权限 `0600`。内容只包含 `env`、`harness`、`provider_config`、`model` 四个顶层字段，不保存 `EnvConfigBuilder.HOME` 类常量和运行态目录。与 `writeHomeConfig()` 一样，保存不读取、校验或修改 `clits`。
   - `writeHomeConfig(*, providers: Sequence[ProviderSpec] | None = None) -> None`
@@ -84,7 +84,7 @@ with Agent(review_builder) as agent:
 
 ### 契约
 
-`EnvConfigBuilder` 同时承担进程级数据根目录定义与单个蓝图的环境配置。`validate()` 检查 HOME 系列目录的关系。无参 `build() -> EnvConfig` 从所属蓝图取得工具和产品声明，合并路径授权并准备工作区、产品目录和客户端环境。独立调用时由调用方在 `finally` 中执行 `env.close()`。
+`EnvConfigBuilder` 同时承担进程级数据根目录定义与单个蓝图的环境配置。`validate()` 检查 HOME 系列目录的关系。无参 `build() -> EnvConfig` 处理工作区、静态环境变量，并在 `"sandbox"` 模式下合并所选产品工厂的 `getRequiredPaths()` 与 `getOwnedPaths()`、分配产品专属缓存目录（CLI 工具的客户端环境与路径计划由 `CliToolConfigBuilder.build()` 产出，并由根 `AgentConfigBuilder.build()` 在构建事务内合并）。独立调用时由调用方在 `finally` 中执行 `env.close()`。
 
 - **类常量**
   - `HOME: Path`：全局数据根目录，初始值 `Path.home() / ".agents" / "agentrig"`。
@@ -249,6 +249,8 @@ builder = (
 - `remove(name: str) -> AgentConfigBuilder`：按工具名删除声明。名称不存在时抛 `KeyError`。
 - `clear() -> AgentConfigBuilder`：清空本蓝图中的工具声明。
 - `tools() -> Mapping[str, tuple[type[CliTool], tuple, dict]]`：按登记顺序返回名称到 `(工具类型, 位置参数, 关键字参数)` 的映射。返回的声明容器与内部 `_tools` 隔离，业务对象仍按引用传递。
+- `validate() -> None`：校验已登记的工具声明；当声明非空时，通过所属根构建器解析产品工厂并调用 `Factory.canExecuteCommands(root)` 核验是否已显式授予命令执行权限，未授权抛 `ValueError`。不分配目录、不构造工具。
+- `build() -> CliToolConfig`：无参构建方法。先执行局部 `validate()`；无工具声明时返回空 `CliToolConfig`；有声明时在 `HOME_CACHE/clits/` 下规划预定 `socket_dir`、校核 `<socket_dir>/<name>.sock` 字节长度上限、生成客户端 `env_vals` 增量，并在 `"sandbox"` 模式下收集只读客户端／shell／Python 运行依赖与可写 `(socket_dir, True)` 路径授权，返回冻结的 `CliToolConfig`。不在磁盘上创建目录，也不实例化活工具。
 
 ### 复制与持久化
 
@@ -267,4 +269,4 @@ loaded = AgentConfigBuilder.load("review.json")
 loaded.clits.add(FindingTool, inbox, project="AgentRig")
 ```
 
-内存复制包括 `cfg.builder` 快照：每份蓝图独立管理名称和参数容器，位置参数中的元素与关键字参数的值仍指向原对象。`build()` 只生成配置，`Agent(builder)` 才将同一份 `cfg` 和声明中的参数传给各工具类型。`clits` 没有独立的 `build()`，也没有工具类型发现或导入步骤。
+内存复制包括 `cfg.builder` 快照：每份蓝图独立管理名称和参数容器，位置参数中的元素与关键字参数的值仍指向原对象。`clits.build()`（以及根 `builder.build()`）只生成冻结的 `CliToolConfig` 装配计划，不在磁盘上创建 Socket 目录；`Agent(builder)` 才按 `cfg.clits` 创建独占 `0700` Socket 目录并将同一份 `cfg` 和声明中的参数传给各工具类型，也没有工具类型发现或动态导入步骤。

@@ -1,6 +1,6 @@
 # 五、Harness 扩展契约与内置产品
 
-本节涵盖产品适配层的全部 14 个类，分成三组：
+本节涵盖产品适配层的全部 13 个类，分成三组：
 
 - **通用扩展契约**：`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`（导出于 `agentrig.harness`）
 - **内置 Native 产品**：`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`（位于 `agentrig.harness.native`）
@@ -91,10 +91,9 @@
 
 - **`HarnessContext(ABC)`**：产品私有上下文标记基类，仅在 `Harness` 与 `HarnessSerializer` 内部传递。
 - **`HarnessSerializer(ABC)`**
-  - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。Serializer 在宿主侧代表调用方读取显式写入 `AgentContext` 的材料，不受沙箱子进程白名单限制。
+  - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析 `persist` 中的相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。`Prompt` 与工具回执中的附件及文本文件读取、格式与完整性校验和编码统一经 `File` 对象自身的 `read()` / `toBase64()` / `toDataUrl()` 完成，Serializer 只负责产品协议结构映射（不在内部按路径另读 `File`），并在宿主侧代表调用方读取显式写入 `AgentContext` 的材料，不受沙箱子进程白名单限制。
   - `deserialize(actx, hctx)`：调用方提供合法的目标上下文。只检查并合入新片段，按需核对它与已有记录的身份、顺序和引用关系，不重新验证整段历史，也不探测消费进度。
   - `tokenUsage(context: HarnessContext, unit: str) -> int | None`（抽象）：基于已投影的原生上下文计算指定单位的用量；无法准确计算时返回 `None`。
-  - `_readFile(path: Path, workspace: Path) -> str`（受保护静态方法）：按 `workspace` 解释相对路径，按内容识别媒体并返回 data URL，文本返回 UTF-8 正文。
   - `_resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]`（受保护静态方法）：默认处理 `persist.skills` 全部声明，提供 `names` 时只处理已登记的指定技能。内联正文使用 `content`，路径使用 `path`，后者必须指向存在的文件或目录。
 
 #### 为什么这样设计

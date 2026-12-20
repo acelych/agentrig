@@ -204,6 +204,20 @@ def replayedPart(serializer, tmp_path, turn):
 
 
 @pytest.mark.unit
+def test_read_attachment_changed_to_text_rejects_replay(tmp_path):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "image.png").write_text("not an image", encoding="utf-8")
+    state = {
+        "status": "completed", "input": {"filePath": "image.png"},
+        "output": "Image read successfully", "metadata": {"truncated": False},
+        "attachments": [{"type": "file", "mime": "image/png", "url": "data:image/png;base64,AA=="}],
+    }
+    with pytest.raises(NotImplementedError, match="disagrees with the source file"):
+        toolFromExport(workspace, "read", state)
+
+
+@pytest.mark.unit
 def test_read_attachment_cannot_reopen_a_symlink_outside_workspace(tmp_path, monkeypatch):
     workspace = tmp_path / "work"
     workspace.mkdir()

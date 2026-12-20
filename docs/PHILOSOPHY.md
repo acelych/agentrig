@@ -40,7 +40,7 @@
 | --- | --- | --- | --- |
 | **① 静态蓝图（Blueprint）** | 面向人的构造声明，内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 蓝图不创建或管理运行资源。可持久化配置与仅在内存中传递的工具声明共享一个配置入口。 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的**配置与运行时场地服务提供方**；可准备运行期资源并有受控状态变化，但骨架与边界在构建瞬间定死 | `AgentConfig` 独占 `EnvConfig`、`HarnessConfig`、`ProviderConfig`、`CliToolConfig` 与蓝图快照 `builder` | 只负责“配置”这一职能，拥有完整的配置数据、场地资源和方法。四个子 `Config` 在 `build()` 事务中收口算清路径长度、环境注入、白名单合并、专属目录物化与兼容性校验并冻结；静态文件后续变更不影响本次运行。 |
-| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 消费 `cfg` 场地服务的轻量调度 Facade（`Agent`），以及三套本体同构的活体执行设施 | `Agent` 构造、独占持有并跨轮调度 `_harness`（`Harness`）、`exe`（`Execution`）与 `_cli_tools`（`CliTool` 及活 Socket 目录） | 繁琐的运行时配置逻辑全部下沉在 `Config` 体系内部，`Agent` 保持纯粹轻量的调度 Facade，单向依赖 `cfg`（避免 `Config ↔ 活执行组件` 循环引用）。工具实例随 Agent 存续，IPC 服务按轮起停，关闭时停止服务并以 `rmdir` 回收空 Socket 目录。 |
+| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 消费 `cfg` 场地服务的轻量调度 Facade（`Agent`），以及三套本体同构的活体执行设施 | `Agent` 构造、独占持有并跨轮调度 `_harness`（`Harness`）、`exe`（`Execution`）与 `_cli_tools`（`CliTool`） | 繁琐的运行时配置逻辑与目录场地（含 `EnvConfig` 工作区／专属缓存与 `CliToolConfig` Socket 目录）全部下沉在 `Config` 体系内部，`Agent` 保持纯粹轻量的调度 Facade，单向依赖 `cfg`（避免 `Config ↔ 活执行组件` 循环引用）。工具实例随 Agent 存续，IPC 服务按轮起停，关闭时先停服务再经 `cfg.close()` 回收空 Socket 目录与环境资源。 |
 | **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`AgentEvent`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
 
@@ -120,9 +120,9 @@
   - `EnvConfigBuilder.HOME` / `HOME_CONTEXTS` / `HOME_CACHE`（公开类常量，统一决定构建和默认持久化目录）
   - `env.workspace(value)` / `env.paths(value)` / `env.env_vals(value)` / `env.mode(value)` ↔ `-_workspace` / `-_paths` / `-_env_vals` / `-_mode`
   - `provider.provider(value)` / `provider.model(value)` ↔ `-_provider` / `-_model`
-  - `clits.add(tool_type, *args, **kwargs)`、`remove(name)`、`clear()` 编辑 `_tools` 并返回根 Builder，`tools()` 读取声明，`validate()` 校验声明与命令权限，无参 `build()` 产出冻结的 `CliToolConfig` 装配计划。具体类由应用直接提供，`name` 用于判重和结果查询，不用于动态导入。
+  - `clits.add(tool_type, *args, **kwargs)`、`remove(name)`、`clear()` 编辑 `_tools` 并返回根 Builder，`tools()` 读取声明，`validate()` 校验声明与命令权限，无参 `build()` 创建独占 Socket 目录并产出与 `EnvConfig` 同构的 `CliToolConfig`。具体类由应用直接提供，`name` 用于判重和结果查询，不用于动态导入。
   - `harness.name(value, *, default=False)` / `harness.options(value)` ↔ `-_name` / `-_options`（`name` 通过 `resolveFactory` 当场解析唯一导出的工厂；`default(target)` 复用 `name` 导入本机配置；`options` 只按顶层键更新，不调用工厂）
-- **构建瞬间定界**：产品、供应商、环境、CLI 工具四个子构建器对称提供 `validate()` 与无参 `build()`，各自校验并构造候选配置。根 `AgentConfigBuilder.build()` 在同一事务内合并 `CliToolConfig` 的客户端环境增量与沙箱路径授权，完成跨对象综合校验，失败时调用 `env.close()` 回滚环境，成功一次总装 `AgentConfig` 并克隆蓝图后才交付（交付后 `Agent` 不再改写 `cfg.env`）；host 跳过沙箱路径发现。`EnvConfig` 负责环境与产品专属目录资源，`CliToolConfig` 只存冻结计划，`Agent` 负责创建活工具、独占 Socket 目录及服务启停与回收。
+- **构建瞬间定界**：产品、供应商、环境、CLI 工具四个子构建器对称提供 `validate()` 与无参 `build()`，各自校验并构造候选配置。根 `AgentConfigBuilder.build()` 在同一事务内先构建 `clits` 与 `env`，合并 `CliToolConfig` 的客户端环境增量与沙箱路径授权，完成跨对象综合校验，失败时回滚已创建的 `env` 与 `clits`，成功一次总装 `AgentConfig` 并克隆蓝图后才交付（交付后 `Agent` 不再改写 `cfg.env`）；host 跳过沙箱路径发现。`EnvConfig` 负责环境与产品专属目录资源，`CliToolConfig` 负责冻结计划与独占 Socket 目录的 `rmdir` 回收，`Agent` 只负责创建活工具及服务启停与回收。
 - **蓝图快照再派生（`cfg.builder`）**：`build()` 克隆一份独立的 `AgentConfigBuilder` 挂在 `AgentConfig.builder` 上；运行态 `EnvConfig` 与 `ProviderConfig` 因此无需再为回溯蓝图而重复存储静态副本。需要派生新配置、换模型或换产品时，直接通过 `AgentConfigBuilder(cfg.builder)` 拷贝该快照即可，自然与活目录句柄、运行期动态环境变量及上一个产品的自动附加路径隔离。
 - **内存装配与文件存取分开**：内存派生和 `cfg.builder` 快照复制工具声明的容器，保留类与业务参数引用。`AgentConfigBuilder.default()` 先导入所选 Harness 的本机默认配置，再应用全局文件保存的选项、provider 和 model；`getProviderList()` 只读取全局供应商列表。`save(path)` / `load(path)` 存取独立文件中的 `env`、`harness`、`provider_config` 和 `model`，不重新导入产品默认值。两种文件都不处理 `clits`。
 - **无状态探测**：类上调用 `ProviderConfigBuilder.getProvidedModelList(spec)` 与 `ProviderConfigBuilder.validate(spec, model=None)` 直接接收已校验的 `ProviderSpec`。实例上的无参 `validate()` 只校验本地选择，不访问网关。

@@ -35,10 +35,6 @@ class Agent:
         self._cli_tools: dict[str, CliTool] = {}
         try:
             self.cfg = builder.build()
-            if self.cfg.clits.tools:
-                socket_dir = self.cfg.clits.socket_dir
-                socket_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                socket_dir.mkdir(mode=0o700)
             for name, (tool_type, args, kwargs) in self.cfg.clits.tools.items():
                 self._cli_tools[name] = tool_type(self.cfg, *args, **kwargs)
             factory = self.cfg.builder.harness.resolveFactory()
@@ -379,14 +375,6 @@ class Agent:
                     failed.append(name)
             if failed:
                 raise RuntimeError(f"CLI tools could not be closed: {', '.join(failed)}")
-            if self.cfg is not None and self.cfg.clits.tools:
-                socket_dir = self.cfg.clits.socket_dir
-                try:
-                    socket_dir.rmdir()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    raise
             if self._harness is not None:
                 self._harness.close()
                 self._harness = None

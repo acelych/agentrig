@@ -564,7 +564,6 @@ class OpenCodeSerializer(HarnessSerializer):
             info.update({"role": "assistant", "parentID": parent, "modelID": "", "providerID": "", "mode": "build", "agent": "build", "path": {"cwd": str(workspace), "root": str(workspace)}, "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}})
 
         message = None
-        media_header = re.compile(r"data:(image/(?:png|jpeg|webp)|application/pdf);base64,")
         for turn in history if current is None else [*history, current]:
             if isinstance(turn, Prompt):
                 parts = []
@@ -573,8 +572,8 @@ class OpenCodeSerializer(HarnessSerializer):
                     if isinstance(value, File):
                         content, file_format = value.read()
                         if file_format in ("image/png", "image/jpeg", "image/webp", "application/pdf"):
-                            url = value.toDataUrl()
-                            item = {"type": "file", "mime": file_format, "filename": value.path.name, "url": url}
+                            item = {"type": "file", "mime": file_format, "filename": value.path.name,
+                                    "url": f"data:{file_format};base64,{content}"}
                             if turn is current:
                                 if any(prior["type"] == "text" for prior in parts):
                                     raise NotImplementedError("OpenCode needs attachments before the current text")
@@ -639,12 +638,12 @@ class OpenCodeSerializer(HarnessSerializer):
                     if (not file.path.is_relative_to(workspace.resolve())
                             or (workspace / turn.path).resolve() != file.path):
                         raise NotImplementedError("OpenCode cannot replay this read attachment")
-                    url = file.toDataUrl()
-                    media = media_header.match(url)
-                    if media is None:
+                    encoded, mime = file.read()
+                    if mime == "text/plain":
                         raise NotImplementedError("OpenCode read attachment changed to text")
                     state["attachments"] = [{"id": part["id"] + "-file", "sessionID": session,
-                                             "messageID": info["id"], "type": "file", "mime": media[1], "url": url}]
+                                             "messageID": info["id"], "type": "file", "mime": mime,
+                                             "url": f"data:{mime};base64,{encoded}"}]
                     part.update(type="tool", callID=turn.call_id, tool=tool, state=state)
                 elif isinstance(turn, (ReadToolCall, WriteToolCall, EditToolCall, GrepToolCall, GlobToolCall, BashToolCall, WebFetchToolCall, SubagentToolCall, SkillToolCall)):
                     tool, state = self.standardToolState(turn, now)
@@ -824,7 +823,8 @@ class OpenCodeSerializer(HarnessSerializer):
                             if not resolved.is_relative_to(source.workspace.resolve()):
                                 raise NotImplementedError("OpenCode read attachment is outside the workspace")
                             file = File(resolved)
-                            if file.toDataUrl() != url:
+                            encoded, mime = file.read()
+                            if f"data:{mime};base64,{encoded}" != url:
                                 raise NotImplementedError("OpenCode read attachment disagrees with the source file")
                             turn = ReadToolCall(part["callID"], status, path, [state["output"], file], False,
                                                 request.get("offset"), request.get("limit"), error)

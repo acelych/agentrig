@@ -205,9 +205,9 @@ class NativeSerializer(HarnessSerializer):
                         elif isinstance(item, File):
                             data, file_format = item.read()
                             if file_format == "application/pdf":
-                                parts.append({"type": "file", "file": {"filename": item.path.name, "file_data": item.toDataUrl()}})
+                                parts.append({"type": "file", "file": {"filename": item.path.name, "file_data": f"data:{file_format};base64,{data}"}})
                             elif file_format.startswith("image/"):
-                                parts.append({"type": "image_url", "image_url": {"url": item.toDataUrl()}})
+                                parts.append({"type": "image_url", "image_url": {"url": f"data:{file_format};base64,{data}"}})
                             else:
                                 parts.append({"type": "text", "text": f"File: {item.path}\n{data}"})
                         else:

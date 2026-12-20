@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
-import errno
 from fcntl import LOCK_EX, flock
 import inspect
 import json
@@ -14,6 +12,7 @@ import re
 import secrets
 import shutil
 import sys
+import sysconfig
 from typing import TYPE_CHECKING
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -76,8 +75,10 @@ class EnvConfigBuilder:
             if not isinstance(entry, (tuple, list)) or len(entry) != 2 or type(entry[1]) is not bool:
                 raise ValueError("EnvConfig paths entries must be (Path, bool) pairs")
             path = entry[0]
-            if not isinstance(path, (str, Path)) or isinstance(path, str) and not path.strip():
+            if not isinstance(path, (str, Path)):
                 raise ValueError("EnvConfig paths entry must be a path")
+            if isinstance(path, str) and not path.strip():
+                raise ValueError("EnvConfig paths entry must not be empty")
             result.append((Path(path), entry[1]))
         self._paths = tuple(result)
         return self.root
@@ -106,7 +107,6 @@ class EnvConfigBuilder:
         self._mode = value
         return self.root
 
-
     def validate(self) -> None:
         directories = self.HOME, self.HOME_CONTEXTS, self.HOME_CACHE
         if any(not isinstance(path, (str, Path)) or isinstance(path, str) and not path.strip()
@@ -116,15 +116,11 @@ class EnvConfigBuilder:
         if contexts != home / "contexts" or cache != home / "cache":
             raise ValueError("EnvConfig home directories must be children of home")
 
-    def build(self, *, paths=None, env_vals=None) -> EnvConfig:
+    def build(self) -> EnvConfig:
         self.validate()
-        workspace = self.workspace()
-        paths = self.paths() if paths is None else paths
-        env_vals = self.env_vals() if env_vals is None else env_vals
-        mode = self.mode()
+        workspace, paths, env_vals, mode = self.workspace(), self.paths(), self.env_vals(), self.mode()
         home, contexts, cache = map(Path, (self.HOME, self.HOME_CONTEXTS, self.HOME_CACHE))
-        cache_root = cache.absolute()
-        socket_root = cache_root / "clits"
+        cache_root, socket_root = cache.absolute(), cache.absolute() / "clits"
         owned = ()
         if mode == "sandbox":
             factory = self.root.harness.resolveFactory()
@@ -132,46 +128,30 @@ class EnvConfigBuilder:
             owned = factory.getOwnedPaths(env_vals.copy(), cache)
             if not isinstance(required, (tuple, list)) or any(
                 not isinstance(entry, (tuple, list)) or len(entry) != 2
-                or not isinstance(entry[0], Path) or type(entry[1]) is not bool for entry in required
+                or not isinstance(entry[0], Path) or type(entry[1]) is not bool
+                for entry in required
             ):
                 raise ValueError("HarnessFactory required paths must contain (Path, bool) pairs")
             if not isinstance(owned, (tuple, list)) or any(not isinstance(path, Path) for path in owned):
                 raise ValueError("HarnessFactory owned paths must contain Path values")
             owned = tuple(dict.fromkeys(owned))
-            if any(path == cache.absolute() / "clits" or path.is_relative_to(cache.absolute() / "clits") for path in owned):
-                raise ValueError("Product owned paths must not use the CLI socket root")
-
-        directories = owned
-        for directory in directories:
-            if (not directory.is_absolute() or ".." in directory.parts or directory == cache_root
-                    or not directory.is_relative_to(cache_root)
-                    or any(parent in directories for parent in directory.parents)):
-                raise ValueError(f"Owned cache path must be an exclusive absolute child of HOME_CACHE: {directory}")
-            if any(parent.is_symlink() or (parent.exists() and not parent.is_dir()) for parent in directory.parents):
-                raise ValueError(f"Owned cache path has an unsafe ancestor: {directory}")
-            try:
-                directory.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                raise ValueError(f"Owned cache path requires a new directory: {directory}")
-
-        if mode == "sandbox":
-            permissions = {}
-            grants = {}
+            for directory in owned:
+                if (not directory.is_absolute() or ".." in directory.parts or directory == cache_root
+                        or not directory.is_relative_to(cache_root)
+                        or directory == socket_root or directory.is_relative_to(socket_root)
+                        or any(parent in owned for parent in directory.parents)
+                        or any(p.is_symlink() or (p.exists() and not p.is_dir()) for p in directory.parents)
+                        or directory.exists() or directory.is_symlink()):
+                    raise ValueError(f"Owned cache path must be a new exclusive child of HOME_CACHE: {directory}")
+            permissions, grants = {}, {}
             resolved_cache, resolved_sockets = cache_root.resolve(), socket_root.resolve()
-            planned_socket = Path(env_vals["AGENTRIG_TOOL_SOCKET_DIR"]).resolve() \
-                if "AGENTRIG_TOOL_SOCKET_DIR" in env_vals else None
-            mounts = paths + tuple(required)
-            if workspace is not None:
-                mounts = ((workspace, True), *mounts)
+            mounts = ((workspace, True), *paths, *required) if workspace is not None else (*paths, *required)
             for index, (path, writable) in enumerate(mounts):
                 actual = path.resolve()
                 if resolved_cache.is_relative_to(actual):
                     raise ValueError(f"Sandbox paths must not grant the entire HOME_CACHE: {path}")
-                socket_conflict = actual.is_relative_to(resolved_sockets) and actual != planned_socket
                 if (any(directory.is_relative_to(actual) or actual.is_relative_to(directory) for directory in owned)
-                        or resolved_sockets.is_relative_to(actual) or socket_conflict):
+                        or resolved_sockets.is_relative_to(actual) or actual.is_relative_to(resolved_sockets)):
                     raise ValueError(f"Conflicting path ownership: {path}")
                 if permissions.setdefault(actual, writable) != writable:
                     raise ValueError(f"Conflicting path permissions: {path}")
@@ -180,71 +160,34 @@ class EnvConfigBuilder:
             for path, _ in required:
                 if not (path.is_file() or path.is_dir()):
                     raise ValueError(f"HarnessFactory required path must be an existing file or directory: {path}")
-            grants.update(dict.fromkeys(directories, True))
+            grants.update(dict.fromkeys(owned, True))
             paths = tuple(grants.items())
-
-        # Open each parent without following symlinks. The directory descriptors
-        # also anchor rollback if a parent is renamed during allocation.
-        with ExitStack() as descriptors:
-            created_parents = []
-            created_leaves = []
-            opened = {}
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-            try:
-                for directory in directories:
-                    for parent in reversed(directory.parents):
-                        if parent in opened:
-                            continue
-                        if parent == parent.parent:
-                            fd = os.open(parent, flags)
-                        else:
-                            parent_fd = opened[parent.parent]
-                            try:
-                                os.mkdir(parent.name, 0o700, dir_fd=parent_fd)
-                            except FileExistsError:
-                                pass
-                            else:
-                                created_parents.append((parent_fd, parent.name))
-                            fd = os.open(parent.name, flags, dir_fd=parent_fd)
-                        descriptors.callback(os.close, fd)
-                        opened[parent] = fd
-                    parent_fd = opened[directory.parent]
-                    os.mkdir(directory.name, 0o700, dir_fd=parent_fd)
-                    identity = os.stat(directory.name, dir_fd=parent_fd, follow_symlinks=False)
-                    created_leaves.append((parent_fd, directory.name, identity, shutil.rmtree))
-                    fd = os.open(directory.name, flags, dir_fd=parent_fd)
-                    descriptors.callback(os.close, fd)
-                    if not os.path.samestat(identity, os.fstat(fd)):
-                        raise ValueError(f"Owned cache path changed during allocation: {directory}")
-                    opened[directory] = fd
-                    os.fchmod(fd, 0o700)
-                for directory in directories:
-                    if (directory.resolve() != directory
-                            or not os.path.samestat(directory.lstat(), os.fstat(opened[directory]))):
-                        raise ValueError(f"Owned cache path changed during allocation: {directory}")
-                return EnvConfig(workspace, paths, env_vals, mode, owned_paths=owned, home=home,
-                                 home_contexts=contexts, home_cache=cache)
-            except BaseException as failure:
-                errors = []
-                for fd, name, identity, remove in reversed(created_leaves):
-                    try:
-                        current = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                        if os.path.samestat(current, identity):
-                            remove(name, dir_fd=fd)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as error:
-                        errors.append(error)
-                for fd, name in reversed(created_parents):
-                    try:
-                        os.rmdir(name, dir_fd=fd)
-                    except OSError as error:
-                        # Another build may already be using a shared parent.
-                        if error.errno not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
-                            errors.append(error)
-                if errors:
-                    raise ExceptionGroup("Could not roll back cache directories", errors) from failure
-                raise
+        created = []
+        try:
+            for directory in owned:
+                missing = []
+                parent = directory.parent
+                while not parent.exists():
+                    missing.append(parent)
+                    parent = parent.parent
+                created.extend(reversed(missing))
+                directory.mkdir(parents=True, mode=0o700, exist_ok=False)
+                created.append(directory)
+                if directory.is_symlink() or not directory.is_dir() or directory.resolve() != directory:
+                    raise ValueError(f"Owned cache path changed during allocation: {directory}")
+            return EnvConfig(workspace, paths, env_vals, mode, owned_paths=owned, home=home,
+                             home_contexts=contexts, home_cache=cache)
+        except BaseException as failure:
+            errors = []
+            for directory in reversed(created):
+                try:
+                    if directory.exists() or directory.is_symlink():
+                        shutil.rmtree(directory)
+                except OSError as error:
+                    errors.append(error)
+            if errors:
+                raise ExceptionGroup("Could not roll back owned paths", errors) from failure
+            raise
 
 
 class ProviderConfigBuilder:
@@ -285,26 +228,22 @@ class ProviderConfigBuilder:
         def parseSupportedEfforts(body):
             if not isinstance(body, str) or not body:
                 return ()
-            message = body
-            param = ""
+            message, param = body, ""
             try:
-                document = Json.loads(body)
-            except ValueError:
-                document = None
-            if isinstance(document, dict) and isinstance(document.get("error"), dict):
-                error = document["error"]
-                if isinstance(error.get("message"), str):
-                    message = error["message"]
-                if isinstance(error.get("param"), str):
-                    param = error["param"]
+                error = Json.loads(body).get("error")
+            except (ValueError, AttributeError):
+                error = None
+            if isinstance(error, dict):
+                message = error["message"] if isinstance(error.get("message"), str) else message
+                param = error["param"] if isinstance(error.get("param"), str) else param
             if probe_value not in message and "effort" not in param.lower():
                 return ()
             match = supported_re.search(message)
             if match is None:
                 return ()
-            values = [token for token in token_re.findall(match.group(1))
-                      if token and token != probe_value]
-            return tuple(dict.fromkeys(values))
+            return tuple(dict.fromkeys(
+                token for token in token_re.findall(match.group(1)) if token and token != probe_value
+            ))
 
         def probeModelEfforts(model_name):
             gateway = spec.gateway.rstrip("/")
@@ -362,13 +301,11 @@ class ProviderConfigBuilder:
         if not isinstance(document, dict) or not isinstance(document.get("data"), list):
             raise ValueError("Provider model discovery returned an invalid model list")
         model_names = []
-        names = set()
         for item in document["data"]:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
                 raise ValueError("Provider model discovery returned an invalid model")
-            if item["id"] in names:
+            if item["id"] in model_names:
                 raise ValueError("Provider model discovery returned duplicate model names")
-            names.add(item["id"])
             model_names.append(item["id"])
         if not try_efforts or not model_names:
             return tuple(ModelSpec(spec.name, spec.api_format, name) for name in model_names)
@@ -402,11 +339,10 @@ class ProviderConfigBuilder:
         if model is not None and not isinstance(model, ModelSpec):
             raise ValueError("model must be a ModelSpec or None")
         models = ProviderConfigBuilder.getProvidedModelList(spec)
-        if model is None:
-            return True
-        return any(candidate.provider == model.provider and candidate.api_format == model.api_format
-                   and candidate.name == model.name
-                   for candidate in models)
+        return model is None or any(
+            candidate.provider == model.provider and candidate.api_format == model.api_format
+            and candidate.name == model.name for candidate in models
+        )
 
 
 class HarnessConfigBuilder:
@@ -458,8 +394,7 @@ class HarnessConfigBuilder:
     def resolveFactory(self, target=None):
         from .. import harness
         from ..harness import HarnessFactory
-        if target is None:
-            target = self._name
+        target = self._name if target is None else target
         if not isinstance(target, (str, type)):
             raise TypeError("Harness target must be a name or HarnessFactory class")
         if isinstance(target, str):
@@ -493,8 +428,7 @@ class CliToolConfigBuilder:
 
         if "cfg" in kwargs:
             raise TypeError("cfg is reserved by the framework and supplied by Agent")
-        if (not isinstance(tool_type, type) or CliTool not in tool_type.__mro__
-                or inspect.isabstract(tool_type)):
+        if not isinstance(tool_type, type) or CliTool not in tool_type.__mro__ or inspect.isabstract(tool_type):
             raise TypeError("Tool must be a concrete CliTool subclass")
         name = tool_type.name
         if name in self._tools:
@@ -511,30 +445,21 @@ class CliToolConfigBuilder:
         return self.root
 
     def tools(self) -> dict[str, tuple[type[CliTool], tuple, dict]]:
-        for name, (tool_type, _, kwargs) in self._tools.items():
-            if (not isinstance(name, str) or re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", name) is None
-                    or tool_type.name != name or "cfg" in kwargs):
-                raise ValueError("Invalid CLI tool declaration")
         return {
             name: (tool_type, args, kwargs.copy())
             for name, (tool_type, args, kwargs) in self._tools.items()
         }
 
-    def validate(self):
-        declarations = self.tools()
-        if not declarations:
-            return declarations
-        factory = self.root.harness.resolveFactory()
-        if not factory.canExecuteCommands(self.root):
+    def validate(self) -> None:
+        if self._tools and not self.root.harness.resolveFactory().canExecuteCommands(self.root):
             raise ValueError("CLI tools require explicit Harness command execution permission")
-        return declarations
 
     def build(self) -> CliToolConfig:
-        declarations = self.validate()
+        self.validate()
+        declarations = self.tools()
         if not declarations:
-            return CliToolConfig({}, None, {}, ())
-        cache = EnvConfigBuilder.HOME_CACHE.absolute()
-        socket_dir = cache / "clits" / secrets.token_hex(4)
+            return CliToolConfig()
+        socket_dir = EnvConfigBuilder.HOME_CACHE.absolute() / "clits" / secrets.token_hex(4)
         limit = 107 if sys.platform.startswith("linux") else 103
         for name in declarations:
             address = socket_dir / f"{name}.sock"
@@ -551,20 +476,20 @@ class CliToolConfigBuilder:
             "AGENTRIG_TOOL_PYTHON": sys.executable,
             "AGENTRIG_TOOL_CLIENT": str(clients / "client.py"),
         }
-        cli_paths = []
+        paths = []
         if self.root.env.mode() == "sandbox":
             python = Path(sys.executable)
-            dependencies = self.root.harness.resolveFactory().getPosixRuntimePaths(python)
-            runtime = [clients, Path("/bin/sh"), python]
-            import sysconfig
-            for value in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"),
-                          sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("LIBPL")):
-                if isinstance(value, str) and value and Path(value).is_dir():
-                    runtime.append(Path(value))
-            cli_paths.extend((path, False) for entry in runtime for path in (entry, entry.resolve()))
-            cli_paths.extend((path, False) for path in dependencies)
-            cli_paths.append((socket_dir, True))
-        return CliToolConfig(declarations, socket_dir, env_vals, tuple(cli_paths))
+            runtime = [clients, Path("/bin/sh"), python, *(
+                Path(v) for v in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"),
+                                  sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("LIBPL"))
+                if isinstance(v, str) and v and Path(v).is_dir()
+            )]
+            paths.extend((p, False) for entry in runtime for p in (entry, entry.resolve()))
+            paths.extend((p, False) for p in self.root.harness.resolveFactory().getPosixRuntimePaths(python))
+            paths.append((socket_dir, True))
+        socket_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        socket_dir.mkdir(mode=0o700, exist_ok=False)
+        return CliToolConfig(declarations, socket_dir, env_vals, tuple(dict.fromkeys(paths)))
 
 
 class AgentConfigBuilder:
@@ -586,47 +511,58 @@ class AgentConfigBuilder:
         self.harness.validate()
         self.provider.validate()
         self.env.validate()
-        factory = self.harness.resolveFactory()
-        factory.canCfgBuilderWorks(self)
+        self.clits.validate()
+        self.harness.resolveFactory().canCfgBuilderWorks(self)
 
     def build(self) -> AgentConfig:
         factory = self.harness.resolveFactory()
         harness = self.harness.build()
         provider = self.provider.build()
         clits = self.clits.build()
-        original_paths = self.env.paths()
-        original_env = self.env.env_vals()
-        merged_env = dict(original_env)
-        merged_env.update(clits.env_vals)
-        merged_paths = list(original_paths)
-        merged_paths.extend(clits.cli_paths)
+        env = None
         try:
+            env = self.env.build()
+            if clits.tools:
+                env.updateEnv(clits.env_vals)
+                if env.mode == "sandbox":
+                    permissions = {env.workspace.resolve(): True} if env.workspace is not None else {}
+                    permissions.update({path.resolve(): writable for path, writable in env.paths})
+                    grants = dict(env.paths)
+                    cache_root = env.home_cache.absolute().resolve()
+                    for path, writable in clits.paths:
+                        actual = path.resolve()
+                        if (cache_root.is_relative_to(actual)
+                                or any(owned.resolve().is_relative_to(actual) or actual.is_relative_to(owned.resolve())
+                                       for owned in env.owned_paths)
+                                or permissions.setdefault(actual, writable) != writable):
+                            raise ValueError(f"Conflicting sandbox path authorization: {path}")
+                        grants[path] = writable
+                    env.paths = tuple(grants.items())
             factory.canCfgBuilderWorks(self)
-            env = self.env.build(paths=tuple(merged_paths), env_vals=merged_env)
             return AgentConfig(harness=harness, provider=provider, env=env, builder=self, clits=clits)
         except BaseException:
-            if "env" in locals():
+            if env is not None:
                 env.close()
+            clits.close()
             raise
 
     @classmethod
     def readHomeConfig(cls):
-        # The model and library must come from the same atomic file snapshot.
         document = Json.readFile(EnvConfigBuilder.home() / "config.json")
         if not isinstance(document, dict) or set(document) - _HOME_CONFIG_KEYS:
             raise ValueError("Invalid configuration fields")
         entries = document.get("provider_config")
         if not isinstance(entries, list):
             raise ValueError("provider_config must be an array")
-        providers = {spec.name: spec for spec in map(ProviderSpec.fromJson, entries)}
-        if len(providers) != len(entries):
-            raise ValueError("Duplicate provider name")
+        providers = {}
+        for entry in entries:
+            spec = ProviderSpec.fromJson(entry)
+            if spec.name in providers:
+                raise ValueError("Duplicate provider name")
+            providers[spec.name] = spec
         builder = cls()
         builder.harness.default(document.get("default_harness"))
-        saved_options = document.get("default_options")
-        if saved_options is not None:
-            if not isinstance(saved_options, dict):
-                raise ValueError("Harness options must be a JSON object")
+        if (saved_options := document.get("default_options")) is not None:
             builder.harness.options(saved_options)
         if "default_model" in document:
             value = document["default_model"]
@@ -637,41 +573,42 @@ class AgentConfigBuilder:
 
     def writeHomeConfig(self, *, providers: Sequence[ProviderSpec] | None = None) -> None:
         home = EnvConfigBuilder.home()
-        spec = self.provider.provider()
-        model = self.provider.model()
+        spec, model = self.provider.provider(), self.provider.model()
         ProviderConfig(spec, model)
-        library = {}
+        explicit = None
         if providers is not None:
             if not isinstance(providers, Sequence) or isinstance(providers, (str, bytes, bytearray)):
                 raise ValueError("provider_config must be a sequence of ProviderSpec values")
+            explicit = {}
             for entry in providers:
                 if not isinstance(entry, ProviderSpec):
                     raise ValueError("provider_config must contain ProviderSpec values")
-                if entry.name in library:
+                if entry.name in explicit:
                     raise ValueError("Duplicate provider name")
-                library[entry.name] = entry
-            if spec is not None and library.get(spec.name) != spec:
+                explicit[entry.name] = entry
+            if spec is not None and explicit.get(spec.name) != spec:
                 raise ValueError("Selected provider does not match provider_config")
-        document = {
-            "default_harness": self.harness.name(),
-            "default_model": None if model is None else model.toJson(),
-            "default_options": self.harness.options(),
-        }
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Lock the directory so the lock survives atomic replacement of config.json.
         fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
         try:
             flock(fd, LOCK_EX)
-            if providers is None:
+            if explicit is not None:
+                library = dict(explicit)
+            else:
                 try:
                     library = {entry.name: entry for entry in self.getProviderList()}
                 except FileNotFoundError:
-                    pass
+                    library = {}
                 if spec is not None:
                     library[spec.name] = spec
             if spec is None and model is not None and model.provider in library:
                 raise ValueError("Native model provider conflicts with provider_config")
-            document["provider_config"] = [entry.toJson() for entry in library.values()]
+            document = {
+                "provider_config": [entry.toJson() for entry in library.values()],
+                "default_harness": self.harness.name(),
+                "default_model": None if model is None else model.toJson(),
+                "default_options": self.harness.options(),
+            }
             Json.validate(document)
             os.fchmod(fd, 0o700)
             Json.writeFile(home / "config.json", document)
@@ -690,10 +627,13 @@ class AgentConfigBuilder:
         entries = document.get("provider_config")
         if not isinstance(entries, list):
             raise ValueError("provider_config must be an array")
-        providers = list(map(ProviderSpec.fromJson, entries))
-        if len({entry.name for entry in providers}) != len(providers):
-            raise ValueError("Duplicate provider name")
-        return providers
+        providers = {}
+        for entry in entries:
+            spec = ProviderSpec.fromJson(entry)
+            if spec.name in providers:
+                raise ValueError("Duplicate provider name")
+            providers[spec.name] = spec
+        return list(providers.values())
 
     @classmethod
     def load(cls, path):
@@ -701,26 +641,15 @@ class AgentConfigBuilder:
         if not isinstance(document, dict) or set(document) != {"env", "harness", "provider_config", "model"}:
             raise ValueError("Invalid configuration fields")
         env = document["env"]
-        fields = {"workspace", "paths", "env_vals", "mode"}
-        if not isinstance(env, Mapping) or set(env) != fields:
+        if not isinstance(env, Mapping) or set(env) != {"workspace", "paths", "env_vals", "mode"}:
             raise ValueError("Configuration env requires workspace, paths, env_vals and mode")
-        workspace_raw = env["workspace"]
-        if workspace_raw is not None and not isinstance(workspace_raw, str):
+        if env["workspace"] is not None and not isinstance(env["workspace"], str):
             raise ValueError("Configuration env.workspace must be a string or null")
-        if isinstance(workspace_raw, str) and not workspace_raw.strip():
-            raise ValueError("Configuration env.workspace must not be empty")
-        workspace = None if workspace_raw is None else Path(workspace_raw)
-        if not isinstance(env["paths"], list):
-            raise ValueError("Configuration env.paths must be an array")
-        paths = []
-        for entry in env["paths"]:
-            if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], str) or type(entry[1]) is not bool:
-                raise ValueError("Configuration env.paths entries must be [path, writable] pairs")
-            if not entry[0].strip():
-                raise ValueError("Configuration env.paths entry must not be empty")
-            paths.append((Path(entry[0]), entry[1]))
-        if not isinstance(env["env_vals"], Mapping):
-            raise ValueError("Configuration env.env_vals must be an object")
+        if not isinstance(env["paths"], list) or any(
+            not isinstance(e, list) or len(e) != 2 or not isinstance(e[0], str) or type(e[1]) is not bool
+            for e in env["paths"]
+        ):
+            raise ValueError("Configuration env.paths entries must be [path, writable] pairs")
         harness_doc = document["harness"]
         if not isinstance(harness_doc, Mapping) or set(harness_doc) != {"name", "options"}:
             raise ValueError("Configuration harness requires name and options")
@@ -729,38 +658,26 @@ class AgentConfigBuilder:
         if isinstance(provider_raw, list):
             if len(provider_raw) > 1:
                 raise ValueError("Legacy provider_config contains multiple entries; select one provider first")
-            spec = ProviderSpec.fromJson(provider_raw[0]) if provider_raw else None
-        else:
-            spec = None if provider_raw is None else ProviderSpec.fromJson(provider_raw)
-        model_raw = document["model"]
-        model = None if model_raw is None else ModelSpec.fromJson(model_raw)
-        builder = cls()
-        builder.env.workspace(workspace).env.paths(paths).env.env_vals(env["env_vals"]).env.mode(env["mode"])
-        builder.harness.name(harness.name).harness.options(harness_doc["options"])
-        builder.provider.provider(spec)
-        builder.provider.model(model)
-        return builder
+            provider_raw = provider_raw[0] if provider_raw else None
+        spec = None if provider_raw is None else ProviderSpec.fromJson(provider_raw)
+        model = None if document["model"] is None else ModelSpec.fromJson(document["model"])
+        return (cls()
+                .env.workspace(env["workspace"]).env.paths(env["paths"])
+                .env.env_vals(env["env_vals"]).env.mode(env["mode"])
+                .harness.name(harness.name).harness.options(harness_doc["options"])
+                .provider.provider(spec).provider.model(model))
 
     def save(self, path):
-        workspace = self.env.workspace()
-        paths = self.env.paths()
-        env_vals = self.env.env_vals()
-        mode = self.env.mode()
+        workspace, model, provider = self.env.workspace(), self.provider.model(), self.provider.provider()
         harness = HarnessConfig(self.harness.name(), self.harness.options())
-        provider = self.provider.provider()
-        model = self.provider.model()
-        document = {
+        Json.writeFile(path, {
             "env": {
                 "workspace": None if workspace is None else str(workspace),
-                "paths": [[str(entry_path), writable] for entry_path, writable in paths],
-                "env_vals": env_vals,
-                "mode": mode,
+                "paths": [[str(p), writable] for p, writable in self.env.paths()],
+                "env_vals": self.env.env_vals(),
+                "mode": self.env.mode(),
             },
-            "harness": {
-                "name": harness.name,
-                "options": self.harness.options(),
-            },
+            "harness": {"name": harness.name, "options": self.harness.options()},
             "provider_config": None if provider is None else provider.toJson(),
             "model": None if model is None else model.toJson(),
-        }
-        Json.writeFile(path, document)
+        })

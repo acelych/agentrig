@@ -16,10 +16,10 @@
 
 - **构造方法**
   - `Agent(builder: AgentConfigBuilder)`
-    只接受根 Builder。内部调用 `self.cfg = builder.build()`，在同一构建事务中完成四个子构建器（含 CLI 命令执行权限校验、预定 `socket_dir` 路径字节长度核对、客户端环境变量注入与沙箱路径授权综合）并取得冻结的 `AgentConfig`。随后：
-    1. 仅当 `cfg.clits.tools` 非空时，在 `cfg.clits.socket_dir`（位于 `HOME_CACHE/clits/` 下）创建独占 `0700` 短目录，并按登记顺序为本 Agent 各创建一个 `CliTool` 实例（单独调用 `builder.build()` 而不构造 `Agent` 时不在磁盘创建该目录；若预定目录在创建前即已存在或创建失败，回滚绝不误删外部已有目录）；
+    只接受根 Builder。内部调用 `self.cfg = builder.build()`，在同一构建事务中完成四个子构建器（含 CLI 命令执行权限校验、`socket_dir` 字节长度核对与独占 `0700` 目录创建、客户端环境变量注入与沙箱路径授权综合）并取得冻结的 `AgentConfig`。随后：
+    1. 按 `cfg.clits.tools` 登记顺序为本 Agent 各创建一个 `CliTool` 实例；
     2. 按已冻结的 `self.cfg` 创建配套 `Harness` 和常驻 `Execution`。
-    构造失败按依赖逆序回滚本次取得的活组件、由本实例创建的 Socket 目录及 `self.cfg`。`cfg.builder` 保留调用方原始蓝图快照。
+    构造失败按依赖逆序回滚本次取得的活组件及 `self.cfg`（由 `self.cfg.close()` 回收 `socket_dir` 与环境资源）。`cfg.builder` 保留调用方原始蓝图快照。
 - **公开字段**
   - `cfg: AgentConfig`：当前实例独占的运行配置。
   - `exe: Execution`：当前实例独占的进程执行环境。
@@ -37,7 +37,7 @@
     独占上下文，按执行时的技能和投影规则计量，不追加记录。合法历史无法投影或无法准确统计时返回 `None`；非法输入仍报错。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
   - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
-  - `close() -> None`：运行中调用抛出 `RuntimeError`。先停止并回收全部 CLI 工具服务，再以 `rmdir` 回收本实例创建的独占 Socket 空目录（目录非空等清理错误将保留待回收状态以便重试，且不受运行期动态修改环境变量影响），随后依次关闭 `Harness`、`Execution` 与 `cfg`（由 `AgentConfig` 关闭环境并回收 `owned_paths` 及自有临时工作区）。成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。
+  - `close() -> None`：运行中调用抛出 `RuntimeError`。先停止并回收全部 CLI 工具服务，再依次关闭 `Harness`、`Execution` 与 `cfg`（由 `AgentConfig.close()` 先经 `clits.close()` 以 `rmdir` 回收空 Socket 目录、目录非空等清理错误保留状态以便重试且不受运行期动态修改环境变量影响，再经 `env.close()` 回收 `owned_paths` 及自有临时工作区）。成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。
 
 ### 为什么这样设计
 

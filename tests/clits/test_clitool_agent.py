@@ -747,7 +747,7 @@ def test_sandbox_grants_exact_paths_and_rejects_permission_conflicts(builder):
         assert grants[Path("/bin/sh")] is False
         assert grants[Path(env["AGENTRIG_TOOL_PYTHON"])] is False
         assert grants[socket_dir] is True
-        assert dict(agent.cfg.clits.cli_paths)[socket_dir] is True
+        assert dict(agent.cfg.clits.paths)[socket_dir] is True
         assert socket_dir.parent not in grants and clits_dir.parent not in grants
         assert agent.cfg.env.home_cache not in grants
         assert agent.cfg.builder.env.paths() == ()
@@ -783,8 +783,11 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         assert first_dir.parent == second_dir.parent == EnvConfigBuilder.HOME_CACHE / "clits"
         assert direct.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"] == str(direct.clits.socket_dir)
         assert derived.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"] == str(derived.clits.socket_dir)
-        assert not direct.clits.socket_dir.exists()
-        assert not derived.clits.socket_dir.exists()
+        direct_dir = direct.clits.socket_dir
+        derived_dir = derived.clits.socket_dir
+        assert direct_dir.is_dir() and derived_dir.is_dir()
+        assert S_IMODE(direct_dir.stat().st_mode) == 0o700
+        assert S_IMODE(derived_dir.stat().st_mode) == 0o700
         assert not direct.env.owned_paths and direct.env.paths == builder.env.paths()
         for blueprint in (builder, direct.builder, first.cfg.builder, derived.builder):
             assert blueprint.env.env_vals() == builder.env.env_vals()
@@ -808,6 +811,7 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         assert latest is not first_record and latest is not second_record
         assert [record.answers for record in (first_record, second_record, latest)] == [[1], [2], [3]]
     assert not second_dir.exists()
+    assert not direct_dir.exists() and not derived_dir.exists()
 
 
 @pytest.mark.integration
@@ -855,6 +859,21 @@ def test_construction_failure_reclaims_socket_dir_and_workspace(builder, monkeyp
     with pytest.raises(RuntimeError):
         Agent(builder.clits.add(Submit))
     assert len(resources) == 2 and all(not path.exists() for path in resources)
+
+
+@pytest.mark.integration
+def test_existing_socket_directory_is_not_deleted_when_preparation_fails(builder, monkeypatch):
+    import agentrig.utils.configbuilder as configbuilder_module
+
+    monkeypatch.setattr(configbuilder_module.secrets, "token_hex", lambda length: "fixed")
+    socket_dir = EnvConfigBuilder.HOME_CACHE.absolute() / "clits" / "fixed"
+    socket_dir.mkdir(parents=True, mode=0o700)
+    try:
+        with pytest.raises(FileExistsError):
+            Agent(builder.clits.add(Submit))
+        assert socket_dir.is_dir()
+    finally:
+        socket_dir.rmdir()
 
 
 @pytest.mark.integration

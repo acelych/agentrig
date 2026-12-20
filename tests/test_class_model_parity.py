@@ -432,6 +432,7 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         second_tool = second._cli_tools[LocalTool.name]
         assert first_tool is not second_tool
         assert first_tool.cfg is first.cfg and second_tool.cfg is second.cfg
+        assert first.cfg.clits is not second.cfg.clits
         first_socket = first.cfg.clits.socket_dir / f"{LocalTool.name}.sock"
         active_record = first_tool.start(first_socket)
         assert active_record.status is Status.RUNNING and first_socket.exists()
@@ -583,6 +584,7 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         ("AgentConfig", "builder", "AgentConfigBuilder"): "composition",
         ("AgentConfig", "harness", "HarnessConfig"): "composition",
         ("AgentConfig", "provider", "ProviderConfig"): "composition",
+        ("AgentConfig", "clits", "CliToolConfig"): "composition",
         ("Execution", "cfg", "AgentConfig"): "association",
         ("Harness", "cfg", "AgentConfig"): "association",
         ("Harness", "serializer", "HarnessSerializer"): "composition",

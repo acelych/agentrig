@@ -49,6 +49,9 @@ def test_file_base64_and_data_url_follow_current_contents(tmp_path):
     assert file.toBase64() == "iVBORw0KGgo="
     with pytest.raises(ValueError, match="Damaged image/png"):
         file.toDataUrl()
+    path.unlink()
+    with pytest.raises(ValueError, match="missing or not a regular file"):
+        file.toBase64()
 
 
 def test_file_data_url_reads_one_byte_snapshot(tmp_path, monkeypatch):

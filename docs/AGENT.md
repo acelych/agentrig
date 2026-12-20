@@ -34,7 +34,7 @@ flowchart LR
 
 `AgentConfig` 是运行期唯一的**配置与运行时场地服务提供方**，只承担“配置”职能：四个子配置（`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`CliToolConfig`）在 `AgentConfigBuilder.build()` 事务中收口完成路径长度计算、客户端环境注入、沙箱白名单合并、专属缓存目录与工作区物化及静态兼容性校验并冻结。`Harness`、`Execution`、`CliTool` 三者本体同构，均单向消费 `cfg` 提供的配置与场地服务，避免 `Config ↔ 活执行组件` 循环引用；`Harness` 独占序列化器副本。`AgentContext` 复制传入的常驻背景，`PersistContext` 在构造和合并时复制工具声明。`AgentContext` 接管交互记录，`AgentEvent` 和 `AgentResult.getTurns()` 引用原记录。`fork()` 为新会话深拷贝历史。
 
-因运行时配置准备已下沉至 `AgentConfig` 体系内部，`Agent` 在构造、独占持有并跨轮调度 `_harness`、`exe`、`_cli_tools` 三套活体执行设施的同时，保持纯粹轻量的调度 Facade。`Agent(builder)` 只接收 `AgentConfigBuilder`：构造时通过 `self.cfg = builder.build()` 一步取得运行配置，拉起配套 `Harness` 和常驻 `exe`，并仅在 `cfg.clits.tools` 非空时创建独占 `0700` Socket 目录与本 Agent 独占的工具实例。若预定 Socket 目录在创建前即已存在或创建失败，绝不误删外部已有目录；创建成功后由本 Agent 独占并在关闭时回收。构造失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，先停止工具服务并以 `rmdir` 回收自己创建的空 Socket 目录（非空保留重试），再依次关闭 Harness、Execution 与 `cfg`，完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。单独调用 `builder.build()` 而不构造 `Agent` 时不创建 Socket 目录。用户的工作区、上下文、工具的外部业务依赖和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
+因运行时配置准备已下沉至 `AgentConfig` 体系内部，`Agent` 在构造、独占持有并跨轮调度 `_harness`、`exe`、`_cli_tools` 三套活体执行设施的同时，保持纯粹轻量的调度 Facade。`Agent(builder)` 只接收 `AgentConfigBuilder`：构造时通过 `self.cfg = builder.build()` 一步取得运行配置（含由 `CliToolConfigBuilder.build()` 独占创建的 `0700` Socket 目录），拉起配套 `Harness`、常驻 `exe` 及本 Agent 独占的工具实例。构造失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，先停止工具服务，再依次关闭 Harness、Execution 与 `cfg`（由 `cfg.close()` 先经 `clits.close()` 以 `rmdir` 回收空 Socket 目录、非空保留重试，再经 `env.close()` 回收环境资源），完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。单独调用 `builder.build()` 的调用方同样拥有返回的 `AgentConfig` 并须调用 `close()` 回收 Socket 目录与临时工作区。用户的工作区、上下文、工具的外部业务依赖和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
 
 `AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。Harness 基类把新增记录直接合入原会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。
 
@@ -146,7 +146,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 `harness.options(mapping)` 先校验整份输入，再按顶层键更新，不调用工厂。未提供的键保留，同名值整体替换，不递归合并。`options({})` 不改变配置。复制、保存、加载和构建使用相同的有效选项。
 
-`AgentConfigBuilder` 统一提供 `env`、`harness`、`provider` 和 `clits` 四个子构建器。前三项配置运行环境、产品和模型；`clits` 是仅在进程内使用的 CLI 工具装配声明，提供局部 `validate()` 与无参 `build() -> CliToolConfig`（不创建磁盘目录，也不实例化活工具）。`CliToolConfig` 位于 `agentrig.utils`（不从根包导出），挂载于 `AgentConfig.clits`，保存冻结的 `(tools, socket_dir, env_vals, paths)` 装配计划。`AgentConfigBuilder.build()` 冻结目录值、固定 provider 与 model、合并 `CliToolConfig` 的环境增量与路径授权，并将内存蓝图快照放入 `cfg.builder`；交付后 `Agent` 不再改写 `cfg.env`。详见[构建器](guide/reference/01-builders.md)与[配置值](guide/reference/02-config-values.md)。
+`AgentConfigBuilder` 统一提供 `env`、`harness`、`provider` 和 `clits` 四个子构建器。前三项配置运行环境、产品和模型；`clits` 是仅在进程内使用的 CLI 工具装配声明，提供局部 `validate()` 与无参 `build() -> CliToolConfig`（有工具声明时创建独占 `0700` Socket 目录，但不实例化活工具）。`CliToolConfig` 位于 `agentrig.utils`（不从根包导出），挂载于 `AgentConfig.clits`，与 `EnvConfig` 同构持有 `(tools, socket_dir, env_vals, paths)` 并在 `close()` 时以 `rmdir` 回收空 Socket 目录。`AgentConfigBuilder.build()` 冻结目录值、固定 provider 与 model、合并 `CliToolConfig` 的环境增量与路径授权，并将内存蓝图快照放入 `cfg.builder`；交付后 `Agent` 不再改写 `cfg.env`。详见[构建器](guide/reference/01-builders.md)与[配置值](guide/reference/02-config-values.md)。
 
 **内存复制保留声明。** 从 Builder、`AgentConfig` 或 `cfg.builder` 派生时，工具表和各项参数容器独立，工具类型与每个业务参数保留原引用。修改派生蓝图的声明不会改变源蓝图或已构造的工具。队列等业务对象仍由下游管理。
 
@@ -160,11 +160,11 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **声明工具。** `builder.clits.add(tool_type, *args, **kwargs)` 只接受具体 `CliTool` 子类，按 `tool_type.name` 拒绝重名。`add`、`remove(name)`、`clear()` 返回根 Builder，`tools()` 按名称返回装配声明。声明不启动服务，不授予命令权限，也不写入 `PersistContext.tools`。
 
-**构造工具。** 有声明时，`CliToolConfigBuilder.validate()` 核验产品命令执行权限，无参 `CliToolConfigBuilder.build() -> CliToolConfig` 规划预定 `socket_dir`、校核 `<socket_dir>/<name>.sock` 字节长度上限、生成客户端 `env_vals` 增量及沙箱所需的只读运行依赖与可写 Socket 子目录授权（不创建目录，也不构造工具），由根构建器在 `build()` 事务中合入候选 `EnvConfig` 并固定在 `cfg.clits`。`Agent(builder)` 取得 `cfg` 后，仅在 `cfg.clits.tools` 非空时创建独占 `0700` Socket 目录，并按登记顺序调用 `tool_type(cfg, *args, **kwargs)`，每个类型只构造一次。基类先建立 `self.cfg` 和服务字段，再调用 `self.hookInit(*args, **kwargs)`，最后校验 `schema()`。子类通过 `hookInit` 接收业务参数，不必接收框架配置；钩子和校验器均可使用 `self.cfg`。初始化或校验失败使 Agent 构造失败，逆序回滚本次取得的资源（若预定 Socket 目录创建前即失败，不删除外部已有目录）。
+**构造工具。** 有声明时，`CliToolConfigBuilder.validate()` 核验产品命令执行权限，无参 `CliToolConfigBuilder.build() -> CliToolConfig` 校核 `<socket_dir>/<name>.sock` 字节长度上限、生成客户端 `env_vals` 增量及沙箱所需的只读运行依赖与可写 Socket 子目录授权，并以 `exist_ok=False` 独占创建 `0700` 的 `socket_dir`（不构造活工具；创建失败直接报错，绝不接管或误删外部已有目录），交由 `CliToolConfig` 独占持有并由根构建器在 `build()` 事务中合入候选 `EnvConfig`、固定在 `cfg.clits`。`Agent(builder)` 取得 `cfg` 后，按登记顺序调用 `tool_type(cfg, *args, **kwargs)`，每个类型只构造一次。基类先建立 `self.cfg` 和服务字段，再调用 `self.hookInit(*args, **kwargs)`，最后校验 `schema()`。子类通过 `hookInit` 接收业务参数，不必接收框架配置；钩子和校验器均可使用 `self.cfg`。初始化或校验失败使 Agent 构造失败，逆序回滚本次取得的资源与 `self.cfg`。
 
 **实例与轮次分开。** 同一蓝图构造多个 Agent 时，各自创建工具实例并引用各自的 `AgentConfig`。同一 Agent 跨轮复用实例和业务状态，按轮起停服务。下游可显式传入同一队列等对象供不同实例协作。
 
-**连接按 Agent 隔离。** `CliToolConfig` 为配有工具的构建在 `HOME_CACHE/clits/` 下规划独占短目录并写入本实例的 `AGENTRIG_TOOL_SOCKET_DIR`，完整路径超过平台限制时在构建期明确报错，沙箱只为本实例开放该子目录的写权限。实际 `0700` 目录仅在构造 `Agent` 时创建，客户端定位 `<工具名>.sock`；`Agent.close()` 在停止工具服务后以 `rmdir` 回收该空目录（非空保留重试）。Socket 目录不进入 `EnvConfig.owned_paths`。
+**连接按 Agent 隔离。** `CliToolConfigBuilder.build()` 为配有工具的构建在 `HOME_CACHE/clits/` 下独占创建 `0700` 短目录并写入本实例的 `AGENTRIG_TOOL_SOCKET_DIR`，完整路径超过平台限制时在构建期明确报错，沙箱只为本实例开放该子目录的写权限。客户端定位 `<工具名>.sock`；`CliToolConfig.close()`（经 `AgentConfig.close()` 委托）在停止工具服务后以 `rmdir` 回收该空目录（非空保留重试）。Socket 目录不进入 `EnvConfig.owned_paths`，`Agent` 不直接创建或删除该目录。
 
 **临时技能只服务于本次投影。** Agent 在独占上下文时为执行与计量提供相同的 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记这一项，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
 
@@ -186,11 +186,11 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 ## 5. 命令、取消与资源边界
 
-`AgentConfigBuilder.build()` 在同一构建事务中依次调用 `harness.build()`、`provider.build()`、`env.build()`、`clits.build()` 四个无参子构建器。每个子构建器自行执行一次局部 `validate()`。四份候选配置形成后，根构建器将 `CliToolConfig` 的客户端环境增量与沙箱路径授权合入候选 `EnvConfig`，调用 `factory.canCfgBuilderWorks(self)` 并完成跨对象综合校验（产品、供应商与模型、命令权限、路径冲突和资源边界），最后一次构造并交付冻结的 `AgentConfig(harness=..., provider=..., env=..., builder=..., clits=...)`；交付后 `Agent` 不再改写 `cfg.env`。综合校验或总装失败时调用 `env.close()` 回滚候选环境；只有根构建器返回才完成交付。单独调用根 `validate()` 预检四个子构建器与工厂兼容性，不分配目录。
+`AgentConfigBuilder.build()` 在同一构建事务中依次调用 `harness.build()`、`provider.build()`、`clits.build()`、`env.build()` 四个无参子构建器。每个子构建器自行执行一次局部 `validate()`。四份候选配置形成后，根构建器将 `CliToolConfig` 的客户端环境增量与沙箱路径授权合入候选 `EnvConfig`，调用 `factory.canCfgBuilderWorks(self)` 并完成跨对象综合校验（产品、供应商与模型、命令权限、路径冲突和资源边界），最后一次构造并交付冻结的 `AgentConfig(harness=..., provider=..., env=..., builder=..., clits=...)`；交付后 `Agent` 不再改写 `cfg.env`。`env.build()`、合并、综合校验或总装失败时回滚已创建的候选 `env` 与 `clits`；只有根构建器返回才完成交付。单独调用根 `validate()` 预检四个子构建器与工厂兼容性，不分配目录。
 
 单份蓝图由 `provider.provider()` 选定至多一家外部供应商，独立文件保存对象或 null。全局库保留列表，`writeHomeConfig()` 默认合并当前项，显式传 `providers` 才整体替换。`builder.provider.validate()` 只检查本地选择；`ProviderConfigBuilder.validate(spec, model=None)` 才会探测网关。
 
-仅 `sandbox` 调用工厂的 `getRequiredPaths()` 取得已有路径与写权限、`getOwnedPaths()` 取得专属可写目录，`getPosixRuntimePaths()` 返回只读依赖路径。`EnvConfigBuilder.build()` 校验并分配产品专属目录、归拢环境与产品路径授权，构造失败逆序回滚；`CliToolConfig` 的客户端环境增量和 Socket 路径授权由根构建器在构建事务内合并。`EnvConfig` 只管理生效环境、路径白名单、`workspace`／`owns_workspace` 与产品 `owned_paths`，`EnvConfig.close()` 逆序清理 `owned_paths` 和自有临时工作区。工具 Socket 目录不在 `build()` 时创建，仅由 `Agent` 在 `cfg.clits.tools` 非空时创建，并在工具停止后由 `Agent.close()` 以 `rmdir` 回收空目录。直接构建环境或总配置的调用方负责关闭返回值。
+仅 `sandbox` 调用工厂的 `getRequiredPaths()` 取得已有路径与写权限、`getOwnedPaths()` 取得专属可写目录，`getPosixRuntimePaths()` 返回只读依赖路径。`EnvConfigBuilder.build()` 校验并分配产品专属目录、归拢环境与产品路径授权，构造失败逆序回滚；`CliToolConfigBuilder.build()` 独占创建工具 Socket 目录，`CliToolConfig` 的客户端环境增量和 Socket 路径授权由根构建器在构建事务内合并。`EnvConfig` 只管理生效环境、路径白名单、`workspace`／`owns_workspace` 与产品 `owned_paths`；`AgentConfig.close()` 先调用 `clits.close()` 以 `rmdir` 回收空 Socket 目录（非空保留重试），再调用 `env.close()` 逆序清理 `owned_paths` 和自有临时工作区。直接构建环境、工具配置或总配置的调用方负责关闭返回值。
 
 `Execution` 常驻但不另存配置副本；每条命令按 `cfg.env` 读取工作区、路径和动态环境并叠加本次覆盖。sandbox 仅原路径白名单，不隐式授权整个 HOME 或 cache，不可用时明确失败。`Agent` 无总超时、无预算门禁和默认重试；单命令可有正有限 timeout。取消置位并终止进程组，关闭等待在途操作结束。仅明确的有界收尾命令可用 `cleanup=True`，不能清除已有取消信号，新取消或关闭可打断收尾。实现按独立短锁维护取消代数，不在锁内启动、终止或等待进程。见[执行与隔离](guide/03-isolation.md)。
 

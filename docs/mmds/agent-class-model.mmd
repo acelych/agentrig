@@ -160,11 +160,14 @@ classDiagram
             +options : Mapping~String,Object~
         }
         class CliToolConfig {
-            <<value object>>
+            +CliToolConfig(tools=None, socket_dir=None, env_vals=None, paths=())
             +tools : Mapping
             +socket_dir : Optional~Path~
             +env_vals : Mapping~String,String~
             +paths : Tuple~Tuple~
+            -_closed : bool
+            +close()
+            +__del__()
         }
         class AgentContext {
             +id : String

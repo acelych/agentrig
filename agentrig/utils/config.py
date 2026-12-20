@@ -210,14 +210,40 @@ class HarnessConfig:
         self.options = freeze(value)
 
 
-@dataclass(frozen=True)
 class CliToolConfig:
-    """Frozen CLI assembly plan; ``cli_paths`` are additions to env paths."""
+    """Owned CLI assembly plan and socket directory; ``paths`` are additions to env paths."""
 
-    tools: Mapping
-    socket_dir: Path | None
-    env_vals: Mapping[str, str]
-    cli_paths: tuple[tuple[Path, bool], ...]
+    def __init__(self, tools=None, socket_dir=None, env_vals=None, paths=()):
+        tools = {} if tools is None else tools
+        env_vals = {} if env_vals is None else env_vals
+        if not isinstance(tools, Mapping) or not isinstance(env_vals, Mapping):
+            raise TypeError("CliToolConfig tools and env_vals must be mappings")
+        if socket_dir is not None and not isinstance(socket_dir, Path):
+            raise TypeError("CliToolConfig socket_dir must be a Path or None")
+        if bool(tools) != (socket_dir is not None):
+            raise ValueError("CliToolConfig socket_dir is required if and only if tools are declared")
+        self.tools = MappingProxyType(dict(tools))
+        self.socket_dir = socket_dir
+        self.env_vals = MappingProxyType(dict(env_vals))
+        self.paths = tuple(paths)
+        self._closed = False
+
+    def close(self) -> None:
+        if self.socket_dir is not None:
+            try:
+                self.socket_dir.rmdir()
+            except FileNotFoundError:
+                pass
+            self.socket_dir = None
+        self._closed = True
+
+    def __del__(self) -> None:
+        if getattr(self, "socket_dir", None) is not None:
+            try:
+                self.close()
+            except Exception as error:
+                warnings.warn(f"Failed to release CLI tool socket directory: {error}", ResourceWarning)
+
 
 class EnvConfig:
     def __init__(self, workspace=None, paths=(), env_vals=None, mode="host", *,
@@ -259,17 +285,10 @@ class EnvConfig:
             raise ValueError("EnvConfig owned paths must be unique writable paths")
         if not isinstance(mode, str) or mode not in {"host", "sandbox"}:
             raise ValueError("EnvConfig mode must be host or sandbox")
-        values = {} if env_vals is None else env_vals
-        if not isinstance(values, Mapping):
-            raise ValueError("Environment must be a mapping")
-        for key, value in values.items():
-            if not isinstance(key, str) or not key or "=" in key or "\0" in key:
-                raise ValueError("Environment names must be nonempty and contain no '=' or NUL")
-            if not isinstance(value, str) or "\0" in value:
-                raise ValueError("Environment values must be strings without NUL")
-        effective_env = dict(os.environ) if mode == "host" else {}
-        effective_env.update(values)
-        env_lock = Lock()
+        self._env_lock = Lock()
+        self._env_vals = dict(os.environ) if mode == "host" else {}
+        if env_vals is not None:
+            self.updateEnv(env_vals)
         # Allocate the workspace only after validation and other fallible preparation.
         effective_workspace = (Path(tempfile.mkdtemp(prefix="agent-workspace-"))
                                if workspace is None else Path(workspace))
@@ -282,8 +301,6 @@ class EnvConfig:
         self.owned_paths = tuple(normalized_owned)
         self.mode = mode
         self._closed = False
-        self._env_lock = env_lock
-        self._env_vals = effective_env
 
     def getEnv(self):
         with self._env_lock:
@@ -342,7 +359,7 @@ class AgentConfig:
         if not isinstance(env, EnvConfig):
             raise TypeError("AgentConfig env must be an EnvConfig")
         if clits is None:
-            clits = CliToolConfig({}, None, {}, ())
+            clits = CliToolConfig()
         if not isinstance(clits, CliToolConfig):
             raise TypeError("AgentConfig clits must be a CliToolConfig")
         if not isinstance(builder, AgentConfigBuilder):
@@ -359,10 +376,11 @@ class AgentConfig:
         An Agent owns the configuration it constructs. Standalone build callers
         own their configuration and must close it when finished.
         """
+        self.clits.close()
         self.env.close()
 
     def __enter__(self):
-        if self.env._closed:
+        if self.env._closed or self.clits._closed:
             raise RuntimeError("Cannot enter a closed AgentConfig")
         return self
 

@@ -132,17 +132,20 @@ timeout = agent.cfg.harness.options.get("requestTimeout", 60)
 
 ### 契约
 
-不可变值对象（`@dataclass(frozen=True)`），承载 `CliToolConfigBuilder.build()` 产出的冻结 CLI 工具装配计划。
+与 `EnvConfig` 同构的显式运行配置类，承载 `CliToolConfigBuilder.build()` 产出的 CLI 工具装配计划及其独占的 Socket 目录资源。
 
 - **公开字段**
   - `tools: Mapping[str, tuple[type[CliTool], tuple, dict]]`：冻结的工具装配声明快照，映射工具名到 `(工具类型, 位置参数, 关键字参数)`；无工具时为空映射。
-  - `socket_dir: Path | None`：有工具声明时规划的独占 Unix Socket 目录路径（位于 `HOME_CACHE / "clits" / <随机短名>`）；无工具时为 `None`。仅记录预定路径，构建配置时不在磁盘上创建该目录。
+  - `socket_dir: Path | None`：有工具声明时由 `CliToolConfigBuilder.build()` 独占创建的 `0700` Unix Socket 目录路径（位于 `HOME_CACHE / "clits" / <随机短名>`）；无工具或成功 `close()` 后为 `None`。
   - `env_vals: Mapping[str, str]`：冻结的客户端环境变量增量（含前置客户端目录的 `PATH`、`AGENTRIG_TOOL`、`AGENTRIG_TOOL_SOCKET_DIR`、`AGENTRIG_TOOL_PYTHON`、`AGENTRIG_TOOL_CLIENT`），在根构建事务内合入 `EnvConfig`；无工具时为空映射。
   - `paths: tuple[tuple[Path, bool], ...]`：`"sandbox"` 模式下所需的路径白名单授权增量（只读客户端／`/bin/sh`／Python 运行时依赖，以及可写的 `(socket_dir, True)`），在根构建事务内合入 `EnvConfig.paths`；`"host"` 模式或无工具时为 `()`。
+- **公开方法**
+  - `close() -> None`：若 `socket_dir` 非空，执行 `socket_dir.rmdir()` 回收空目录（`FileNotFoundError` 视为已回收；其他 `OSError` 如目录非空则保留 `socket_dir` 并重抛供下次重试），成功后清空 `socket_dir` 并置 `_closed = True`（幂等）。
+  - `__del__() -> None`：析构兜底；若 `socket_dir` 仍未回收则尝试调用 `close()`，异常转为 `ResourceWarning`。
 
 ### 为什么这样设计
 
-把“冻结的 CLI 构建计划”与“依赖完整 `AgentConfig` 的活工具及目录资源”拆开：一方面让根 `AgentConfigBuilder.build()` 能在交付 `AgentConfig` 的瞬间一次锁定生效环境变量和沙箱白名单（交付后 `Agent` 无需再篡改 `cfg.env`）；另一方面保证单独调用 `builder.build()` 而不构造 `Agent` 时不在磁盘上白建 Socket 目录，且运行期动态修改 `cfg.env` 中的环境变量也不会改变 `Agent` 回收 Socket 目录的真实目标。
+把“CLI 构建计划与 Socket 目录场地”收归 `CliToolConfig`（与 `EnvConfig` 同构）：一方面让根 `AgentConfigBuilder.build()` 能在交付 `AgentConfig` 的瞬间一次锁定生效环境变量和沙箱白名单（交付后 `Agent` 无需再篡改 `cfg.env`）；另一方面让 `Agent` 彻底脱离目录创建与 `rmdir` 清理逻辑，只专注活工具实例与按轮服务起停；同时 `socket_dir` 直接归口 `CliToolConfig`，运行期动态修改 `cfg.env` 环境变量也不会改变回收目标。
 
 ### 用法
 
@@ -154,7 +157,7 @@ with Agent(builder) as agent:
 
 ### 职责归属
 
-`CliToolConfig` 只保存冻结的构建材料、预定路径和授权增量；活 `CliTool` 实例与 `0700` Socket 目录由 `Agent` 在构造时创建，并在停止服务后由 `Agent.close()` 以 `rmdir` 回收空目录。
+`CliToolConfigBuilder.build()` 独占创建 `0700` Socket 目录并交由 `CliToolConfig` 持有；`CliToolConfig.close()`（经 `AgentConfig.close()` 委托）负责以 `rmdir` 回收空目录。活 `CliTool` 实例及按轮 IPC 服务起停由 `Agent` 管理。
 
 ---
 

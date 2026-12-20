@@ -47,7 +47,7 @@ class File:
         object.__setattr__(self, "type", kind)
 
     def read(self) -> tuple[str, str]:
-        """Read the current contents and return text plus its actual format."""
+        """Read the current contents as (content, mime); media uses ASCII base64."""
         try:
             data = self.path.read_bytes()
         except OSError as error:
@@ -103,7 +103,11 @@ class File:
 
     def toBase64(self) -> str:
         """Return the current file bytes as ASCII base64."""
-        return b64encode(self.path.read_bytes()).decode("ascii")
+        try:
+            data = self.path.read_bytes()
+        except OSError as error:
+            raise ValueError(f"Context file is missing or not a regular file: {self.path}") from error
+        return b64encode(data).decode("ascii")
 
     def toDataUrl(self) -> str:
         """Return the current binary contents as a media data URL."""

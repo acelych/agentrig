@@ -250,7 +250,7 @@ builder = (
 - `clear() -> AgentConfigBuilder`：清空本蓝图中的工具声明。
 - `tools() -> Mapping[str, tuple[type[CliTool], tuple, dict]]`：按登记顺序返回名称到 `(工具类型, 位置参数, 关键字参数)` 的映射。返回的声明容器与内部 `_tools` 隔离，业务对象仍按引用传递。
 - `validate() -> None`：校验已登记的工具声明；当声明非空时，通过所属根构建器解析产品工厂并调用 `Factory.canExecuteCommands(root)` 核验是否已显式授予命令执行权限，未授权抛 `ValueError`。不分配目录、不构造工具。
-- `build() -> CliToolConfig`：无参构建方法。先执行局部 `validate()`；无工具声明时返回空 `CliToolConfig`；有声明时在 `HOME_CACHE/clits/` 下规划预定 `socket_dir`、校核 `<socket_dir>/<name>.sock` 字节长度上限、生成客户端 `env_vals` 增量，并在 `"sandbox"` 模式下收集只读客户端／shell／Python 运行依赖与可写 `(socket_dir, True)` 路径授权，返回冻结的 `CliToolConfig`。不在磁盘上创建目录，也不实例化活工具。
+- `build() -> CliToolConfig`：无参构建方法。先执行局部 `validate()`；无工具声明时返回空 `CliToolConfig`；有声明时在 `HOME_CACHE/clits/` 下校核 `<socket_dir>/<name>.sock` 字节长度上限、生成客户端 `env_vals` 增量，在 `"sandbox"` 模式下收集只读客户端／shell／Python 运行依赖与可写 `(socket_dir, True)` 路径授权，并以 `exist_ok=False` 独占创建 `0700` 的 `socket_dir`，返回持有该目录的 `CliToolConfig`（创建失败直接报错，绝不接管或误删外部已有目录，也不实例化活工具）。
 
 ### 复制与持久化
 

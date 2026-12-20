@@ -700,12 +700,12 @@ def test_partial_allocation_rolls_back_created_paths_without_adopting_a_collisio
     monkeypatch.setattr(factory, "getOwnedPaths", classmethod(lambda cls, env, root: (first, collision)))
     mkdir = os.mkdir
 
-    def collide(path, mode=0o777, *, dir_fd=None):
-        if path == collision.name and dir_fd is not None:
+    def collide(path, mode=0o777, **kwargs):
+        if Path(path) == collision:
             assert first.is_dir()
             mkdir(collision)
             (collision / "external").write_text("preserve")
-        return mkdir(path, mode, dir_fd=dir_fd)
+        return mkdir(path, mode)
 
     monkeypatch.setattr(os, "mkdir", collide)
     with pytest.raises(FileExistsError):

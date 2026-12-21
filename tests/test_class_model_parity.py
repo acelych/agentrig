@@ -428,8 +428,8 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         assert borrowed_harness.serializer is not second.harness.serializer
         borrowed_harness.close()
         assert workspace.is_dir()
-        first_tool = first._cli_tools[LocalTool.name]
-        second_tool = second._cli_tools[LocalTool.name]
+        first_tool = first.clits[LocalTool.name]
+        second_tool = second.clits[LocalTool.name]
         assert first_tool is not second_tool
         assert first_tool.cfg is first.cfg and second_tool.cfg is second.cfg
         assert first.cfg.clits is not second.cfg.clits
@@ -579,7 +579,7 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         ("Agent", "cfg", "AgentConfig"): "composition",
         ("Agent", "exe", "Execution"): "composition",
         ("Agent", "harness", "Harness"): "composition",
-        ("Agent", "_cli_tools", "CliTool"): "composition",
+        ("Agent", "clits", "CliTool"): "aggregation",
         ("AgentConfig", "env", "EnvConfig"): "composition",
         ("AgentConfig", "builder", "AgentConfigBuilder"): "composition",
         ("AgentConfig", "harness", "HarnessConfig"): "composition",

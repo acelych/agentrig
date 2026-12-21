@@ -5,7 +5,7 @@ classDiagram
         +cfg : AgentConfig
         +exe : Execution
         +harness : Harness
-        -_cli_tools : Dict~String,CliTool~
+        +clits : Mapping~String,CliTool~
         -_run_lock : Lock
         -_cancel_lock : Lock
         -_closed : bool
@@ -14,7 +14,6 @@ classDiagram
         +__exit__(exc_type, exc_val, exc_tb) bool
         +run(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
         +arun(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
-        +copyWorkspace(destination) Optional~Path~
         +cancel()
         +close()
         +__del__()
@@ -123,18 +122,19 @@ classDiagram
             +home : Path
             +home_contexts : Path
             +home_cache : Path
-            +workspace : Optional~Path~
-            +owns_workspace : bool
+        +workspace : Optional~Path~
+        +owns_workspace : bool
             +paths : Tuple~Tuple~
             +owned_paths : Tuple~Path~
             +mode : String
             -_env_vals : Dict~String,String~
             -_env_lock : Lock
             -_closed : bool
-            +getEnv() Mapping~String,String~
-            +setEnv(key, value)
+        +getEnv() Mapping~String,String~
+        +setEnv(key, value)
             +updateEnv(values)
             +unsetEnv(key)
+            +copyWorkspace(destination) Optional~Path~
             +close()
             +__del__()
         }
@@ -575,7 +575,7 @@ classDiagram
     Agent *-- AgentConfig : cfg
     Agent *-- Harness : harness
     Agent *-- Execution : exe
-    Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
+    Agent o-- "0..*" CliTool : 构造并独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> Prompt : 规范化本轮输入
     Agent ..> AgentContext : 暂存 Prompt／无主输出时移除

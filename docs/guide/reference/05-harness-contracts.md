@@ -66,7 +66,7 @@
     Agent 调用 `harness(execution, actx, result)`。基类检查参数和设施状态，拒绝重入。`actx` 已经校验，末尾暂存本轮 Prompt。进入 `RUNNING` 后投影输入，无法表达时返回 `UNSUPPORTED`。基类调用产品 `run`，核验返回的会话终态，退出时恢复 `READY`。主终态由 Agent 收尾后发布。
   - **产品实现 `run(execution: Execution, hctx: HarnessContext, emit) -> Status`**
     `hctx` 是本产品的原生输入。用传入的 `execution` 执行命令，按协议选择新内容交给 `emit`，最后返回主会话的产品状态。已知退出原因由产品解释，不能直接返回进程退出码。
-  - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
+  - **`harness.tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`**
     在持锁且 `READY` 状态下校验上下文，复用执行时的输入投影，再调用 `self.serializer.tokenUsage(product, unit)`。合法会话不支持投影（`NotImplementedError`）或无法准确统计时返回 `None`；类型、内容等输入错误仍报错。
   - **`close() -> None`**  
     运行中调用抛出 `RuntimeError`；空闲时幂等将状态切至 `CLOSED`。

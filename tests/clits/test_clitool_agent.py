@@ -177,7 +177,7 @@ def test_cli_rounds_match_usage_and_leave_blueprint_and_persist_clean(builder, t
         assert agent.cfg.builder is not builder
         assert agent.cfg.builder.clits.tools() == builder.clits.tools()
         assert agent.cfg.builder.env.env_vals() == {"PATH": "/bin", "MARKER": "original"}
-        assert agent.tokenUsage(context) == 2
+        assert agent.harness.tokenUsage(context) == 1
         assert not context.turns and context.persist.toJson() == persist
         result = agent.run(context, "1")
         assert result.status is Status.SUCCEEDED

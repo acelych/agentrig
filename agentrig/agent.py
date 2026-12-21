@@ -8,7 +8,7 @@ import warnings
 
 from .clits import CliTool, CliToolResult
 from .utils.configbuilder import AgentConfigBuilder
-from .utils.context import AgentContext, PersistContext, Prompt
+from .utils.context import AgentContext, Prompt
 from .utils.result import AgentResult
 from .utils.misc import Status
 from .exec.execution import Execution
@@ -29,7 +29,7 @@ class Agent:
         self._cancel_lock = Lock()
         self._closed = False
         self._closing = False
-        self._harness = None
+        self.harness = None
         self.exe = None
         self.cfg = None
         self._cli_tools: dict[str, CliTool] = {}
@@ -38,7 +38,7 @@ class Agent:
             for name, (tool_type, args, kwargs) in self.cfg.clits.tools.items():
                 self._cli_tools[name] = tool_type(self.cfg, *args, **kwargs)
             factory = self.cfg.builder.harness.resolveFactory()
-            self._harness = factory.getHarness(self.cfg)
+            self.harness = factory.getHarness(self.cfg)
             self.exe = Execution(self.cfg)
         except BaseException as error:
             try:
@@ -266,7 +266,7 @@ class Agent:
                 if self.exe.cancellationRequested():
                     status = Status.CANCELLED
                 else:
-                    status = self._harness(self.exe, context, result)
+                    status = self.harness(self.exe, context, result)
             except BaseException as error:
                 status = workerFailure(error)
             finally:
@@ -315,41 +315,6 @@ class Agent:
 
         return result
 
-    def tokenUsage(self, context: AgentContext, unit: str = "tokens") -> int | None:
-        if not isinstance(context, AgentContext):
-            raise TypeError("context must be an AgentContext")
-        if not self._run_lock.acquire(blocking=False):
-            raise RuntimeError("Cannot count tokens while the agent is running")
-        try:
-            if self._closed or self._closing:
-                raise RuntimeError("Cannot count tokens for a closed agent")
-            if not context.lock.acquire(blocking=False):
-                raise RuntimeError("AgentContext is already in use")
-            skills = cli_skill = None
-            try:
-                # Let Harness.tokenUsage reject malformed contexts, even when
-                # their skill storage cannot accept the temporary entry.
-                if (self._cli_tools and isinstance(context.persist, PersistContext)
-                        and isinstance(context.persist.skills, dict)):
-                    skills = context.persist.skills
-                    if _CLI_SKILL in skills:
-                        raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
-                    cli_skill = (
-                        "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
-                                  for name, tool in self._cli_tools.items()),
-                        _CLITS_DIR / _CLI_SKILL,
-                    )
-                    skills[_CLI_SKILL] = cli_skill
-                return self._harness.tokenUsage(context, unit)
-            finally:
-                try:
-                    if cli_skill is not None and skills.get(_CLI_SKILL) is cli_skill:
-                        del skills[_CLI_SKILL]
-                finally:
-                    context.lock.release()
-        finally:
-            self._run_lock.release()
-
     def cancel(self) -> None:
         with self._cancel_lock:
             if self._closed or self._closing:
@@ -375,9 +340,8 @@ class Agent:
                     failed.append(name)
             if failed:
                 raise RuntimeError(f"CLI tools could not be closed: {', '.join(failed)}")
-            if self._harness is not None:
-                self._harness.close()
-                self._harness = None
+            if self.harness is not None:
+                self.harness.close()
             if self.exe is not None:
                 self.exe.close()
                 self.exe = None

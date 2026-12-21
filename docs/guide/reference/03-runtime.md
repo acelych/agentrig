@@ -12,7 +12,7 @@
 
 ### 契约
 
-`Agent` 是面向调用方的轻量调度 Facade，将一份 `AgentConfigBuilder` 物化为可运行的执行主体：先通过 `builder.build()` 取得提供配置与场地服务的 `AgentConfig`，再构造、独占持有并跨轮调度 `Harness`（`_harness`）、`Execution`（`exe`）及可选的 `CliTool`（`_cli_tools`）三套本体同构的活体执行设施。
+`Agent` 是面向调用方的轻量调度 Facade，将一份 `AgentConfigBuilder` 物化为可运行的执行主体：先通过 `builder.build()` 取得提供配置与场地服务的 `AgentConfig`，再构造、独占持有并跨轮调度 `Harness`（`harness`）、`Execution`（`exe`）及可选的 `CliTool`（`_cli_tools`）三套本体同构的活体执行设施。
 
 - **构造方法**
   - `Agent(builder: AgentConfigBuilder)`
@@ -33,7 +33,7 @@
 - **工作区导出与用量**
   - `copyWorkspace(destination: str | Path) -> Path | None`
     仅当自动创建了临时工作区（`cfg.env.owns_workspace is True` 且 `cfg.env.workspace` 存在）时，将临时工作区复制到 `destination`（保留符号链接）并返回目标 `Path`。运行中或已关闭时调用抛出 `RuntimeError`；目标路径与源工作区重合或互相包含时抛出 `ValueError`；对用户显式提供的工作区发出告警并返回 `None`。
-  - `tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`
+  - `harness.tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`
     独占上下文，按执行时的技能和投影规则计量，不追加记录。合法历史无法投影或无法准确统计时返回 `None`；非法输入仍报错。运行中或已关闭时调用抛出 `RuntimeError`。
 - **取消与关闭**
   - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
@@ -41,7 +41,7 @@
 
 ### 为什么这样设计
 
-- **配置下沉，Facade 保持纯粹**：繁琐的运行时配置计算、环境变量注入、沙箱白名单合并与专属缓存目录物化已全部收口在 `AgentConfig` 体系内部。`Agent` 同时持有 `_harness`、`exe`、`_cli_tools` 三套单向消费 `self.cfg` 的同构活组件，既避免 `Config ↔ 活执行组件` 循环引用，又使自身只专注于跨轮串行锁、服务起停、结果事件和逆序关闭。
+- **配置下沉，Facade 保持纯粹**：繁琐的运行时配置计算、环境变量注入、沙箱白名单合并与专属缓存目录物化已全部收口在 `AgentConfig` 体系内部。`Agent` 同时持有 `harness`、`exe`、`_cli_tools` 三套单向消费 `self.cfg` 的同构活组件，既避免 `Config ↔ 活执行组件` 循环引用，又使自身只专注于跨轮串行锁、服务起停、结果事件和逆序关闭。
 - **只接受 `AgentConfigBuilder` 而不接受 `AgentConfig`**：防止两个 `Agent` 共享同一份带独占目录的 `AgentConfig`，避免一个关闭时删掉另一个正在用的临时目录。
 - **调用方持有 `AgentContext`**：对话记录独立于 Agent 存续，调用方可在更换模型或产品后继续使用同一段对话。
 

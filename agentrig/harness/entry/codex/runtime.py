@@ -130,6 +130,9 @@ class CodexHarness(Harness):
                     stream.write("\n")
             env = dict(environment)
             env.update({"CODEX_HOME": str(run_dir), "AGENTRIG_CODEX_API_KEY": self.cfg.provider.spec.api_key})
+            temp_dir = run_dir / "tmp"
+            temp_dir.mkdir(mode=0o700)
+            env["TMPDIR"] = str(temp_dir)
             if hctx.thread_id is None:
                 command = [str(executable), "exec", "--ephemeral", "--json", "--skip-git-repo-check",
                            "--sandbox", self.cfg.harness.options["sandbox"]]

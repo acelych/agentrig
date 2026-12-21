@@ -4,7 +4,7 @@ classDiagram
         +Agent(builder)
         +cfg : AgentConfig
         +exe : Execution
-        -_harness : Harness
+        +harness : Harness
         -_cli_tools : Dict~String,CliTool~
         -_run_lock : Lock
         -_cancel_lock : Lock
@@ -15,7 +15,6 @@ classDiagram
         +run(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
         +arun(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
         +copyWorkspace(destination) Optional~Path~
-        +tokenUsage(context, unit) Optional~int~
         +cancel()
         +close()
         +__del__()
@@ -577,7 +576,6 @@ classDiagram
     Agent *-- Harness : harness
     Agent *-- Execution : exe
     Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
-    Agent ..> PersistContext : 临时注入 CLI 技能提示
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> Prompt : 规范化本轮输入
     Agent ..> AgentContext : 暂存 Prompt／无主输出时移除

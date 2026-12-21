@@ -397,3 +397,15 @@ def test_concurrent_operations_and_close(setup):
     assert harness.state is HarnessState.CLOSED
     with pytest.raises(RuntimeError):
         harness(execution, context, AgentResult())
+
+
+def test_token_usage_owns_context_lock_and_rejects_closed_harness(setup):
+    cfg, _, context = setup
+    harness = ProductHarness(cfg, lambda *args: Status.SUCCEEDED)
+    with context.lock:
+        with pytest.raises(RuntimeError, match="already in use"):
+            harness.tokenUsage(context)
+    assert harness.tokenUsage(context) is None
+    harness.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        harness.tokenUsage(context)

@@ -411,21 +411,21 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
     builder.clits.add(LocalTool)
     with Agent(builder) as first, Agent(builder) as second:
         assert first.exe is not second.exe
-        assert first._harness is not second._harness
+        assert first.harness is not second.harness
         assert first.cfg is not second.cfg
         assert first.cfg.env is not second.cfg.env
         assert first.cfg.harness is not second.cfg.harness
         assert first.cfg.provider is not second.cfg.provider
-        assert first._harness.serializer is not second._harness.serializer
-        assert first.exe.cfg is first._harness.cfg is first.cfg
+        assert first.harness.serializer is not second.harness.serializer
+        assert first.exe.cfg is first.harness.cfg is first.cfg
         workspace = first.cfg.env.workspace
         second_workspace = second.cfg.env.workspace
         borrowed_execution = Execution(first.cfg)
         borrowed_execution.close()
         assert workspace.is_dir()
         assert first.cfg.env.workspace == workspace
-        borrowed_harness = LocalHarness(first.cfg, second._harness.serializer)
-        assert borrowed_harness.serializer is not second._harness.serializer
+        borrowed_harness = LocalHarness(first.cfg, second.harness.serializer)
+        assert borrowed_harness.serializer is not second.harness.serializer
         borrowed_harness.close()
         assert workspace.is_dir()
         first_tool = first._cli_tools[LocalTool.name]
@@ -444,7 +444,7 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         assert first_record.status is Status.SUCCEEDED and second_workspace.is_dir()
         child = first_round.subagent_ctxs["child"]
         assert first_round.getTurns("child")[0] is child.turns[0]
-        first_execution, first_harness = first.exe, first._harness
+        first_execution, first_harness = first.exe, first.harness
         first.close()
         with pytest.raises(RuntimeError, match="closed"):
             first_execution.resetCancellation()
@@ -452,7 +452,7 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         assert not workspace.exists()
         assert not first_socket.exists() and active_record.status is Status.SUCCEEDED
         second.exe.resetCancellation()
-        assert second._harness.state is HarnessState.READY
+        assert second.harness.state is HarnessState.READY
         assert second_workspace.is_dir()
         second_round = second.run(AgentContext(), "second round")
         assert second_round.status is Status.SUCCEEDED
@@ -578,7 +578,7 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         ("ReadToolCall", "content", "File"): "aggregation",
         ("Agent", "cfg", "AgentConfig"): "composition",
         ("Agent", "exe", "Execution"): "composition",
-        ("Agent", "_harness", "Harness"): "composition",
+        ("Agent", "harness", "Harness"): "composition",
         ("Agent", "_cli_tools", "CliTool"): "composition",
         ("AgentConfig", "env", "EnvConfig"): "composition",
         ("AgentConfig", "builder", "AgentConfigBuilder"): "composition",

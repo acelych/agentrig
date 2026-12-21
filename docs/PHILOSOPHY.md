@@ -40,7 +40,7 @@
 | --- | --- | --- | --- |
 | **① 静态蓝图（Blueprint）** | 面向人的构造声明，内存编辑无外部副作用 | `AgentConfigBuilder` 及其子 Builder、`~/.agents/agentrig/config.json` | 蓝图不创建或管理运行资源。可持久化配置与仅在内存中传递的工具声明共享一个配置入口。 |
 | **② 受限运行实存（Bounded Live Config）** | 踏入运行世界后的**配置与运行时场地服务提供方**；可准备运行期资源并有受控状态变化，但骨架与边界在构建瞬间定死 | `AgentConfig` 独占 `EnvConfig`、`HarnessConfig`、`ProviderConfig`、`CliToolConfig` 与蓝图快照 `builder` | 只负责“配置”这一职能，拥有完整的配置数据、场地资源和方法。四个子 `Config` 在 `build()` 事务中收口算清路径长度、环境注入、白名单合并、专属目录物化与兼容性校验并冻结；静态文件后续变更不影响本次运行。 |
-| **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 消费 `cfg` 场地服务的轻量调度 Facade（`Agent`），以及三套本体同构的活体执行设施 | `Agent` 构造、独占持有并跨轮调度 `_harness`（`Harness`）、`exe`（`Execution`）与 `_cli_tools`（`CliTool`） | 繁琐的运行时配置逻辑与目录场地（含 `EnvConfig` 工作区／专属缓存与 `CliToolConfig` Socket 目录）全部下沉在 `Config` 体系内部，`Agent` 保持纯粹轻量的调度 Facade，单向依赖 `cfg`（避免 `Config ↔ 活执行组件` 循环引用）。工具实例随 Agent 存续，IPC 服务按轮起停，关闭时先停服务再经 `cfg.close()` 回收空 Socket 目录与环境资源。 |
+ | **③ 行动主体与共生设施（Subject & Isomorphic Runtime）** | 消费 `cfg` 场地服务的轻量调度 Facade（`Agent`），以及三套本体同构的活体执行设施 | `Agent` 构造、独占持有并跨轮调度 `harness`（`Harness`）、`exe`（`Execution`）与 `_cli_tools`（`CliTool`） | 繁琐的运行时配置逻辑与目录场地（含 `EnvConfig` 工作区／专属缓存与 `CliToolConfig` Socket 目录）全部下沉在 `Config` 体系内部，`Agent` 保持纯粹轻量的调度 Facade，单向依赖 `cfg`（避免 `Config ↔ 活执行组件` 循环引用）。工具实例随 Agent 存续，IPC 服务按轮起停，关闭时先停服务再经 `cfg.close()` 回收空 Socket 目录与环境资源。 |
 | **④ 独立记录与事实载体（Independent Record）** | 脱离执行主体而独立存续的对话与结果 | `AgentContext`、`AgentResult`、`AgentEvent`、`CliToolResult`、`ExecutionResult` | 记录交付后由调用方持有，不随 `Agent` 消亡。可变性由记录自身的用途决定；不留影子副本。 |
 | **⑤ 无状态边界媒介（Stateless Mediator）** | 只存在于两种本体交界处的构造器或翻译器；本身不占有跨周期状态 | `HarnessFactory`（①→③/⑤）、`HarnessSerializer`（④↔产品上下文） | 无跨调用运行状态、无需生命周期关闭；只做忠实映射与 fail-closed，不滞留两侧状态 |
 
@@ -48,7 +48,7 @@
 
 1. **配置场地与活体设施的分工，以及同构生命周期**（范畴 ② 与 ③ 的关系）：
    `AgentConfig` 是彻底的**配置与运行时场地服务提供方**——只负责“配置”这一职能，无论是配置数据、动态环境变量还是工作区与专属缓存场地，想到“配置”二字唯一要找的就是 `Config`。四个子 `Config`（`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`CliToolConfig`）在 `AgentConfigBuilder.build()` 事务中把路径长度计算、客户端环境注入、沙箱白名单合并、专属目录与工作区物化及静态兼容性校验一次性算清并冻结。
-   正因配置脏活全部下沉到 `Config` 体系内部，`Agent` 在同时持有 `_harness`（`Harness`）、`exe`（`Execution`）与 `_cli_tools`（`CliTool`）三套本体同构的活体执行组件时，依然是一个**纯粹轻量的调度 Facade**：构造期只需 `self.cfg = builder.build()` 并据此拉起三个消费 `self.cfg` 的活组件，运行期协调锁、按轮起停与事件终态，关闭期按依赖逆序回收，且保持 `活执行组件 → AgentConfig` 的单向依赖，绝不产生 `Config ↔ 活组件` 的双向循环引用。
+   正因配置脏活全部下沉到 `Config` 体系内部，`Agent` 在同时持有 `harness`（`Harness`）、`exe`（`Execution`）与 `_cli_tools`（`CliTool`）三套本体同构的活体执行组件时，依然是一个**纯粹轻量的调度 Facade**：构造期只需 `self.cfg = builder.build()` 并据此拉起三个消费 `self.cfg` 的活组件，运行期协调锁、按轮起停与事件终态，关闭期按依赖逆序回收，且保持 `活执行组件 → AgentConfig` 的单向依赖，绝不产生 `Config ↔ 活组件` 的双向循环引用。
    以执行环境为例：Linux 下 `bwrap` 每次执行命令都会起一个短命子进程，跑完即销毁，但这只是**操作系统层面的实现策略**；对使用者而言，一个存活的 `Agent` 必须拥有连贯的、可跨 `run` 维护动态环境变量的配置场地（由 `agent.cfg.env` 统一提供服务），以及随主体常驻的无配置进程门面 `agent.exe`（负责流式管道、取消与回收），这是**产品体验层面的本体连续性**。不能因为 `bwrap` 不常驻，就把 `Execution` 削成按单次 `run` 反复新建销毁的临时对象，也不能让 `Execution` 私藏一份平行于 `EnvConfig` 的环境变量副本。
 
    `CliTool` 的类型和业务参数可以复用，服务实例由各自的 Agent 创建。两个 Agent 可以从同一蓝图构造，向同一个业务队列提交结果，却各自持有独立的工具状态、线程和 Socket。关闭其中一个只回收自己的服务，队列仍归调用方。这个归属在构造时就已确定，无须登记或争抢共享实例。

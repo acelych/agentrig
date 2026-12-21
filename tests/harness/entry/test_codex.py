@@ -325,6 +325,8 @@ def test_image_arguments_precede_prompt_and_stdin_is_closed(tmp_path, monkeypatc
         def execute(self, argv, **kwargs):
             seen["argv"] = argv
             seen["stdin"] = kwargs["stdin"]
+            seen["home"] = Path(kwargs["env"]["CODEX_HOME"])
+            seen["tmp"] = Path(kwargs["env"]["TMPDIR"])
             instruction = Path(kwargs["env"]["CODEX_HOME"]) / "model-instructions.md"
             seen["instruction"] = instruction.read_text(encoding="utf-8")
             callback = kwargs["on_stdout"]
@@ -341,6 +343,8 @@ def test_image_arguments_precede_prompt_and_stdin_is_closed(tmp_path, monkeypatc
     assert seen["argv"][-1] == "-"
     assert seen["stdin"] == "prompt"
     assert seen["instruction"] == "guide\n"
+    assert seen["tmp"].parent == seen["home"]
+    assert not seen["home"].exists()
 
 
 @pytest.mark.unit

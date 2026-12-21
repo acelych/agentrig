@@ -198,7 +198,7 @@ builder = (
 )
 ```
 
-上例假设 `corp-gateway` 是 OpenAI 兼容网关。`validate(spec, selected)` 可以核对模型是否在目录中，不能证明推理一定成功。只有确实需要发现推理档位时才传 `try_efforts=True`：它会向每个模型发送带无效档位的额外请求，网关若忽略该参数就可能计费。探测到 `"high" in selected.efforts` 时，可用 `selected.selectEffort("high")` 得到新规格。
+上例假设 `corp-gateway` 是 OpenAI 兼容网关。`validate(spec, selected)` 可以核对模型是否在目录中，不能证明推理一定成功。默认 `fetch_details=False` 会被动提取 `/models` 响应中自带的 `context_window`/`max_tokens` 扩展字段，不发额外请求；需要尽量补齐缺失的推理档位和 token 上下限时传 `fetch_details=True`。它会先向每个模型发送带无效推理档位的 400/422 探测请求（网关若忽略该参数就可能计费），若仍有缺失字段再查询 `https://models.dev/api.json` 与本机已导出 `HarnessFactory.getProvidedModelList()` 兜底（外部查询与本地兜底失败均静默降级）。探测到 `"high" in selected.efforts` 时，可用 `selected.selectEffort("high")` 得到新规格。
 
 如果你想知道的是本机 OpenCode 能选哪些模型，请看下一节。它的模型目录还可能包含本机配置的声明，与单个网关返回的列表不同。
 

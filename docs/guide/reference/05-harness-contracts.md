@@ -240,7 +240,7 @@
 
 ### 15. CodexHarnessFactory、CodexHarness、CodexSerializer 与 CodexContext
 
-- `CodexHarnessFactory` 要求已选供应商和模型。`setCfgBuilderOptions(builder, default=True)` 只补齐 Codex 的非交互默认选项，不读取或导入本机 Codex 配置；供应商的 `base_url`、`env_key`、`http_headers` 和模型写入临时配置，API key 只通过本次执行环境传入。
+- `CodexHarnessFactory` 要求已选供应商和模型。`setCfgBuilderOptions(builder, default=True)` 只补齐 Codex 的非交互默认选项，不读取或导入本机 Codex 配置；供应商的 `base_url`、`env_key`、`http_headers` 和模型写入临时配置，API key 只通过本次执行环境传入。`getProvidedModelList()` 不启动 `codex` 子进程，仅只读解析 `$CODEX_HOME`（未设置时回退 `~/.codex`）下的 `models_cache.json`（`slug`、`supported_reasoning_levels`、`context_window`、`max_output_tokens`）与 `config.toml`（`model` 与 `model_context_window` 覆盖或追加）；跳过符号链接，文件缺失或损坏时安全返回已解析项或 `()`。
 - `CodexSerializer.serialize()` 将系统文本、指令文件和技能材料确定性合并为系统提示，并在运行目录生成 `model_instructions_file`。首轮 `rollout` 为空；历史只投影为能确认无损的 `session_meta`、文本、推理、`function_call`/`function_call_output` 与图片 `input_image` 记录，其他类型直接 `NotImplementedError`。
 - `CodexHarness.run()` 首轮调用 `codex exec --ephemeral --json`；有历史时先写入最小 rollout，再调用 `codex exec resume --ephemeral --json --skip-git-repo-check <thread_id> -`，以 stdin 传入 prompt。它只接受已完成的 reasoning、agent message 和 command execution 记录；必须有回答及正常 `turn.completed` 才成功。
 - `CodexContext` 只保存本轮投影的 `system`、`rollout`、`prompt`、`files`、`workspace`、已核验 `events` 和 `thread_id`。不保存 usage 或跨轮运行状态；`tokenUsage()` 恒返回 `None`。

@@ -8,9 +8,11 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import tomllib
 from uuid import uuid4
 
 from ...base import Harness, HarnessFactory
+from ....utils.config import ApiFormat, ModelSpec
 from ....utils.misc import Json, Status
 from .serializer import CodexContext, CodexSerializer
 
@@ -270,6 +272,73 @@ class CodexHarnessFactory(HarnessFactory):
         environment.update(builder.env.env_vals())
         if cls.executable(environment) is None:
             raise ValueError("Codex executable is unavailable")
+
+    @classmethod
+    def getProvidedModelList(cls) -> tuple[ModelSpec, ...]:
+        codex_home_env = os.environ.get("CODEX_HOME")
+        codex_dir = Path(codex_home_env) if codex_home_env else Path.home() / ".codex"
+        models: list[ModelSpec] = []
+        index_by_name: dict[str, int] = {}
+
+        cache_path = codex_dir / "models_cache.json"
+        if cache_path.exists() and not cache_path.is_symlink() and cache_path.is_file():
+            try:
+                document = Json.loads(cache_path.read_text(encoding="utf-8"))
+                entries = document.get("models") if isinstance(document, dict) else None
+                if isinstance(entries, list):
+                    for item in entries:
+                        if not isinstance(item, dict):
+                            continue
+                        slug = item.get("slug")
+                        if not isinstance(slug, str) or not slug.strip() or slug in index_by_name:
+                            continue
+                        raw_levels = item.get("supported_reasoning_levels")
+                        efforts_list: list[str] = []
+                        if isinstance(raw_levels, list):
+                            for level in raw_levels:
+                                if not isinstance(level, dict):
+                                    continue
+                                effort = level.get("effort")
+                                if isinstance(effort, str) and effort.strip() and effort not in efforts_list:
+                                    efforts_list.append(effort)
+                        raw_ctx = item.get("context_window")
+                        context_window = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else None
+                        raw_max = item.get("max_output_tokens")
+                        max_tokens = raw_max if type(raw_max) is int and raw_max > 0 else None
+                        index_by_name[slug] = len(models)
+                        models.append(ModelSpec(
+                            cls.name, ApiFormat.OPENAI, slug,
+                            tuple(efforts_list), None, context_window, max_tokens,
+                        ))
+            except (OSError, ValueError, TypeError):
+                pass
+
+        config_path = codex_dir / "config.toml"
+        if config_path.exists() and not config_path.is_symlink() and config_path.is_file():
+            try:
+                with config_path.open("rb") as stream:
+                    config_doc = tomllib.load(stream)
+                model_name = config_doc.get("model")
+                raw_window = config_doc.get("model_context_window")
+                if (isinstance(model_name, str) and model_name.strip()
+                        and type(raw_window) is int and raw_window > 0):
+                    if model_name in index_by_name:
+                        idx = index_by_name[model_name]
+                        existing = models[idx]
+                        models[idx] = ModelSpec(
+                            existing.provider, existing.api_format, existing.name,
+                            existing.efforts, existing.effort, raw_window, existing.max_tokens,
+                        )
+                    else:
+                        index_by_name[model_name] = len(models)
+                        models.append(ModelSpec(
+                            cls.name, ApiFormat.OPENAI, model_name,
+                            (), None, raw_window, None,
+                        ))
+            except (OSError, ValueError, TypeError):
+                pass
+
+        return tuple(models)
 
     @classmethod
     def getHarnessOptions(cls):

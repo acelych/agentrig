@@ -213,17 +213,27 @@ class ProviderConfigBuilder:
         return self.root
 
     @staticmethod
-    def getProvidedModelList(spec, try_efforts=False):
+    def getProvidedModelList(spec, fetch_details=False):
         if not isinstance(spec, ProviderSpec):
             raise TypeError("Provider must be a ProviderSpec")
-        if type(try_efforts) is not bool:
-            raise TypeError("try_efforts must be a bool")
+        if type(fetch_details) is not bool:
+            raise TypeError("fetch_details must be a bool")
         probe_value = "__agentrig_probe__"
         supported_re = re.compile(
             r"(?:supported\s+values\s+are|must\s+be\s+one\s+of|expected\s+one\s+of)\s*:\s*([^.\n]+)",
             re.IGNORECASE,
         )
         token_re = re.compile(r"['\"`]([^'\"`\s]+)['\"`]")
+
+        def positiveInt(value):
+            return value if type(value) is int and value > 0 else None
+
+        def firstPositive(*values):
+            for value in values:
+                parsed = positiveInt(value)
+                if parsed is not None:
+                    return parsed
+            return None
 
         def parseSupportedEfforts(body):
             if not isinstance(body, str) or not body:
@@ -280,6 +290,84 @@ class ProviderConfigBuilder:
             except (URLError, OSError, TimeoutError, ValueError):
                 return ()
 
+        def fetchModelsDev():
+            request = Request(
+                "https://models.dev/api.json",
+                headers={"Accept": "application/json", "User-Agent": "agentrig/0.1.0"},
+            )
+            try:
+                with urlopen(request, timeout=10) as response:
+                    catalog = Json.loads(response.read().decode("utf-8"))
+            except (HTTPError, URLError, OSError, TimeoutError, ValueError):
+                return {}
+            if not isinstance(catalog, dict):
+                return {}
+            exact = {}
+            suffix = {}
+            for provider_entry in catalog.values():
+                if not isinstance(provider_entry, dict):
+                    continue
+                entries = provider_entry.get("models")
+                if not isinstance(entries, dict):
+                    continue
+                for model_id, entry in entries.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    limit = entry.get("limit") if isinstance(entry.get("limit"), dict) else {}
+                    ctx = positiveInt(limit.get("context"))
+                    max_out = positiveInt(limit.get("output"))
+                    raw_variants = entry.get("variants")
+                    variants = (
+                        tuple(dict.fromkeys(k for k in raw_variants if isinstance(k, str) and k.strip()))
+                        if isinstance(raw_variants, dict) else ()
+                    )
+                    if ctx is None and max_out is None and not variants:
+                        continue
+                    keys = []
+                    if isinstance(model_id, str) and model_id:
+                        keys.append(model_id)
+                    entry_id = entry.get("id")
+                    if isinstance(entry_id, str) and entry_id and entry_id not in keys:
+                        keys.append(entry_id)
+                    info = (ctx, max_out, variants)
+                    for key in keys:
+                        prev = exact.get(key)
+                        if prev is None:
+                            exact[key] = info
+                        else:
+                            exact[key] = (
+                                prev[0] if prev[0] is not None else info[0],
+                                prev[1] if prev[1] is not None else info[1],
+                                prev[2] if prev[2] else info[2],
+                            )
+                        if "/" in key:
+                            _, tail = key.split("/", 1)
+                            if tail:
+                                prev_s = suffix.get(tail)
+                                if prev_s is None:
+                                    suffix[tail] = info
+                                else:
+                                    suffix[tail] = (
+                                        prev_s[0] if prev_s[0] is not None else info[0],
+                                        prev_s[1] if prev_s[1] is not None else info[1],
+                                        prev_s[2] if prev_s[2] else info[2],
+                                    )
+            return {"exact": exact, "suffix": suffix}
+
+        def lookupModelsDev(index, name):
+            exact = index.get("exact") or {}
+            suffix = index.get("suffix") or {}
+            if name in exact:
+                return exact[name]
+            stripped = name.split("/", 1)[1] if "/" in name else None
+            if stripped and stripped in exact:
+                return exact[stripped]
+            if name in suffix:
+                return suffix[name]
+            if stripped and stripped in suffix:
+                return suffix[stripped]
+            return None
+
         request = Request(
             spec.gateway.rstrip("/") + "/models",
             headers={
@@ -301,19 +389,100 @@ class ProviderConfigBuilder:
         if not isinstance(document, dict) or not isinstance(document.get("data"), list):
             raise ValueError("Provider model discovery returned an invalid model list")
         model_names = []
+        gateway_ctx = {}
+        gateway_max = {}
         for item in document["data"]:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
                 raise ValueError("Provider model discovery returned an invalid model")
             if item["id"] in model_names:
                 raise ValueError("Provider model discovery returned duplicate model names")
-            model_names.append(item["id"])
-        if not try_efforts or not model_names:
-            return tuple(ModelSpec(spec.name, spec.api_format, name) for name in model_names)
+            name = item["id"]
+            model_names.append(name)
+            limit = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+            top_provider = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+            gateway_ctx[name] = firstPositive(
+                item.get("context_window"),
+                item.get("context_length"),
+                item.get("max_model_len"),
+                item.get("max_context_length"),
+                item.get("max_input_tokens"),
+                limit.get("context"),
+            )
+            gateway_max[name] = firstPositive(
+                item.get("max_output_tokens"),
+                item.get("max_completion_tokens"),
+                item.get("max_tokens"),
+                limit.get("output"),
+                top_provider.get("max_completion_tokens"),
+            )
+        if not fetch_details or not model_names:
+            return tuple(
+                ModelSpec(spec.name, spec.api_format, name, (), None, gateway_ctx[name], gateway_max[name])
+                for name in model_names
+            )
         with ThreadPoolExecutor(max_workers=min(8, len(model_names))) as executor:
             probed = list(executor.map(probeModelEfforts, model_names))
+        efforts_by_name = dict(zip(model_names, probed))
+
+        def needsDetails():
+            return any(
+                gateway_ctx[n] is None or gateway_max[n] is None or not efforts_by_name[n]
+                for n in model_names
+            )
+
+        if needsDetails():
+            catalog_index = fetchModelsDev()
+            for name in model_names:
+                info = lookupModelsDev(catalog_index, name)
+                if info is None:
+                    continue
+                if gateway_ctx[name] is None and info[0] is not None:
+                    gateway_ctx[name] = info[0]
+                if gateway_max[name] is None and info[1] is not None:
+                    gateway_max[name] = info[1]
+                if not efforts_by_name[name] and info[2]:
+                    efforts_by_name[name] = info[2]
+
+        if needsDetails():
+            from .. import harness
+            from ..harness import HarnessFactory
+
+            local_by_name = {}
+            for export in harness.__all__:
+                candidate = getattr(harness, export, None)
+                if (isinstance(candidate, type) and candidate is not HarnessFactory
+                        and issubclass(candidate, HarnessFactory) and not inspect.isabstract(candidate)):
+                    try:
+                        catalog = candidate.getProvidedModelList()
+                    except Exception:
+                        continue
+                    for item in catalog:
+                        if not isinstance(item, ModelSpec):
+                            continue
+                        prev = local_by_name.get(item.name)
+                        if prev is None:
+                            local_by_name[item.name] = item
+                        else:
+                            local_by_name[item.name] = ModelSpec(
+                                prev.provider, prev.api_format, prev.name,
+                                prev.efforts or item.efforts, prev.effort,
+                                prev.context_window if prev.context_window is not None else item.context_window,
+                                prev.max_tokens if prev.max_tokens is not None else item.max_tokens,
+                            )
+            for name in model_names:
+                item = local_by_name.get(name)
+                if item is None:
+                    continue
+                if gateway_ctx[name] is None and item.context_window is not None:
+                    gateway_ctx[name] = item.context_window
+                if gateway_max[name] is None and item.max_tokens is not None:
+                    gateway_max[name] = item.max_tokens
+                if not efforts_by_name[name] and item.efforts:
+                    efforts_by_name[name] = item.efforts
+
         return tuple(
-            ModelSpec(spec.name, spec.api_format, name, efforts)
-            for name, efforts in zip(model_names, probed)
+            ModelSpec(spec.name, spec.api_format, name, efforts_by_name[name], None, gateway_ctx[name], gateway_max[name])
+            for name in model_names
         )
 
     def build(self) -> ProviderConfig:

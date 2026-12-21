@@ -344,7 +344,7 @@ classDiagram
             +model(value)
             +validate()
             +build() ProviderConfig
-            +getProvidedModelList(spec, try_efforts=False) Tuple~ModelSpec~$
+            +getProvidedModelList(spec, fetch_details=False) Tuple~ModelSpec~$
             +validate(spec, model=None) bool$
         }
         class CliToolConfigBuilder {
@@ -622,6 +622,7 @@ classDiagram
     AgentConfigBuilder ..> Json : 严格解析配置文件文本
     AgentContext ..> Json : 上下文文件读写
     ProviderConfigBuilder ..> Json : 模型发现响应解码
+    ProviderConfigBuilder ..> HarnessFactory : 回退读取本机模型目录
     Execution ..> Json : 子进程状态帧解码
     OpenCodeContext ..> Json : 原生事件解码
     OpenCodeHarness ..> Json : 配置与导出解码
@@ -713,6 +714,7 @@ classDiagram
     NativeSerializer ..> Json : 严格解析原生协议文本
     NativeHarness ..> NativeContext : executes
     CodexHarnessFactory --|> HarnessFactory
+    CodexHarnessFactory ..> Json : 解析模型缓存
     CodexHarnessFactory ..> CodexHarness : creates
     CodexHarnessFactory ..> CodexSerializer : creates
     CodexSerializer ..> CodexContext : creates

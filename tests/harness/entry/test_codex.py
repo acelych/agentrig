@@ -156,6 +156,64 @@ class LoopbackCli(CliTool):
 
 
 @pytest.mark.unit
+def test_codex_get_provided_model_list_cache_and_config_override(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    cache = {
+        "models": [
+            {
+                "slug": "gpt-5",
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "low"}],
+                "context_window": 200000,
+                "max_output_tokens": 16384,
+            },
+            {
+                "slug": "gpt-5-mini",
+                "supported_reasoning_levels": [{"effort": "medium"}],
+                "context_window": 128000,
+            },
+            {"slug": "gpt-5"},  # duplicate slug ignored
+            {"slug": ""},       # invalid slug ignored
+        ]
+    }
+    (codex_home / "models_cache.json").write_text(json.dumps(cache), encoding="utf-8")
+    (codex_home / "config.toml").write_text(
+        'model = "gpt-5"\nmodel_context_window = 400000\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    assert CodexHarnessFactory.getProvidedModelList() == (
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5", ("low", "high"), None, 400000, 16384),
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5-mini", ("medium",), None, 128000, None),
+    )
+
+    # config.toml appends a model not present in models_cache.json
+    (codex_home / "config.toml").write_text(
+        'model = "custom-codex-model"\nmodel_context_window = 256000\n',
+        encoding="utf-8",
+    )
+    assert CodexHarnessFactory.getProvidedModelList() == (
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5", ("low", "high"), None, 200000, 16384),
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5-mini", ("medium",), None, 128000, None),
+        ModelSpec("codex", ApiFormat.OPENAI, "custom-codex-model", (), None, 256000, None),
+    )
+
+
+@pytest.mark.unit
+def test_codex_get_provided_model_list_missing_or_corrupt_returns_empty(tmp_path, monkeypatch):
+    missing_dir = tmp_path / "does-not-exist"
+    monkeypatch.setenv("CODEX_HOME", str(missing_dir))
+    assert CodexHarnessFactory.getProvidedModelList() == ()
+
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "models_cache.json").write_text("{not valid json", encoding="utf-8")
+    (corrupt_dir / "config.toml").write_text("model = [broken", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(corrupt_dir))
+    assert CodexHarnessFactory.getProvidedModelList() == ()
+
+
+@pytest.mark.unit
 def test_factory_options_and_command_permission(tmp_path, monkeypatch):
     assert CodexHarnessFactory.getHarnessOptions() == {"sandbox": "danger-full-access"}
     spec, model = provider()

@@ -216,7 +216,7 @@ NDJSON 是观测证据，不足以区分摘要与回答。核验 export 的会�
 
 ### 6.3 Codex
 
-Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`，默认前者）和 `search` 布尔值；批准策略始终为 `never`。`canExecuteCommands` 在 `workspace-write` 或 `danger-full-access` 时为真。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。API 密钥与自定义请求头均经单次命令环境变量透传（`env_key` / `env_http_headers`），不以明文落盘。当运行环境为 `sandbox` 模式时，外层 `bwrap` 已提供原路径白名单隔离，内层 `workspace-write` 自动映射为 `danger-full-access` 以避免嵌套沙箱冲突。
+Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`，默认前者）和 `search` 布尔值；批准策略始终为 `never`。`canExecuteCommands` 在 `workspace-write` 或 `danger-full-access` 时为真。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。API 密钥与自定义请求头均经单次命令环境变量透传（`env_key` / `env_http_headers`），不以明文落盘。当运行环境为 `sandbox` 模式时，外层 `bwrap` 已提供原路径白名单隔离，内层 `workspace-write` 自动映射为 `danger-full-access` 以避免嵌套沙箱冲突。`CodexHarnessFactory.getProvidedModelList()` 不启动子进程，仅只读解析本机 `$CODEX_HOME`（或 `~/.codex`）下的 `models_cache.json` 与 `config.toml`（跳过符号链接，异常安全降级为 `()`）。
 
 每轮由 `CodexSerializer` 从 `AgentContext` 重新生成最小产品私有输入：系统提示、指令文件和 `_resolveSkills()` 材料合并到临时 `model_instructions_file`，当前轮的 `File` 保持为对象直到 CLI `-i` 边界。声明工具无法无损表示时拒绝。首轮不带 rollout；有历史时生成包含 `session_meta` 与受支持 response item 的 rollout，并使用确定性 UUID-like thread ID。`CodexHarness` 不持有会话状态；它在 `cfg.env.owned_paths` 下创建本轮 `CODEX_HOME`，以 stdin 传入 prompt 并以字面量 `-` 结尾，随后删除临时目录；清理失败即失败。
 

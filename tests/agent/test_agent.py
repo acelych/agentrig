@@ -36,9 +36,6 @@ class Serializer(HarnessSerializer):
             raise source.error
         return None, source.turns or None
 
-    def tokenUsage(self, context, unit):
-        return 7
-
 
 class Product(Harness):
     def run(self, execution, hctx, emit):
@@ -192,10 +189,6 @@ def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkey
             with pytest.raises(RuntimeError):
                 first.arun(AgentContext(), "same agent")
             with pytest.raises(RuntimeError):
-                first.harness.tokenUsage(AgentContext())
-            with pytest.raises(RuntimeError):
-                second.harness.tokenUsage(context)
-            with pytest.raises(RuntimeError):
                 context.fork()
             with pytest.raises(RuntimeError):
                 first.close()
@@ -308,8 +301,6 @@ def test_projection_failure_leaves_history_reusable(agent, monkeypatch, error, e
 
     with monkeypatch.context() as fault:
         fault.setattr(Serializer, "serialize", fail)
-        if isinstance(error, NotImplementedError):
-            assert agent.harness.tokenUsage(context) is None
         result = agent.run(context, prompt)
     assert result.status is expected
     assert result.events[-1].status is expected and result.getTurns() == []

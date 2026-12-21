@@ -76,6 +76,7 @@ classDiagram
         }
         class AgentResult {
             +status : Status
+            +token_usage : Optional~int~
             +subagent_ctxs : Dict~String,AgentContext~
             +clits : Dict~String,CliToolResult~
             +events : List~AgentEvent~
@@ -410,18 +411,17 @@ classDiagram
             +Harness(cfg, serializer)
             +__call__(execution : Execution, actx : AgentContext, result : AgentResult) Status
             +run(execution : Execution, hctx : HarnessContext, emit) Status*
-            +tokenUsage(context, unit) Optional~int~
             +close()
         }
         class HarnessSerializer {
             <<abstract product>>
             +serialize(context : AgentContext, workspace : Path) HarnessContext*
             +deserialize(actx : AgentContext, hctx : HarnessContext) Tuple&lt;Optional&lt;PersistContext&gt;, Optional&lt;List&lt;TurnContext&gt;&gt;&gt;*
-            +tokenUsage(context : HarnessContext, unit) Optional~int~*
             #_resolveSkills(skills, workspace : Path, names=None) List~Mapping~$
         }
         class HarnessContext {
             <<abstract product>>
+            +token_usage : Optional~int~
         }
         class HarnessState {
             <<enumeration>>
@@ -456,6 +456,7 @@ classDiagram
             +readExport(document)
             +readEvent(line)
             +mergePart(message, part)
+            +recordTokenUsage(tokens) bool
             +jsonEqual(left, right) bool$
         }
         class OpenCodeHarness

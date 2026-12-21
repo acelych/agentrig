@@ -15,6 +15,7 @@ from ...utils.misc import File, Json, Status
 class NativeContext(HarnessContext):
     def __init__(self, messages):
         self.messages = messages
+        self.token_usage: int | None = None
 
 
 class NativeSerializer(HarnessSerializer):
@@ -514,6 +515,3 @@ class NativeSerializer(HarnessSerializer):
             actx.persist.merge(persist)
         actx.turns.extend(turns)
         return persist, turns or None
-
-    def tokenUsage(self, context, unit):
-        return None

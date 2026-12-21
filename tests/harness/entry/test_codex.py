@@ -255,7 +255,6 @@ def test_serializer_projection_and_minimal_rollout(tmp_path):
     assert product.rollout[0]["payload"]["role"] == "user"
     assert [record["ordinal"] for record in product.rollout] == list(range(1, len(product.rollout) + 1))
     assert product.system == "base\n\nextra\n\nSkill one\ncue\nbody"
-    assert serializer.tokenUsage(product, "tokens") is None
 
 
 @pytest.mark.unit
@@ -811,3 +810,25 @@ def test_real_public_agent_codex_bwrap_sandbox_loopback(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("usage,expected", [
+    ({"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 25}, 125),
+    ({"total_tokens": 200, "input_tokens": 100, "output_tokens": 25}, 200),
+    (None, None),
+    ({"input_tokens": True, "output_tokens": 5}, None),
+])
+def test_codex_record_extracts_turn_completed_usage(tmp_path, usage, expected):
+    serializer = CodexSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("hello")]), tmp_path)
+    cfg = AgentConfigBuilder().env.workspace(tmp_path).provider.provider(
+        ProviderSpec("openai", ApiFormat.OPENAI, "https://example.org/v1", "secret")
+    ).provider.model(ModelSpec("openai", ApiFormat.OPENAI, "gpt-5")).harness.name("codex").build()
+    try:
+        harness = CodexHarnessFactory.getHarness(cfg)
+        line = json.dumps({"type": "turn.completed", "usage": usage})
+        harness._record(product, line, lambda *args, **kwargs: None)
+        assert product.token_usage == expected
+    finally:
+        cfg.close()

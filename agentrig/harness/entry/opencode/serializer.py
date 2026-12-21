@@ -33,6 +33,35 @@ class OpenCodeContext(HarnessContext):
         self.message_turn_ids = {} if message_turn_ids is None else message_turn_ids
         self.export_ready = message_turn_ids is None and message is None
         self.observed_parts = {}
+        self.token_usage: int | None = None
+
+    def recordTokenUsage(self, tokens) -> bool:
+        if not isinstance(tokens, dict):
+            return False
+        total = tokens.get("total")
+        if type(total) is int and total >= 0:
+            count = total
+        else:
+            inp = tokens.get("input")
+            out = tokens.get("output")
+            if not (type(inp) is int and inp >= 0 and type(out) is int and out >= 0):
+                return False
+            cache = tokens.get("cache")
+            cached = 0
+            if isinstance(cache, dict):
+                read = cache.get("read")
+                write = cache.get("write")
+                if type(read) is int and read >= 0:
+                    cached += read
+                if type(write) is int and write >= 0:
+                    cached += write
+            count = inp + out + cached
+            if count <= 0:
+                return False
+        if count == 0 and self.token_usage is not None and self.token_usage > 0:
+            return True
+        self.token_usage = count
+        return True
 
     def readExport(self, document):
         if not isinstance(document, dict) or not isinstance(document.get("info"), dict) or document["info"].get("id") != self.session_id or not isinstance(document.get("messages"), list):
@@ -93,6 +122,8 @@ class OpenCodeContext(HarnessContext):
         if self.export_ready or part["messageID"] in self.message_turn_ids:
             raise ValueError("OpenCode event is not for a new message")
         self.mergePart(part["messageID"], part)
+        if part["type"] == "step-finish":
+            self.recordTokenUsage(part.get("tokens"))
 
 
 class OpenCodeSerializer(HarnessSerializer):
@@ -1078,6 +1109,3 @@ class OpenCodeSerializer(HarnessSerializer):
             index, expected_parent, previous_compaction_end = parse(index, expected_parent, previous_compaction_end)
         checkBoundary((index, 0))
         return persist, actx.turns[start:] or None
-
-    def tokenUsage(self, context, unit):
-        return None

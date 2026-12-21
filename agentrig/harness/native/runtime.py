@@ -215,6 +215,21 @@ class NativeHarness(Harness):
                     body = Json.loads(body)
                 elif not isinstance(body, dict):
                     raise ValueError("invalid worker body")
+                usage = body.get("usage")
+                if isinstance(usage, dict):
+                    total = usage.get("total_tokens")
+                    if type(total) is int and total >= 0:
+                        hctx.token_usage = total
+                    else:
+                        inp = usage.get("input_tokens")
+                        out = usage.get("output_tokens")
+                        if type(inp) is int and inp >= 0 and type(out) is int and out >= 0:
+                            hctx.token_usage = inp + out
+                        else:
+                            prompt_t = usage.get("prompt_tokens")
+                            comp_t = usage.get("completion_tokens")
+                            if type(prompt_t) is int and prompt_t >= 0 and type(comp_t) is int and comp_t >= 0:
+                                hctx.token_usage = prompt_t + comp_t
             except (ValueError, RuntimeError):
                 return Status.FAILED
             try:

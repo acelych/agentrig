@@ -26,6 +26,7 @@ class CodexContext(HarnessContext):
         self.workspace = Path(workspace)
         self.events = [] if events is None else list(events)
         self.thread_id = thread_id
+        self.token_usage: int | None = None
 
 
 class CodexSerializer(HarnessSerializer):
@@ -239,6 +240,3 @@ class CodexSerializer(HarnessSerializer):
         if turns:
             actx.turns.extend(turns)
         return None, turns or None
-
-    def tokenUsage(self, context, unit: str) -> int | None:
-        return None

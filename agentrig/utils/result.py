@@ -44,6 +44,7 @@ class AgentEvent:
 class AgentResult:
     def __init__(self):
         self.status = Status.PENDING
+        self.token_usage: int | None = None
         self.subagent_ctxs: dict[str, AgentContext] = {}
         self.clits: dict[str, CliToolResult] = {}
         self.events: list[AgentEvent] = []

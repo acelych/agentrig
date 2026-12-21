@@ -32,7 +32,7 @@ def test_abstract_contracts_and_factory_defaults():
     assert isabstract(HarnessFactory)
     assert HarnessFactory.__abstractmethods__ == {"canCfgBuilderWorks", "setCfgBuilderOptions", "getHarness"}
     assert isabstract(HarnessSerializer)
-    assert HarnessSerializer.__abstractmethods__ == {"serialize", "deserialize", "tokenUsage"}
+    assert HarnessSerializer.__abstractmethods__ == {"serialize", "deserialize"}
     assert HarnessFactory.getProvidedModelList() == ()
     assert HarnessFactory.getRequiredPaths({}, Path("/cache")) == ()
     assert HarnessFactory.getOwnedPaths({}, Path("/cache")) == ()

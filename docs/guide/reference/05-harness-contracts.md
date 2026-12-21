@@ -65,9 +65,7 @@
   - **基类入口 `__call__(execution: Execution, actx: AgentContext, result: AgentResult) -> Status`**
     Agent 调用 `harness(execution, actx, result)`。基类检查参数和设施状态，拒绝重入。`actx` 已经校验，末尾暂存本轮 Prompt。进入 `RUNNING` 后投影输入，无法表达时返回 `UNSUPPORTED`。基类调用产品 `run`，核验返回的会话终态，退出时恢复 `READY`。主终态由 Agent 收尾后发布。
   - **产品实现 `run(execution: Execution, hctx: HarnessContext, emit) -> Status`**
-    `hctx` 是本产品的原生输入。用传入的 `execution` 执行命令，按协议选择新内容交给 `emit`，最后返回主会话的产品状态。已知退出原因由产品解释，不能直接返回进程退出码。
-  - **`harness.tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`**
-    在持锁且 `READY` 状态下校验上下文，复用执行时的输入投影，再调用 `self.serializer.tokenUsage(product, unit)`。合法会话不支持投影（`NotImplementedError`）或无法准确统计时返回 `None`；类型、内容等输入错误仍报错。
+    `hctx` 是本产品的原生输入。用传入的 `execution` 执行命令，按协议选择新内容交给 `emit`，最后返回主会话的产品状态。已知退出原因由产品解释，不能直接返回进程退出码。执行过程中若观测到真实模型 token 用量，写入 `hctx.token_usage`（取最近一次响应的真实非负整数总数，绝不跨轮累加），由基类 `__call__` 在 `finally:` 中自动回填至 `AgentResult.token_usage`（未观测到保持 `None`）。
   - **`close() -> None`**  
     运行中调用抛出 `RuntimeError`；空闲时幂等将状态切至 `CLOSED`。
 
@@ -90,11 +88,10 @@
 
 #### 契约
 
-- **`HarnessContext(ABC)`**：产品私有上下文标记基类，仅在 `Harness` 与 `HarnessSerializer` 内部传递。
+- **`HarnessContext(ABC)`**：产品私有上下文基类，声明 `token_usage: int | None = None`，仅在 `Harness` 与 `HarnessSerializer` 内部传递。
 - **`HarnessSerializer(ABC)`**
   - `serialize(context: AgentContext, workspace: Path) -> HarnessContext`（抽象）：按 `workspace` 解析 `persist` 中的相对路径，将标准上下文投影为产品原生上下文；无法无损表达时抛出 `NotImplementedError`。`Prompt` 与工具回执中的附件及文本文件读取、格式与完整性校验和编码统一经 `File` 对象自身的 `read()` / `toBase64()` / `toDataUrl()` 完成，Serializer 只负责产品协议结构映射（不在内部按路径另读 `File`），并在宿主侧代表调用方读取显式写入 `AgentContext` 的材料，不受沙箱子进程白名单限制。
   - `deserialize(actx, hctx)`：调用方提供合法的目标上下文。只检查并合入新片段，按需核对它与已有记录的身份、顺序和引用关系，不重新验证整段历史，也不探测消费进度。
-  - `tokenUsage(context: HarnessContext, unit: str) -> int | None`（抽象）：基于已投影的原生上下文计算指定单位的用量；无法准确计算时返回 `None`。
   - `_resolveSkills(skills, workspace: Path, names=None) -> list[dict[str, str]]`（受保护静态方法）：默认处理 `persist.skills` 全部声明，提供 `names` 时只处理已登记的指定技能。内联正文使用 `content`，路径使用 `path`，后者必须指向存在的文件或目录。
 
 #### 为什么这样设计
@@ -151,7 +148,6 @@
 
 - `serialize(context, workspace) -> NativeContext`：把 `persist` 与历史 `turns` 投影为 OpenAI `messages` 列表；若历史中包含 `Native` 不支持的工具类型，抛出 `NotImplementedError`。
 - `deserialize(actx, hctx)`：把提供的 Native 消息合入目标，返回本次变化。
-- `tokenUsage(context: NativeContext, unit: str) -> int | None`：当前返回 `None`。
 - **协议解析与校验**（文本解码统一调用 `Json.loads`）
   - `parseToolArguments(arguments)`：要求工具参数为严格 JSON 对象；
   - `validateRunCommand(arguments)`：只允许 `argv`（非空无 `\0` 的 UTF-8 字符串数组）和可选 `input`（无 `\0` 的 UTF-8 字符串）；
@@ -210,7 +206,6 @@
 - `deserialize(actx, hctx)`：合入核验后的片段，压缩标记与摘要配对。完整的陌生工具用 `CustomToolCall` 保存，后面的回答照常读取。缺少工具名称、调用 ID 或必要回执时，保留此前的有效记录，后续回答不写入历史，主会话返回 `FAILED`。`completed` 的 `output` 可以是空字符串。子会话单独核对身份。
 - `standardToolState(turn, now) -> tuple[str, dict]`（类方法）：正向将 8 种标准工具调用投影为 OpenCode 原生 `(tool_name, state)`，同时供 `serialize()` 正向编码与 `standardToolCall()` 无损往返校验复用。
 - `standardToolCall(part, status, error)`：还原标准工具调用并回验无损往返，无法标准化时用 `CustomToolCall` 保留原生信息。
-- `tokenUsage(context: OpenCodeContext, unit: str) -> int | None`：当前返回 `None`。
 
 ### 14. `OpenCodeContext`
 
@@ -243,4 +238,4 @@
 - `CodexHarnessFactory` 要求已选供应商和模型。`setCfgBuilderOptions(builder, default=True)` 只补齐 Codex 的非交互默认选项，不读取或导入本机 Codex 配置；供应商的 `base_url`、`env_key`、`http_headers` 和模型写入临时配置，API key 只通过本次执行环境传入。`getProvidedModelList()` 不启动 `codex` 子进程，仅只读解析 `$CODEX_HOME`（未设置时回退 `~/.codex`）下的 `models_cache.json`（`slug`、`supported_reasoning_levels`、`context_window`、`max_output_tokens`）与 `config.toml`（`model` 与 `model_context_window` 覆盖或追加）；跳过符号链接，文件缺失或损坏时安全返回已解析项或 `()`。
 - `CodexSerializer.serialize()` 将系统文本、指令文件和技能材料确定性合并为系统提示，并在运行目录生成 `model_instructions_file`。首轮 `rollout` 为空；历史只投影为能确认无损的 `session_meta`、文本、推理、`function_call`/`function_call_output` 与图片 `input_image` 记录，其他类型直接 `NotImplementedError`。
 - `CodexHarness.run()` 首轮调用 `codex exec --ephemeral --json`；有历史时先写入最小 rollout，再调用 `codex exec resume --ephemeral --json --skip-git-repo-check <thread_id> -`，以 stdin 传入 prompt。它只接受已完成的 reasoning、agent message 和 command execution 记录；必须有回答及正常 `turn.completed` 才成功。
-- `CodexContext` 只保存本轮投影的 `system`、`rollout`、`prompt`、`files`、`workspace`、已核验 `events` 和 `thread_id`。不保存 usage 或跨轮运行状态；`tokenUsage()` 恒返回 `None`。
+- `CodexContext` 只保存本轮投影的 `system`、`rollout`、`prompt`、`files`、`workspace`、已核验 `events`、`thread_id` 与 `token_usage`（从 `turn.completed.usage` 提取的最近一次响应真实 token 总数，不重复累加 `cached_input_tokens`；缺失时为 `None`）。

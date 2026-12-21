@@ -32,8 +32,7 @@
   - **交付边界**：非阻塞独占 Agent 和 `context.lock`，重叠执行抛出 `RuntimeError`。校验上下文、Prompt 和 ID 后临时提供本轮输入。没有有效主会话输出时移除临时输入；一旦有输出，即使失败或取消也保留本轮输入和可信前缀。发布主终态前释放占用。
 - **工作区导出与用量**
     仅当自动创建了临时工作区（`cfg.env.owns_workspace is True` 且 `cfg.env.workspace` 存在）时，将临时工作区复制到 `destination`（保留符号链接）并返回目标 `Path`。运行中或已关闭时调用抛出 `RuntimeError`；目标路径与源工作区重合或互相包含时抛出 `ValueError`；对用户显式提供的工作区发出告警并返回 `None`。
-  - `harness.tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`
-    独占上下文，按执行时的技能和投影规则计量，不追加记录。合法历史无法投影或无法准确统计时返回 `None`；非法输入仍报错。运行中或已关闭时调用抛出 `RuntimeError`。
+  - `AgentResult.token_usage: int | None`：执行结束后由 `Harness.__call__` 从 `HarnessContext.token_usage` 自动回填的最近一次模型响应真实 token 总数；无法准确获取时为 `None`。调用方可自行结合 `ModelSpec.context_window` 计算占用比例。
 - **取消与关闭**
   - `cancel() -> None`：委托 `exe.cancel()` 置位取消标志并终止活跃进程组。CLI 服务也查询本轮信号，已进入的宿主回调仍由单轮收尾等待。
   - `close() -> None`：运行中调用抛出 `RuntimeError`。先停止并回收全部 CLI 工具服务，再依次关闭 `Harness`、`Execution` 与 `cfg`（由 `AgentConfig.close()` 先经 `clits.close()` 以 `rmdir` 回收空 Socket 目录、目录非空等清理错误保留状态以便重试且不受运行期动态修改环境变量影响，再经 `env.close()` 回收 `owned_paths` 及自有临时工作区）。成功后释放工具实例，重复关闭无副作用。外部业务依赖由下游管理。

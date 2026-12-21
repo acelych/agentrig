@@ -56,7 +56,17 @@ class CodexHarness(Harness):
                 raise ValueError("Unsupported completed Codex item")
             return
         if kind == "turn.completed":
-            hctx.events.append({"type": "turn.completed", "status": "completed", "usage": value.get("usage")})
+            usage = value.get("usage")
+            if isinstance(usage, Mapping):
+                total = usage.get("total_tokens")
+                if type(total) is int and total >= 0:
+                    hctx.token_usage = total
+                else:
+                    inp = usage.get("input_tokens")
+                    out = usage.get("output_tokens")
+                    if type(inp) is int and inp >= 0 and type(out) is int and out >= 0:
+                        hctx.token_usage = inp + out
+            hctx.events.append({"type": "turn.completed", "status": "completed", "usage": usage})
             return
         if kind in {"error", "turn.failed"}:
             hctx.events.append({"type": kind, "message": value.get("message", value.get("error", ""))})

@@ -75,31 +75,16 @@ def test_lossy_custom_command_history_is_unsupported_before_execution(tmp_path):
     assert not command.calls
 
 
-def test_compacted_opencode_history_cannot_be_counted_by_native(tmp_path):
+def test_compacted_opencode_history_cannot_be_projected_by_native(tmp_path):
     old_prompt, old_answer = Prompt("earlier"), Answer("prior response")
     summary = Compaction("brief summary", old_answer.id, "continue after compaction")
     source = AgentContext(turns=[old_prompt, old_answer, summary, Prompt("next")])
     expected = source.toJson()
     product = harness(tmp_path)
     execution = ScriptedExecution([])
-    assert product.tokenUsage(source, "tokens") is None
     status, _ = execution.run(product, source)
     assert status is Status.UNSUPPORTED
     assert not execution.calls and source.toJson() == expected
-
-    summary.replaces_through = "unknown"
-    with pytest.raises(ValueError):
-        product.tokenUsage(source, "tokens")
-
-
-def test_native_token_usage_still_validates_projected_material(tmp_path):
-    product = harness(tmp_path)
-    material = tmp_path / "material.txt"
-    material.write_text("body", encoding="utf-8")
-    context = AgentContext(turns=[Prompt(["work", material])])
-    material.unlink()
-    with pytest.raises(ValueError):
-        product.tokenUsage(context, "tokens")
 
 
 def test_tool_loop_delivers_completed_turns(tmp_path):
@@ -377,3 +362,46 @@ def test_agent_owns_prompt_commit_and_main_terminal_status(tmp_path, monkeypatch
     assert sent == [{"role": "user", "content": "work"},
                     {"role": "assistant", "content": "one"},
                     {"role": "user", "content": "continue"}]
+
+
+def test_native_records_latest_response_token_usage(tmp_path):
+    def reply_with_usage(content, usage, tool_calls=None):
+        message = {"role": "assistant", "content": content}
+        if tool_calls is not None:
+            message["tool_calls"] = tool_calls
+        body = {"choices": [{"finish_reason": "tool_calls" if tool_calls else "stop", "message": message}]}
+        if usage is not None:
+            body["usage"] = usage
+        return ExecutionResult(Status.SUCCEEDED, 0, stdout=json.dumps({"ok": True, "body": json.dumps(body)}))
+
+    # Chat completions usage overwrites across tool loop turns (not accumulated).
+    first_call = [{"id": "c1", "type": "function", "function": {"name": "run_command", "arguments": '{"argv":["echo","hi"]}'}}]
+    execution = ScriptedExecution([
+        reply_with_usage(None, {"prompt_tokens": 10, "completion_tokens": 5}, tool_calls=first_call),
+        ExecutionResult(Status.SUCCEEDED, 0, stdout="hi\n"),
+        reply_with_usage("done", {"prompt_tokens": 20, "completion_tokens": 8}),
+    ])
+    status, result = execution.run(harness(tmp_path, allowed=("run_command",)), AgentContext(turns=[Prompt("work")]))
+    assert status is Status.SUCCEEDED
+    assert result.token_usage == 28
+
+    # Responses-style input_tokens + output_tokens.
+    execution_resp = ScriptedExecution([
+        reply_with_usage("ok", {"input_tokens": 30, "output_tokens": 12}),
+    ])
+    status, result = execution_resp.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
+    assert status is Status.SUCCEEDED
+    assert result.token_usage == 42
+
+    # total_tokens takes precedence; missing usage stays None.
+    execution_total = ScriptedExecution([
+        reply_with_usage("ok", {"total_tokens": 99, "prompt_tokens": 1, "completion_tokens": 2}),
+    ])
+    status, result = execution_total.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
+    assert status is Status.SUCCEEDED
+    assert result.token_usage == 99
+
+    execution_none = ScriptedExecution([reply_with_usage("ok", None)])
+    status, result = execution_none.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
+    assert status is Status.SUCCEEDED
+    assert result.token_usage is None

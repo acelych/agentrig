@@ -43,7 +43,7 @@ with Agent(builder) as agent:
     if r1.status is not Status.SUCCEEDED:
         raise RuntimeError(r1.status.name)
     r2 = agent.run(ctx, Prompt([Path("./src/pool.py"), "结合连接池配置给出最小修复方案"]))
-    usage = agent.harness.tokenUsage(ctx)
+    usage = r2.token_usage
 ```
 
 有三个细节值得记一下：
@@ -74,7 +74,7 @@ for turn in r2.getTurns():
 
 `r2.getTurns()` 每次都返回一个新列表。第三轮再多跑十条命令，也不会混进第二轮的结果。列表里的元素和 `ctx.turns` 中的是同一批对象。你若改掉某条记录的正文，从两边看到的内容都会变。
 
-上面的 `usage` 是在 Agent 关闭前查询的上下文用量。产品无法给出准确的 token 数时，`agent.harness.tokenUsage(ctx)` 返回 `None`。
+上面的 `usage` 是该轮执行结束后由 `Harness.__call__` 自动回填的真实 token 总数（取自最近一次模型响应）。产品无法给出准确的 token 数时，`r2.token_usage` 为 `None`；需要占用比例时，调用方可自行结合 `ModelSpec.context_window` 计算。
 
 ### 如果活儿交给了子代理呢？
 

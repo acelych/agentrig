@@ -136,7 +136,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **校验边界。** Agent 在运行入口检查调用方的上下文。直接使用 Serializer 时由调用方保证已有上下文合法，需要时可显式调用 `ctx.validate()`。Serializer 负责产品表达能力、新片段自身及其与目标的衔接，不重复校验旧历史。导入时核对片段携带的 ID 是否冲突、消息顺序和压缩引用是否有效。Native 的普通模型回执不携带公共 turn ID，按新增记录生成身份，无需为每条回执重建历史 ID 集合。
 
-调用方通过 `agent.harness.tokenUsage(context, unit)` 使用相同的输入投影，不追加记录。合法输入无法投影到该产品或无法准确计量时返回 `None`；输入本身非法仍报错。该方法独占 Harness 与 AgentContext 的锁，不能在运行、关闭或并发使用上下文时调用，也不注入 CLI 工具技能。
+`Harness.__call__` 在本轮执行结束后将 `HarnessContext.token_usage` 中已观测到的非负整数自动回填到 `AgentResult.token_usage`（未观测到或无法准确计量时保持 `None`；调用方可自行结合 `ModelSpec.context_window` 计算占用比例）。
 
 ### 3.2.1 静态配置管理和模型取得
 
@@ -166,7 +166,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **连接按 Agent 隔离。** `CliToolConfigBuilder.build()` 为配有工具的构建在 `HOME_CACHE/clits/` 下独占创建 `0700` 短目录并写入本实例的 `AGENTRIG_TOOL_SOCKET_DIR`，完整路径超过平台限制时在构建期明确报错，沙箱只为本实例开放该子目录的写权限。客户端定位 `<工具名>.sock`；`CliToolConfig.close()`（经 `AgentConfig.close()` 委托）在停止工具服务后以 `rmdir` 回收该空目录（非空保留重试）。Socket 目录不进入 `EnvConfig.owned_paths`，`Agent` 不直接创建或删除该目录。
 
-**临时技能只服务于本次执行投影。** Agent 在独占上下文时为执行提供 `agentrig-cli-tools` 技能。计量由 `agent.harness.tokenUsage(context, unit)` 直接投影调用方提供的上下文，不注入 CLI 工具技能。同名冲突在受理前拒绝。只临时登记执行所需技能，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
+**临时技能只服务于本次执行投影。** Agent 在独占上下文时为执行提供 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记执行所需技能，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
 
 **记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
 
@@ -220,7 +220,7 @@ Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 
 
 每轮由 `CodexSerializer` 从 `AgentContext` 重新生成最小产品私有输入：系统提示、指令文件和 `_resolveSkills()` 材料合并到临时 `model_instructions_file`，当前轮的 `File` 保持为对象直到 CLI `-i` 边界。声明工具无法无损表示时拒绝。首轮不带 rollout；有历史时生成包含 `session_meta` 与受支持 response item 的 rollout，并使用确定性 UUID-like thread ID。`CodexHarness` 不持有会话状态；它在 `cfg.env.owned_paths` 下创建本轮 `CODEX_HOME`，以 stdin 传入 prompt 并以字面量 `-` 结尾，随后删除临时目录；清理失败即失败。
 
-JSONL 只交付已完成且已核验的 reasoning、agent message 和 command execution。成功必须同时具备完整 agent message 与正常 `turn.completed`；取消、坏协议、运行失败和不支持的图片/PDF 分别保持真实终态。Codex 的 `turn.completed.usage` 不用于 `tokenUsage()`，该方法返回 `None`。
+JSONL 只交付已完成且已核验的 reasoning、agent message 和 command execution。成功必须同时具备完整 agent message 与正常 `turn.completed`；取消、坏协议、运行失败和不支持的图片/PDF 分别保持真实终态。`turn.completed.usage` 中观测到的真实 token 总数（优先 `total_tokens`，否则 `input_tokens + output_tokens`，不重复累加 `cached_input_tokens`）写入 `CodexContext.token_usage`，并由 `Harness.__call__` 自动回填到 `AgentResult.token_usage`；缺失时为 `None`。
 
 ### 6.4 跨产品残留不变量
 

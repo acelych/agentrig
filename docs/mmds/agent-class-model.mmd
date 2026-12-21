@@ -482,12 +482,14 @@ classDiagram
     namespace CodexProduct {
         class CodexHarnessFactory {
             +validThreadId(value) bool$
+            +executable(env_vals) Optional~Path~$
         }
         class CodexSerializer {
             -_textMaterial(value, workspace) String
             -_system(persist, workspace) Optional~String~
-            -_content(content, workspace, skills, current=False) Tuple~String,Tuple~File~
-            -_responseItem(turn, workspace, skills, ordinal) Mapping | Tuple~Mapping~
+            -_content(content, workspace, skills, current=False) Tuple~String,Tuple~File~~
+            -_resolveSkills(skills, workspace, names=None) List~Mapping~
+            -_responseItem(turn, workspace, skills, ordinal : int) Mapping | Tuple~Mapping~
             -_threadId(context) String
             -_eventTurn(event) TurnContext
         }
@@ -500,13 +502,17 @@ classDiagram
             +events : List~Mapping~
             +thread_id : Optional~String~
         }
-        class CodexHarness {
+    class CodexHarness {
             -_record(hctx, line)
+            -_tomlInlineTable(values) String
             -_config(hctx, directory)
             -_writeRollout(hctx, run_dir)
+            -_cleanup(run_dir) bool
+            -_run(execution, hctx, emit, run_holder) Status
             -_runRoot() Optional~Path~
         }
     }
+    CodexHarness ..> Json
     namespace Exec {
         class Execution {
             +cfg : AgentConfig

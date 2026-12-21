@@ -39,6 +39,18 @@ class CodexSerializer(HarnessSerializer):
             raise NotImplementedError("Codex cannot use a non-text instruction file")
         return content
 
+    def _resolveSkills(self, skills, workspace, names=None):
+        resolved = super()._resolveSkills(skills, workspace, names)
+        for skill in resolved:
+            if "path" not in skill:
+                continue
+            path = Path(skill.pop("path"))
+            source = path / "SKILL.md" if path.is_dir() else path
+            if not source.is_file():
+                raise ValueError(f"Skill body is missing: {source}")
+            skill["content"] = source.read_text(encoding="utf-8")
+        return resolved
+
     def _system(self, persist, workspace):
         pieces = []
         if persist.system is not None:
@@ -55,13 +67,17 @@ class CodexSerializer(HarnessSerializer):
     def _content(self, content, workspace, skills, *, current=False):
         text = []
         files = []
+        saw_text = False
         for item in (content if isinstance(content, list) else [content]):
             if isinstance(item, str):
                 text.append(item)
+                saw_text = True
             elif isinstance(item, File):
                 data, media = item.read()
                 if media.startswith("image/"):
                     if current:
+                        if saw_text:
+                            raise NotImplementedError("Codex requires images before prompt text")
                         files.append(item)
                     else:
                         text.append(json.dumps({"type": "input_image", "image_url": f"data:{media};base64,{data}"}))
@@ -69,10 +85,12 @@ class CodexSerializer(HarnessSerializer):
                     raise NotImplementedError(Status.UNSUPPORTED_PDF)
                 else:
                     text.append(data)
+                saw_text = True
             elif isinstance(item, set):
                 for skill in self._resolveSkills(skills, workspace, item):
                     body = skill.get("content")
                     text.append(body if body is not None else self._textMaterial(Path(skill["path"]), workspace))
+                    saw_text = True
             else:
                 raise NotImplementedError("Codex cannot represent prompt content")
         return "\n".join(text), tuple(files)
@@ -80,7 +98,6 @@ class CodexSerializer(HarnessSerializer):
     def _responseItem(self, turn, workspace, skills, ordinal):
         stamp = {"timestamp": "1970-01-01T00:00:00Z", "ordinal": ordinal}
         if isinstance(turn, Prompt):
-            text, _ = self._content(turn.content, workspace, skills)
             parts = []
             for item in (turn.content if isinstance(turn.content, list) else [turn.content]):
                 if isinstance(item, str):
@@ -100,26 +117,31 @@ class CodexSerializer(HarnessSerializer):
                 else:
                     raise NotImplementedError("Codex cannot represent prompt content")
             return stamp | {"type": "response_item", "payload": {
-                "type": "message", "role": "user", "content": parts,
+                "type": "message", "id": turn.id, "role": "user", "content": parts,
             }}
         if isinstance(turn, Answer):
             return stamp | {"type": "response_item", "payload": {
-                "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": turn.content}],
+                "type": "message", "id": turn.id, "role": "assistant", "content": [{"type": "output_text", "text": turn.content}],
             }}
         if isinstance(turn, Reasoning):
-            if turn.state is not ReasoningState.FULL or turn.content is None:
-                raise NotImplementedError("Codex cannot replay summarized reasoning")
+            if turn.state not in (ReasoningState.FULL, ReasoningState.SUMMARY) or turn.content is None:
+                raise NotImplementedError("Codex cannot replay reasoning without text")
             return stamp | {"type": "response_item", "payload": {
-                "type": "reasoning", "summary": [{"type": "summary_text", "text": turn.content}],
+                "type": "reasoning", "id": turn.id, "summary": [{"type": "summary_text", "text": turn.content}],
             }}
         if isinstance(turn, BashToolCall):
-            if (turn.status is not Status.SUCCEEDED or turn.error is not None
-                    or turn.input is not None or turn.workdir is not None or turn.stderr):
+            if turn.input is not None or turn.workdir is not None or turn.stderr:
                 raise NotImplementedError("Codex cannot replay this bash call losslessly")
-            call = {"type": "function_call", "call_id": turn.call_id, "name": "exec_command",
+            call = {"type": "function_call", "id": turn.id, "call_id": turn.call_id, "name": "exec_command",
                     "arguments": json.dumps({"cmd": turn.command}, ensure_ascii=False)}
-            output = {"type": "function_call_output", "call_id": turn.call_id,
-                      "output": turn.stdout, "exit_code": turn.exit_code}
+            if turn.status is Status.SUCCEEDED:
+                output = {"type": "function_call_output", "call_id": turn.call_id,
+                          "output": turn.stdout, "exit_code": turn.exit_code}
+            elif turn.status is Status.FAILED:
+                output = {"type": "function_call_output", "call_id": turn.call_id,
+                          "output": turn.stdout, "exit_code": turn.exit_code}
+            else:
+                raise NotImplementedError("Codex cannot replay this bash status losslessly")
             return (stamp | {"type": "response_item", "payload": call},
                     stamp | {"ordinal": ordinal + 1, "type": "response_item", "payload": output})
         if isinstance(turn, CustomToolCall):
@@ -161,7 +183,7 @@ class CodexSerializer(HarnessSerializer):
         )
 
     def _eventTurn(self, event):
-        if not isinstance(event, Mapping) or event.get("status") != "completed":
+        if not isinstance(event, Mapping) or event.get("status") not in {"completed", "failed"}:
             raise ValueError("Codex event is not a completed record")
         kind = event.get("type")
         identifier = event.get("id")
@@ -169,11 +191,13 @@ class CodexSerializer(HarnessSerializer):
             raise ValueError("Codex event has no identity")
         if kind == "reasoning":
             content = event.get("content", event.get("text"))
+            state = ReasoningState.FULL
             if content is None and isinstance(event.get("summary"), list):
                 content = "\n".join(item.get("text", "") for item in event["summary"] if isinstance(item, Mapping))
+                state = ReasoningState.SUMMARY
             if not isinstance(content, str):
                 raise ValueError("Codex reasoning has no text")
-            return Reasoning(ReasoningState.FULL, content, id=identifier)
+            return Reasoning(state, content, id=identifier)
         if kind == "agent_message":
             content = event.get("text")
             if not isinstance(content, str) or not content:
@@ -181,14 +205,15 @@ class CodexSerializer(HarnessSerializer):
             return Answer(content, id=identifier)
         if kind == "command_execution":
             command = event.get("command")
-            output = event.get("aggregated_output")
+            output = event.get("aggregated_output", event.get("output", ""))
             code = event.get("exit_code")
             status = event.get("status")
             if not isinstance(command, str) or not isinstance(output, str) or type(code) is not int or status not in {"completed", "failed"}:
                 raise ValueError("Codex command execution is incomplete")
             return BashToolCall(identifier, Status.SUCCEEDED if status == "completed" and code == 0 else Status.FAILED,
-                                command, output, "", exit_code=code,
-                                error=None if status == "completed" and code == 0 else output)
+                                 command, output, "", exit_code=code,
+                                 error=None if status == "completed" and code == 0
+                                 else output or f"command exited with code {code}")
         if kind == "custom_tool_call":
             name = event.get("name")
             request = event.get("request", event.get("input"))
@@ -202,16 +227,18 @@ class CodexSerializer(HarnessSerializer):
         if not isinstance(hctx, CodexContext):
             raise TypeError("source must be CodexContext")
         turns = []
-        if hctx.system is not None:
-            persist = PersistContext(system=hctx.system)
-            actx.persist.merge(persist)
+        ids = {turn.id for turn in actx.turns}
         for event in hctx.events:
-            if event.get("type") == "turn.completed":
+            if event.get("type") in {"turn.completed", "error", "turn.failed"}:
                 continue
-            turns.append(self._eventTurn(event))
+            turn = self._eventTurn(event)
+            if turn.id in ids:
+                turn.id = uuid5(NAMESPACE_URL, f"agentrig:codex:turn:{len(ids)}:{turn.id}").hex
+            ids.add(turn.id)
+            turns.append(turn)
         if turns:
             actx.turns.extend(turns)
-        return (PersistContext(system=hctx.system) if hctx.system is not None else None), turns or None
+        return None, turns or None
 
     def tokenUsage(self, context, unit: str) -> int | None:
         return None

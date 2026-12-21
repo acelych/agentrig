@@ -1,6 +1,6 @@
 # 五、Harness 扩展契约与内置产品
 
-本节涵盖产品适配层的全部 13 个类，分成三组：
+本节涵盖产品适配层的全部 17 个类，分成三组：
 
 - **通用扩展契约**：`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`（导出于 `agentrig.harness`）
 - **内置 Native 产品**：`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`（位于 `agentrig.harness.native`）
@@ -236,11 +236,11 @@
 
 ## 四、内置 Codex 产品
 
-`Codex` 使用本机 `codex exec` 的 Responses JSONL 接口。它是无状态的：每轮从 `AgentContext` 投影输入，并在 `cfg.env.owned_paths` 内生成临时 `CODEX_HOME`。产品选项只有 `sandbox`（`read-only` 或 `workspace-write`）、可选非空 `profile` 和 `search`；审批策略固定为 `never`，`canExecuteCommands` 只由 `workspace-write` 决定。
+`Codex` 使用本机 `codex exec` 的 Responses JSONL 接口。它是无状态的：每轮从 `AgentContext` 投影输入，并在 `cfg.env.owned_paths` 内生成临时 `CODEX_HOME`。产品选项只有 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`）和 `search`；默认沙箱为 `read-only`，`getHarnessOptions()` 返回 `{"sandbox": "danger-full-access"}`。审批策略固定为 `never`，`canExecuteCommands` 在 `workspace-write` 或 `danger-full-access` 时为真。
 
 ### 15. CodexHarnessFactory、CodexHarness、CodexSerializer 与 CodexContext
 
-- `CodexHarnessFactory` 要求已选供应商和模型，静态接受 `OPENAI` 与 `OPENAI_COMPATIBLE` 并配置 `wire_api = "responses"`。供应商的 `base_url`、`env_key`、`http_headers` 和模型写入临时配置，API key 只通过本次执行环境传入。
+- `CodexHarnessFactory` 要求已选供应商和模型。`setCfgBuilderOptions(builder, default=True)` 只补齐 Codex 的非交互默认选项，不读取或导入本机 Codex 配置；供应商的 `base_url`、`env_key`、`http_headers` 和模型写入临时配置，API key 只通过本次执行环境传入。
 - `CodexSerializer.serialize()` 将系统文本、指令文件和技能材料确定性合并为系统提示，并在运行目录生成 `model_instructions_file`。首轮 `rollout` 为空；历史只投影为能确认无损的 `session_meta`、文本、推理、`function_call`/`function_call_output` 与图片 `input_image` 记录，其他类型直接 `NotImplementedError`。
-- `CodexHarness.run()` 首轮调用 `codex exec --ephemeral --json`；有历史时先写入最小 rollout，再调用 `codex exec resume --ephemeral --json --skip-git-repo-check <thread_id> <prompt>`，stdin 始终关闭。它只接受已完成的 reasoning、agent message 和 command execution 记录；必须有回答及正常 `turn.completed` 才成功。
+- `CodexHarness.run()` 首轮调用 `codex exec --ephemeral --json`；有历史时先写入最小 rollout，再调用 `codex exec resume --ephemeral --json --skip-git-repo-check <thread_id> -`，以 stdin 传入 prompt。它只接受已完成的 reasoning、agent message 和 command execution 记录；必须有回答及正常 `turn.completed` 才成功。
 - `CodexContext` 只保存本轮投影的 `system`、`rollout`、`prompt`、`files`、`workspace`、已核验 `events` 和 `thread_id`。不保存 usage 或跨轮运行状态；`tokenUsage()` 恒返回 `None`。

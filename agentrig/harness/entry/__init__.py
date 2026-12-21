@@ -1,4 +1,4 @@
-"""OpenCode product family."""
+"""Built-in OpenCode and Codex product families."""
 
 from .opencode import OpenCodeContext, OpenCodeHarness, OpenCodeHarnessFactory, OpenCodeSerializer
 from .codex import CodexContext, CodexHarness, CodexHarnessFactory, CodexSerializer

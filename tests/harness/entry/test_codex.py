@@ -11,10 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentrig import File, AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, PersistContext, Prompt, Reasoning, ReasoningState
+from agentrig import Agent, File, AgentContext, Answer, BashToolCall, CliTool, Compaction, CustomToolCall, PersistContext, Prompt, Reasoning, ReasoningState
 from agentrig.harness.entry.codex import CodexContext, CodexHarnessFactory, CodexSerializer
 from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
-from agentrig.utils.configbuilder import AgentConfigBuilder
+from agentrig.utils.configbuilder import AgentConfigBuilder, EnvConfigBuilder
 from agentrig.utils.misc import Status
 from agentrig.exec import Execution
 
@@ -59,18 +59,119 @@ class ResponsesProbeHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
+class ResponsesChainHandler(http.server.BaseHTTPRequestHandler):
+    """A small Responses server that exercises Codex's real tool loop."""
+
+    requests = []
+    command = "printf chain-command; exit 1"
+    answer = "chain answer"
+    force_tool = True
+    workdir = None
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        request = json.loads(self.rfile.read(size))
+        self.__class__.requests.append((self.path, dict(self.headers), request))
+        use_tool = self.__class__.force_tool and len(self.__class__.requests) == 1
+        response_id = f"resp-{len(self.__class__.requests)}"
+        response = {"id": response_id, "object": "response", "status": "in_progress",
+                    "output": [], "parallel_tool_calls": False}
+        events = [{"type": "response.created", "response": response}]
+        if use_tool:
+            arguments_value = {"cmd": self.__class__.command}
+            if self.__class__.workdir is not None:
+                arguments_value["workdir"] = self.__class__.workdir
+            arguments = json.dumps(arguments_value)
+            reasoning = {"id": "reasoning-1", "type": "reasoning", "summary": [], "status": "in_progress"}
+            events.extend([
+                {"type": "response.output_item.added", "output_index": 0, "item": reasoning},
+                {"type": "response.reasoning_summary_part.added", "item_id": "reasoning-1",
+                 "output_index": 0, "summary_index": 0, "part": {"type": "summary_text", "text": ""}},
+                {"type": "response.reasoning_summary_text.delta", "item_id": "reasoning-1",
+                 "output_index": 0, "summary_index": 0, "delta": "chain reasoning"},
+                {"type": "response.reasoning_summary_text.done", "item_id": "reasoning-1",
+                 "output_index": 0, "summary_index": 0, "text": "chain reasoning"},
+                {"type": "response.reasoning_summary_part.done", "item_id": "reasoning-1",
+                 "output_index": 0, "summary_index": 0, "part": {"type": "summary_text", "text": "chain reasoning"}},
+                {"type": "response.output_item.done", "output_index": 0, "item": {
+                    **reasoning, "summary": [{"type": "summary_text", "text": "chain reasoning"}],
+                    "status": "completed",
+                }},
+                {"type": "response.output_item.added", "output_index": 1, "item": {
+                    "id": "call-1", "type": "function_call", "call_id": "call-1",
+                    "name": "exec_command", "arguments": "",
+                }},
+                {"type": "response.function_call_arguments.delta", "item_id": "call-1",
+                 "output_index": 1, "delta": arguments},
+                {"type": "response.function_call_arguments.done", "item_id": "call-1",
+                 "output_index": 1, "arguments": arguments, "name": "exec_command", "call_id": "call-1"},
+                {"type": "response.output_item.done", "output_index": 1, "item": {
+                    "id": "call-1", "type": "function_call", "call_id": "call-1", "name": "exec_command",
+                    "arguments": arguments, "status": "completed",
+                }},
+            ])
+        else:
+            answer_id = f"answer-{len(self.__class__.requests)}"
+            events.extend([
+            {"type": "response.output_item.added", "output_index": 0, "item": {
+                "id": answer_id, "type": "message", "role": "assistant", "content": [], "status": "in_progress",
+            }},
+            {"type": "response.output_text.delta", "item_id": answer_id, "output_index": 0,
+             "content_index": 0, "delta": self.__class__.answer},
+            {"type": "response.output_text.done", "item_id": answer_id, "output_index": 0,
+             "content_index": 0, "text": self.__class__.answer},
+            {"type": "response.output_item.done", "item": {
+                "id": answer_id, "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": self.__class__.answer}],
+                "status": "completed",
+            }}])
+        output = [event["item"] for event in events if event["type"] == "response.output_item.done"]
+        events.append({"type": "response.completed", "response": {
+            "id": response_id, "object": "response", "status": "completed", "output": output,
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }})
+        events.append("[DONE]")
+        body = "".join("data: [DONE]\n\n" if event == "[DONE]" else
+                        f"data: {json.dumps(event)}\n\n" for event in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        return
+
+
+class LoopbackCli(CliTool):
+    name = "loopback_tool"
+    desc = "A loopback tool for Codex E2E."
+
+    def schema(self):
+        return {"type": "object", "properties": {"value": {"type": "string"}},
+                "required": ["value"], "additionalProperties": False}
+
+    def hookReply(self, data):
+        return {"answer": data["value"]}
+
+
 @pytest.mark.unit
 def test_factory_options_and_command_permission(tmp_path, monkeypatch):
+    assert CodexHarnessFactory.getHarnessOptions() == {"sandbox": "danger-full-access"}
     spec, model = provider()
     builder = AgentConfigBuilder().harness.name("codex")
     builder.provider.provider(spec).provider.model(model)
-    monkeypatch.setattr("agentrig.harness.entry.codex.runtime.shutil.which", lambda name, path=None: "/usr/bin/codex")
+    monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: "/usr/bin/codex"))
     CodexHarnessFactory.setCfgBuilderOptions(builder)
     assert builder.harness.options() == {"sandbox": "read-only", "search": False}
     assert not CodexHarnessFactory.canExecuteCommands(builder)
     builder.harness.options({"sandbox": "workspace-write"})
     assert CodexHarnessFactory.canExecuteCommands(builder)
     builder.harness.options({"sandbox": "danger-full-access"})
+    assert CodexHarnessFactory.canExecuteCommands(builder)
+    builder.harness.options({"sandbox": "read-only"})
+    assert not CodexHarnessFactory.canExecuteCommands(builder)
+    builder.harness.options({"sandbox": "invalid"})
     with pytest.raises(ValueError):
         CodexHarnessFactory.canCfgBuilderWorks(builder)
     with pytest.raises(ValueError):
@@ -88,7 +189,7 @@ def test_serializer_projection_and_minimal_rollout(tmp_path):
     image.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\0\xff\0\0")) + chunk(b"IEND", b""))
     serializer = CodexSerializer()
     context = AgentContext(persist=PersistContext(system="base", instructions=["extra"], skills={"one": ("cue", "body")}),
-                           turns=[Prompt(["old", {"one"}]), Answer("done"), Prompt(["next", image])])
+                           turns=[Prompt(["old", {"one"}]), Answer("done"), Prompt([image, "next"])])
     product = serializer.serialize(context, tmp_path)
     assert product.prompt == "next"
     assert product.files == (File(image),)
@@ -154,6 +255,7 @@ def test_real_codex_cli_responses_loopback(tmp_path):
         assert ResponsesProbeHandler.requests and ResponsesProbeHandler.requests[0][0] == "/responses"
         assert ResponsesProbeHandler.requests[0][1]["stream"] is True
     finally:
+        shutil.rmtree(codex_home, ignore_errors=True)
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
@@ -173,8 +275,8 @@ def test_serializer_rejects_unsupported_history_and_pdf(tmp_path):
         serializer.serialize(AgentContext(turns=[Prompt("old"), CustomToolCall("c", Status.SUCCEEDED, "other", "tool", {}, {}), Prompt("next")]), tmp_path)
     with pytest.raises(NotImplementedError):
         serializer.serialize(AgentContext(turns=[Prompt("old"), CustomToolCall("c", Status.SUCCEEDED, "codex", "tool", {}, {}), Prompt("next")]), tmp_path)
-    with pytest.raises(NotImplementedError):
-        serializer.serialize(AgentContext(turns=[Prompt("old"), BashToolCall("c", Status.FAILED, "echo", "", "", exit_code=1, error="failed"), Prompt("next")]), tmp_path)
+    product = serializer.serialize(AgentContext(turns=[Prompt("old"), BashToolCall("c", Status.FAILED, "echo", "", "", exit_code=1, error="failed"), Prompt("next")]), tmp_path)
+    assert product.rollout[2]["payload"]["type"] == "function_call_output"
     with pytest.raises(NotImplementedError):
         old = Prompt("old")
         serializer.serialize(AgentContext(turns=[old, Compaction("summary", old.id), Prompt("next")]), tmp_path)
@@ -227,17 +329,17 @@ def test_image_arguments_precede_prompt_and_stdin_is_closed(tmp_path, monkeypatc
             seen["instruction"] = instruction.read_text(encoding="utf-8")
             callback = kwargs["on_stdout"]
             callback(json.dumps({"type": "thread.started", "thread_id": "01234567-89ab-cdef-0123-456789abcdef"}))
-            callback(json.dumps({"type": "item.completed", "item": {"id": "a", "type": "agent_message", "text": "ok"}}))
+            callback(json.dumps({"type": "item.completed", "item": {"id": "a", "type": "agent_message", "text": "ok", "status": "completed"}}))
             callback(json.dumps({"type": "turn.completed"}))
             return SimpleNamespace(status=Status.SUCCEEDED)
 
-    monkeypatch.setattr("agentrig.harness.entry.codex.runtime.shutil.which", lambda name, path=None: "/usr/bin/codex")
+    monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: "/usr/bin/codex"))
     product = CodexContext("guide", (), "prompt", (File(image),), cfg.env.workspace)
     assert harness.run(Execution(), product, lambda _: None) is Status.SUCCEEDED
     assert seen["argv"].index("-i") < len(seen["argv"]) - 1
     assert seen["argv"][seen["argv"].index("-i") + 1] == str(image.resolve())
-    assert seen["argv"][-1] == "prompt"
-    assert seen["stdin"] == ""
+    assert seen["argv"][-1] == "-"
+    assert seen["stdin"] == "prompt"
     assert seen["instruction"] == "guide\n"
 
 
@@ -245,7 +347,7 @@ def test_image_arguments_precede_prompt_and_stdin_is_closed(tmp_path, monkeypatc
 def test_config_projects_provider_policy_search_headers_and_instruction_file(tmp_path):
     spec, model = provider()
     cfg = config(tmp_path, spec=spec, model=model)
-    cfg.harness.options = {"sandbox": "read-only", "search": True, "profile": "local"}
+    cfg.harness.options = {"sandbox": "read-only", "search": True}
     harness = CodexHarnessFactory.getHarness(cfg)
     run_dir = tmp_path / "run-config"
     run_dir.mkdir()
@@ -257,7 +359,7 @@ def test_config_projects_provider_policy_search_headers_and_instruction_file(tmp
     assert 'web_search = "live"' in config_text
     assert 'base_url = "http://127.0.0.1:1"' in config_text
     assert 'wire_api = "responses"' in config_text
-    assert 'http_headers = {"X-Test": "ok"}' in config_text
+    assert 'http_headers = { "X-Test" = "ok" }' in config_text
     assert "secret" not in config_text
 
 
@@ -271,9 +373,9 @@ def test_jsonl_translation_and_terminal_parsing(tmp_path, monkeypatch):
     lines = [
         {"type": "thread.started", "thread_id": "01234567-89ab-cdef-0123-456789abcdef"},
         {"type": "turn.started"},
-        {"type": "item.completed", "item": {"id": "r", "type": "reasoning", "text": "thinking"}},
+        {"type": "item.completed", "item": {"id": "r", "type": "reasoning", "text": "thinking", "status": "completed"}},
         {"type": "item.completed", "item": {"id": "b", "type": "command_execution", "command": "echo hi", "aggregated_output": "hi\n", "exit_code": 0, "status": "completed"}},
-        {"type": "item.completed", "item": {"id": "a", "type": "agent_message", "text": "answer"}},
+        {"type": "item.completed", "item": {"id": "a", "type": "agent_message", "text": "answer", "status": "completed"}},
         {"type": "turn.completed", "usage": {"input_tokens": 1}},
     ]
 
@@ -286,7 +388,7 @@ def test_jsonl_translation_and_terminal_parsing(tmp_path, monkeypatch):
                 kwargs["on_stdout"](json.dumps(line))
             return SimpleNamespace(status=Status.SUCCEEDED)
 
-    monkeypatch.setattr("agentrig.harness.entry.codex.runtime.shutil.which", lambda name, path=None: "/usr/bin/codex")
+    monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: "/usr/bin/codex"))
     product = CodexContext(None, (), "hello", (), cfg.env.workspace)
     emitted = []
     assert harness.run(Execution(), product, emitted.append) is Status.SUCCEEDED
@@ -296,13 +398,29 @@ def test_jsonl_translation_and_terminal_parsing(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+def test_runtime_fragments_do_not_merge_system_and_failed_command_status_survives(tmp_path):
+    serializer = CodexSerializer()
+    context = AgentContext(persist=PersistContext(system="caller"))
+    fragment = CodexContext("generated", (), "next", (), tmp_path)
+    CodexHarnessFactory.getHarness(config(tmp_path))._record(
+        fragment, json.dumps({"type": "item.failed", "item": {
+            "id": "failed-command", "type": "command_execution", "command": "false",
+            "aggregated_output": "", "exit_code": 3,
+        }}), lambda _: None)
+    assert fragment.events[0]["status"] == "failed"
+    _, turns = serializer.deserialize(context, fragment)
+    assert context.persist.system == "caller"
+    assert turns[0].status is Status.FAILED and turns[0].exit_code == 3
+
+
+@pytest.mark.unit
 def test_malformed_and_cancelled_results_fail_closed(tmp_path, monkeypatch):
     spec, model = provider()
     owned = tmp_path / "owned"
     owned.mkdir()
     cfg = config(tmp_path, owned=owned, spec=spec, model=model)
     harness = CodexHarnessFactory.getHarness(cfg)
-    monkeypatch.setattr("agentrig.harness.entry.codex.runtime.shutil.which", lambda name, path=None: "/usr/bin/codex")
+    monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: "/usr/bin/codex"))
 
     class Execution:
         def cancellationRequested(self):
@@ -321,10 +439,10 @@ def test_fake_model_cli_integration(tmp_path, monkeypatch):
     fake = tmp_path / "codex"
     fake.write_text("#!/bin/sh\n"
                     "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"01234567-89ab-cdef-0123-456789abcdef\"}'\n"
-                    "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"answer\",\"type\":\"agent_message\",\"text\":\"fake answer\"}}'\n"
+                    "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"answer\",\"type\":\"agent_message\",\"text\":\"fake answer\",\"status\":\"completed\"}}'\n"
                     "printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":2}}'\n", encoding="utf-8")
     fake.chmod(0o755)
-    monkeypatch.setattr("agentrig.harness.entry.codex.runtime.shutil.which", lambda name, path=None: str(fake))
+    monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: str(fake)))
     harness = CodexHarnessFactory.getHarness(cfg)
     product = CodexContext(None, (), "hello", (), cfg.env.workspace)
     emitted = []
@@ -332,3 +450,271 @@ def test_fake_model_cli_integration(tmp_path, monkeypatch):
     assert product.thread_id == "01234567-89ab-cdef-0123-456789abcdef"
     assert [event["type"] for event in product.events] == ["agent_message", "turn.completed"]
     assert not list((cfg.env.home_cache / "codex").iterdir())
+
+
+@pytest.mark.integration
+def test_public_agent_codex_loopback_projects_provider_and_persist(tmp_path, monkeypatch):
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is not installed")
+    ResponsesProbeHandler.requests = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesProbeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rig_home = tmp_path / "h"
+        (rig_home / "cache").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", rig_home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", rig_home / "cache")
+        spec, model = provider()
+        spec = ProviderSpec(spec.name, spec.api_format, f"http://127.0.0.1:{server.server_port}", spec.api_key,
+                            spec.models, spec.headers)
+        builder = (AgentConfigBuilder().env.workspace(tmp_path)
+                   .harness.name("codex").harness.options({"sandbox": "read-only", "search": False})
+                   .provider.provider(spec).provider.model(model))
+        context = AgentContext(persist=PersistContext(system="loopback system", instructions=["extra instruction"]))
+        with Agent(builder) as agent:
+            result = agent.run(context, "hello")
+        assert result.status is Status.SUCCEEDED
+        assert any(isinstance(turn, Answer) and turn.content == "loopback answer" for turn in context.turns)
+        assert context.persist.system == "loopback system"
+        assert ResponsesProbeHandler.requests
+        body = ResponsesProbeHandler.requests[0][1]
+        assert body["model"] == model.name
+        assert body.get("reasoning", {}).get("effort") == model.effort
+        assert any("extra instruction" in str(message) for message in body.get("input", []))
+    finally:
+        shutil.rmtree(rig_home, ignore_errors=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _real_responses_agent(tmp_path, server, *, rig_home=None, sandbox="danger-full-access", persist=None, paths=(), clits=()):
+    rig_home = tmp_path / "h" if rig_home is None else Path(rig_home)
+    (rig_home / "cache").mkdir(parents=True, exist_ok=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    spec, model = provider()
+    spec = ProviderSpec(spec.name, spec.api_format, f"http://127.0.0.1:{server.server_port}", spec.api_key,
+                        spec.models, {"X-Loopback": "codex-test"})
+    builder = (AgentConfigBuilder().env.workspace(workspace).env.paths(paths or ((workspace, True),))
+               .harness.name("codex").harness.options({"sandbox": sandbox, "search": False})
+               .provider.provider(spec).provider.model(model))
+    for tool in clits:
+        builder.clits.add(tool)
+    return builder, rig_home, model
+
+
+@pytest.mark.integration
+def test_real_public_agent_codex_full_responses_chain(tmp_path, monkeypatch):
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is not installed")
+    ResponsesChainHandler.requests = []
+    ResponsesChainHandler.force_tool = True
+    ResponsesChainHandler.workdir = str(tmp_path)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesChainHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rig_home = tmp_path / "h"
+        (rig_home / "cache").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", rig_home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", rig_home / "cache")
+        skill = ("skill cue", "skill body")
+        persist = PersistContext(system="caller system", instructions=["caller instruction"],
+                                 skills={"loopback": skill})
+        spec, model = provider()
+        spec = ProviderSpec(spec.name, spec.api_format, f"http://127.0.0.1:{server.server_port}", spec.api_key,
+                            spec.models, {"X-Loopback": "codex-test"})
+        builder = (AgentConfigBuilder().env.workspace(tmp_path).env.paths(((tmp_path, True),))
+                   .harness.name("codex").harness.options({"sandbox": "danger-full-access", "search": False})
+                   .provider.provider(spec).provider.model(model))
+        context = AgentContext(persist=persist)
+        with Agent(builder) as agent:
+            result = agent.run(context, "run the loopback command")
+            assert result.status is Status.SUCCEEDED, (result.status, result.events, ResponsesChainHandler.requests)
+        assert any(isinstance(turn, Reasoning) for turn in context.turns)
+        assert any(isinstance(turn, BashToolCall) and turn.status is Status.FAILED and turn.exit_code == 1
+                   for turn in context.turns), ([turn.toJson() for turn in context.turns if isinstance(turn, BashToolCall)], ResponsesChainHandler.requests)
+        assert any(isinstance(turn, Answer) and turn.content == "chain answer" for turn in context.turns)
+        assert context.persist.system == "caller system"
+        assert len(ResponsesChainHandler.requests) >= 2
+        path, headers, body = ResponsesChainHandler.requests[0]
+        assert path == "/responses"
+        assert body["stream"] is True
+        assert headers["x-loopback"] == "codex-test"
+        assert body["reasoning"]["effort"] == model.effort
+        visible = json.dumps(body.get("input", ""), ensure_ascii=False)
+        assert all(marker in visible for marker in ("caller system", "caller instruction", "skill cue", "skill body"))
+        codex_root = rig_home / "cache" / "codex"
+        assert not codex_root.exists() or not any(codex_root.rglob("sessions/*"))
+        assert not list(codex_root.rglob("rollout-*.jsonl")) if codex_root.exists() else True
+    finally:
+        shutil.rmtree(rig_home, ignore_errors=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.integration
+def test_real_public_agent_codex_two_turn_resume_replays_failed_bash(tmp_path, monkeypatch):
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is not installed")
+    ResponsesChainHandler.requests = []
+    ResponsesChainHandler.force_tool = True
+    ResponsesChainHandler.command = "false"
+    ResponsesChainHandler.workdir = None
+    ResponsesChainHandler.answer = "second answer"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesChainHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rig_home = tmp_path / "rig-home"
+        (rig_home / "cache").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", rig_home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", rig_home / "cache")
+        builder, _, _ = _real_responses_agent(tmp_path, server, rig_home=rig_home, sandbox="danger-full-access")
+        context = AgentContext()
+        with Agent(builder) as agent:
+            first = agent.run(context, "first")
+            second = agent.run(context, "second")
+        assert first.status is Status.SUCCEEDED
+        assert second.status is Status.SUCCEEDED, (second.status, second.events, [turn.toJson() for turn in context.turns], ResponsesChainHandler.requests)
+        assert any(isinstance(turn, BashToolCall) and turn.status is Status.FAILED and turn.exit_code != 0
+                   for turn in first.getTurns())
+        assert any(isinstance(turn, Answer) and turn.content == "second answer" for turn in second.getTurns())
+        assert len(ResponsesChainHandler.requests) >= 3
+        assert "function_call_output" in json.dumps(ResponsesChainHandler.requests[1][2].get("input", ""))
+        assert not list((rig_home / "cache" / "codex").rglob("rollout-*.jsonl"))
+    finally:
+        shutil.rmtree(rig_home, ignore_errors=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.integration
+def test_real_public_agent_codex_fork_uses_second_agent_cache(tmp_path, monkeypatch):
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is not installed")
+    ResponsesChainHandler.requests = []
+    ResponsesChainHandler.force_tool = False
+    ResponsesChainHandler.answer = "fork answer"
+    ResponsesChainHandler.workdir = None
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesChainHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        first_home = tmp_path / "a"
+        second_home = tmp_path / "b"
+        (first_home / "cache").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", first_home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", first_home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", first_home / "cache")
+        builder, _, _ = _real_responses_agent(tmp_path / "first", server, rig_home=first_home)
+        original = AgentContext()
+        with Agent(builder) as first_agent:
+            first = first_agent.run(original, "original")
+            fork = original.fork()
+        (second_home / "cache").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", second_home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", second_home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", second_home / "cache")
+        builder, _, _ = _real_responses_agent(tmp_path / "second", server, rig_home=second_home)
+        with Agent(builder) as second_agent:
+            second = second_agent.run(fork, "forked")
+        assert first.status is Status.SUCCEEDED and second.status is Status.SUCCEEDED
+        assert any(isinstance(turn, Answer) and turn.content == "fork answer" for turn in original.turns)
+        assert any(isinstance(turn, Answer) and turn.content == "fork answer" for turn in fork.turns)
+        assert original.id != fork.id
+        assert len(original.turns) == 2 and len(fork.turns) == 4
+        assert ResponsesChainHandler.requests[0][2].get("input")
+        assert any("forked" in json.dumps(request[2].get("input", "")) for request in ResponsesChainHandler.requests[1:])
+    finally:
+        shutil.rmtree(tmp_path / "a", ignore_errors=True)
+        shutil.rmtree(tmp_path / "b", ignore_errors=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.integration
+def test_real_public_agent_codex_cli_tool_chain(tmp_path, monkeypatch):
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is not installed")
+    ResponsesChainHandler.requests = []
+    ResponsesChainHandler.force_tool = True
+    ResponsesChainHandler.command = "AGENTRIG_TOOL loopback_tool --file request.json"
+    ResponsesChainHandler.workdir = None
+    ResponsesChainHandler.answer = "tool answer"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesChainHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request_file = tmp_path / "workspace" / "request.json"
+    try:
+        monkeypatch.setattr("agentrig.utils.configbuilder.secrets.token_hex", lambda _: "x")
+        rig_home = tmp_path / "h"
+        (rig_home / "cache").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", rig_home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", rig_home / "cache")
+        builder, _, _ = _real_responses_agent(tmp_path, server, rig_home=rig_home,
+                                              sandbox="danger-full-access", clits=(LoopbackCli,))
+        request_file.write_text('{"value":"from-codex"}\n', encoding="utf-8")
+        assert request_file.is_file()
+        with Agent(builder) as agent:
+            result = agent.run(AgentContext(), "use the loopback tool")
+            record = LoopbackCli.fetch(result)
+        assert result.status is Status.SUCCEEDED, (result.status, result.events, record.errors, ResponsesChainHandler.requests)
+        assert record.status is Status.SUCCEEDED
+        assert record.answers == [{"value": "from-codex"}]
+        assert not (tmp_path / "workspace" / ".agentrig-codex-tool").exists()
+        assert any(isinstance(turn, Answer) and turn.content == "tool answer" for turn in result.getTurns())
+    finally:
+        request_file.unlink(missing_ok=True)
+        shutil.rmtree(rig_home, ignore_errors=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.integration
+def test_real_public_agent_codex_bwrap_sandbox_loopback(tmp_path, monkeypatch):
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is not installed")
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap is not installed")
+    if subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "true"],
+                      capture_output=True, timeout=5).returncode != 0:
+        pytest.skip("bwrap user namespace is unavailable")
+    ResponsesChainHandler.requests = []
+    ResponsesChainHandler.force_tool = True
+    ResponsesChainHandler.command = "printf sandbox-command; exit 1"
+    ResponsesChainHandler.workdir = str(tmp_path / "workspace")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesChainHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        rig_home = tmp_path / "h"
+        (rig_home / "cache").mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME", rig_home)
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
+        monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", rig_home / "cache")
+        builder, _, _ = _real_responses_agent(
+            tmp_path, server, rig_home=rig_home, sandbox="danger-full-access",
+            paths=((tmp_path / "workspace", True), (Path("/bin"), False), (Path("/usr/bin"), False)),
+        )
+        builder.env.mode("sandbox").env.env_vals({"PATH": os.environ["PATH"]})
+        with Agent(builder) as agent:
+            result = agent.run(AgentContext(), "sandbox command")
+        assert result.status is Status.SUCCEEDED
+        assert any(isinstance(turn, BashToolCall) and turn.status is Status.FAILED and turn.exit_code == 1
+                   for turn in result.getTurns())
+    finally:
+        shutil.rmtree(rig_home, ignore_errors=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

@@ -1,0 +1,304 @@
+"""Codex CLI execution and product construction."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+from uuid import uuid4
+
+from ...base import Harness, HarnessFactory
+from ....utils.misc import Json, Status
+from .serializer import CodexContext, CodexSerializer
+
+
+class CodexHarness(Harness):
+    """Run one ephemeral Codex process; all replay state is supplied by the context."""
+
+    def _record(self, hctx, line, emit):
+        if not line.strip():
+            return
+        value = Json.loads(line)
+        if not isinstance(value, Mapping):
+            raise ValueError("Codex JSONL record must be an object")
+        kind = value.get("type")
+        if kind == "thread.started":
+            thread_id = value.get("thread_id")
+            if not isinstance(thread_id, str) or not CodexHarnessFactory.validThreadId(thread_id):
+                raise ValueError("Codex returned an invalid thread id")
+            hctx.thread_id = thread_id
+            return
+        if kind in {"item.completed", "item.failed"}:
+            item = value.get("item")
+            if not isinstance(item, Mapping):
+                raise ValueError("Codex completed item is malformed")
+            item_type = item.get("type")
+            if item_type in {"reasoning", "agent_message", "command_execution"}:
+                status = item.get("status")
+                if status is None and kind == "item.failed":
+                    status = "failed"
+                if status not in {None, "completed", "failed"}:
+                    raise ValueError("Codex completed item has an invalid status")
+                event = dict(item)
+                if "status" not in event:
+                    event["status"] = status or "completed"
+                hctx.events.append(event)
+                emit(CodexContext(None, (), hctx.prompt, (), hctx.workspace, events=[event]))
+            elif item_type == "error":
+                if item.get("severity") == "error":
+                    hctx.events.append({"type": "error", "message": item.get("message", "")})
+            else:
+                raise ValueError("Unsupported completed Codex item")
+            return
+        if kind == "turn.completed":
+            hctx.events.append({"type": "turn.completed", "status": "completed", "usage": value.get("usage")})
+            return
+        if kind in {"error", "turn.failed"}:
+            hctx.events.append({"type": kind, "message": value.get("message", value.get("error", ""))})
+            return
+        if kind in {"turn.started", "item.started"}:
+            return
+        raise ValueError("Unknown Codex JSONL record")
+
+    def _tomlInlineTable(self, values):
+        return "{ " + ", ".join(
+            f"{json.dumps(str(key), ensure_ascii=False)} = {json.dumps(str(value), ensure_ascii=False)}"
+            for key, value in values.items()
+        ) + " }"
+
+    def _config(self, hctx, directory):
+        model = self.cfg.provider.model
+        spec = self.cfg.provider.spec
+        if model is None or spec is None:
+            raise ValueError("Codex requires a provider and model")
+        sandbox_mode = self.cfg.harness.options["sandbox"]
+        if self.cfg.env.mode == "sandbox" and sandbox_mode == "workspace-write":
+            sandbox_mode = "danger-full-access"
+        lines = [
+            f'model = {json.dumps(model.name)}',
+            f'model_provider = {json.dumps(spec.name)}',
+            'approval_policy = "never"',
+            f'sandbox_mode = {json.dumps(sandbox_mode)}',
+        ]
+        if model.effort:
+            lines.append(f'model_reasoning_effort = {json.dumps(model.effort)}')
+        if self.cfg.harness.options.get("search"):
+            lines.append('web_search = "live"')
+        if hctx.system is not None:
+            lines.append(f'model_instructions_file = {json.dumps(str(directory / "model-instructions.md"), ensure_ascii=False)}')
+        provider_name = json.dumps(spec.name, ensure_ascii=False)
+        header_env = {}
+        env_headers = {}
+        for index, (key, value) in enumerate(spec.headers.items()):
+            env_name = f"AGENTRIG_CODEX_HEADER_{index}"
+            env_headers[key] = env_name
+            header_env[env_name] = value
+        (directory / "config.toml").write_text(
+            "\n".join(lines) + "\n[model_providers." + provider_name + "]\n"
+            f'name = {json.dumps(spec.name)}\nbase_url = {json.dumps(spec.gateway)}\n'
+            'wire_api = "responses"\nenv_key = "AGENTRIG_CODEX_API_KEY"\n'
+            + f'env_http_headers = {self._tomlInlineTable(env_headers)}\n',
+            encoding="utf-8",
+        )
+        return header_env, sandbox_mode
+
+    def run(self, execution, hctx: CodexContext, emit) -> Status:
+        run_holder = []
+        try:
+            status = self._run(execution, hctx, emit, run_holder)
+        except BaseException:
+            if run_holder:
+                self._cleanup(run_holder[0])
+            raise
+        if run_holder and not all(self._cleanup(path) for path in reversed(run_holder)):
+            return Status.FAILED
+        return status
+
+    def _run(self, execution, hctx: CodexContext, emit, run_holder) -> Status:
+        environment = dict(os.environ) if self.cfg.env.mode == "host" else {}
+        environment.update(self.cfg.env.getEnv())
+        executable = CodexHarnessFactory.executable(environment)
+        if executable is None:
+            return Status.FAILED
+        root = self._runRoot()
+        if root is None:
+            return Status.FAILED
+        run_dir = None
+        try:
+            run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
+            run_holder.append(run_dir)
+            if run_dir.is_symlink() or not run_dir.is_dir():
+                return Status.FAILED
+            header_env, sandbox_mode = self._config(hctx, run_dir)
+            if hctx.system is not None:
+                instruction_file = run_dir / "model-instructions.md"
+                instruction_file.write_text(hctx.system, encoding="utf-8")
+                with instruction_file.open("a", encoding="utf-8") as stream:
+                    stream.write("\n")
+            env = dict(environment)
+            env.update({"CODEX_HOME": str(run_dir), "AGENTRIG_CODEX_API_KEY": self.cfg.provider.spec.api_key, **header_env})
+            temp_dir = run_dir / "tmp"
+            temp_dir.mkdir(mode=0o700)
+            env["TMPDIR"] = str(temp_dir)
+            if hctx.thread_id is None:
+                command = [str(executable), "exec", "--ephemeral", "--json", "--skip-git-repo-check",
+                           "--sandbox", sandbox_mode]
+            else:
+                self._writeRollout(hctx, run_dir)
+                command = [str(executable), "exec", "resume", "--ephemeral", "--json", "--skip-git-repo-check",
+                           ]
+            for file in hctx.files:
+                command.extend(["-i", str(file.path)])
+            if hctx.thread_id is None:
+                extra_dirs = []
+                if self.cfg.clits is not None and self.cfg.clits.socket_dir is not None:
+                    extra_dirs.append(self.cfg.clits.socket_dir)
+                for path, writable in self.cfg.env.paths:
+                    if writable:
+                        extra_dirs.append(path)
+                seen = set()
+                for path in extra_dirs:
+                    value = str(path)
+                    if value not in seen:
+                        command.extend(["--add-dir", value])
+                        seen.add(value)
+            if hctx.thread_id is not None:
+                command.append(hctx.thread_id)
+            command.append("-")
+            run = execution.execute(command, stdin=hctx.prompt, env=env,
+                                    on_stdout=lambda line: self._record(hctx, line, emit))
+            if run.status is Status.CANCELLED or execution.cancellationRequested():
+                return Status.CANCELLED
+            if run.status is not Status.SUCCEEDED:
+                return run.status
+            if any(event.get("type") in {"error", "turn.failed"} for event in hctx.events):
+                return Status.FAILED
+            completed = [event for event in hctx.events if event.get("type") == "turn.completed"]
+            answers = [event for event in hctx.events if event.get("type") == "agent_message"]
+            if len(completed) != 1 or not answers:
+                return Status.FAILED
+            return Status.SUCCEEDED
+        except NotImplementedError as error:
+            return error.args[0] if error.args and isinstance(error.args[0], Status) else Status.UNSUPPORTED
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            return Status.FAILED
+
+    def _cleanup(self, run_dir):
+        try:
+            shutil.rmtree(run_dir)
+        except OSError:
+            return False
+        return True
+
+    def _runRoot(self):
+        if self.cfg.env.owned_paths:
+            root = self.cfg.env.owned_paths[0]
+            if root.is_symlink() or not root.is_dir():
+                return None
+            return root
+        parent = self.cfg.env.home_cache
+        root = parent / "codex"
+        if parent.is_symlink() or not parent.is_dir():
+            return None
+        if root.exists() or root.is_symlink():
+            return None if root.is_symlink() or not root.is_dir() else root
+        try:
+            root.mkdir(mode=0o700)
+        except OSError:
+            return None
+        return root
+
+    def _writeRollout(self, hctx, run_dir):
+        if not hctx.thread_id or not CodexHarnessFactory.validThreadId(hctx.thread_id):
+            raise ValueError("Invalid Codex thread id")
+        target = run_dir / "sessions" / "2026" / "01" / "01"
+        target.mkdir(parents=True)
+        path = target / f"rollout-2026-01-01T00-00-00-{hctx.thread_id}.jsonl"
+        meta = {"id": hctx.thread_id, "session_id": hctx.thread_id, "timestamp": "2026-01-01T00:00:00Z",
+                "cwd": str(hctx.workspace), "originator": "agentrig", "cli_version": "0.179.0",
+                "source": "cli", "model_provider": self.cfg.provider.spec.name}
+        records = [{"timestamp": "2026-01-01T00:00:00Z", "ordinal": 0,
+                    "type": "session_meta", "payload": meta}, *hctx.rollout]
+        if any(not isinstance(record, Mapping) or record.get("ordinal") != ordinal
+               for ordinal, record in enumerate(records)):
+            raise ValueError("Codex rollout ordinals must strictly increase from zero")
+        path.write_text("\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n", encoding="utf-8")
+
+
+class CodexHarnessFactory(HarnessFactory):
+    """Create Codex with only orthogonal non-interactive options."""
+
+    name = "codex"
+
+    @staticmethod
+    def validThreadId(value):
+        if not isinstance(value, str):
+            return False
+        try:
+            parts = value.split("-")
+            return len(parts) == 5 and all(parts) and all(int(part, 16) >= 0 for part in parts)
+        except ValueError:
+            return False
+
+    @classmethod
+    def setCfgBuilderOptions(cls, cfg_builder, default=False):
+        current = dict(cfg_builder.harness.options())
+        current.setdefault("sandbox", "read-only")
+        current.setdefault("search", False)
+        cfg_builder.harness.options(current)
+
+    @classmethod
+    def canCfgBuilderWorks(cls, builder):
+        options = builder.harness.options()
+        if set(options) - {"sandbox", "search"}:
+            raise ValueError("Codex configuration has invalid harness.options")
+        if options.get("sandbox", "read-only") not in {"read-only", "workspace-write", "danger-full-access"}:
+            raise ValueError("Codex configuration has invalid sandbox")
+        if type(options.get("search", False)) is not bool:
+            raise ValueError("Codex configuration has invalid search")
+        spec, model = builder.provider.provider(), builder.provider.model()
+        if spec is None or model is None:
+            raise ValueError("Codex configuration requires provider and model")
+        if spec.name != model.provider or spec.api_format != model.api_format:
+            raise ValueError("Codex provider and model do not match")
+        if model.effort is not None and (not isinstance(model.effort, str) or not model.effort.strip()):
+            raise ValueError("Codex configuration has invalid model.effort")
+        environment = dict(os.environ) if builder.env.mode() == "host" else {}
+        environment.update(builder.env.env_vals())
+        if cls.executable(environment) is None:
+            raise ValueError("Codex executable is unavailable")
+
+    @classmethod
+    def getHarnessOptions(cls):
+        return {"sandbox": "danger-full-access"}
+
+    @classmethod
+    def canExecuteCommands(cls, builder):
+        return builder.harness.options().get("sandbox", "read-only") in {"workspace-write", "danger-full-access"}
+
+    @classmethod
+    def getRequiredPaths(cls, env_vals, home_cache):
+        executable = cls.executable(env_vals)
+        if executable is None:
+            raise FileNotFoundError("Codex executable is unavailable")
+        return tuple((path, False) for path in cls.getPosixRuntimePaths(Path(executable)))
+
+    @staticmethod
+    def executable(env_vals):
+        found = shutil.which("codex", path=env_vals.get("PATH"))
+        if found is None:
+            return None
+        path = Path(found)
+        return path if path.is_file() and os.access(path, os.X_OK) else None
+
+    @classmethod
+    def getOwnedPaths(cls, env_vals, home_cache):
+        root = Path(home_cache).absolute() / "codex"
+        return (root / f"agent-{uuid4().hex}",)
+
+    @classmethod
+    def getHarness(cls, config):
+        return CodexHarness(config, CodexSerializer())

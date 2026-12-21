@@ -34,7 +34,7 @@ flowchart LR
 
 `AgentConfig` 是运行期唯一的**配置与运行时场地服务提供方**，只承担“配置”职能：四个子配置（`EnvConfig`、`HarnessConfig`、`ProviderConfig`、`CliToolConfig`）在 `AgentConfigBuilder.build()` 事务中收口完成路径长度计算、客户端环境注入、沙箱白名单合并、专属缓存目录与工作区物化及静态兼容性校验并冻结。`Harness`、`Execution`、`CliTool` 三者本体同构，均单向消费 `cfg` 提供的配置与场地服务，避免 `Config ↔ 活执行组件` 循环引用；`Harness` 独占序列化器副本。`AgentContext` 复制传入的常驻背景，`PersistContext` 在构造和合并时复制工具声明。`AgentContext` 接管交互记录，`AgentEvent` 和 `AgentResult.getTurns()` 引用原记录。`fork()` 为新会话深拷贝历史。
 
-因运行时配置准备已下沉至 `AgentConfig` 体系内部，`Agent` 在构造、独占持有并跨轮调度 `_harness`、`exe`、`_cli_tools` 三套活体执行设施的同时，保持纯粹轻量的调度 Facade。`Agent(builder)` 只接收 `AgentConfigBuilder`：构造时通过 `self.cfg = builder.build()` 一步取得运行配置（含由 `CliToolConfigBuilder.build()` 独占创建的 `0700` Socket 目录），拉起配套 `Harness`、常驻 `exe` 及本 Agent 独占的工具实例。构造失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，先停止工具服务，再依次关闭 Harness、Execution 与 `cfg`（由 `cfg.close()` 先经 `clits.close()` 以 `rmdir` 回收空 Socket 目录、非空保留重试，再经 `env.close()` 回收环境资源），完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。单独调用 `builder.build()` 的调用方同样拥有返回的 `AgentConfig` 并须调用 `close()` 回收 Socket 目录与临时工作区。用户的工作区、上下文、工具的外部业务依赖和已交付记录不随 Agent 消亡。`copyWorkspace(destination)` 只导出自有工作区，拒绝相互包含的目录。
+因运行时配置准备已下沉至 `AgentConfig` 体系内部，`Agent` 在构造、独占持有并跨轮调度 `harness`、`exe`、`clits` 三套活体执行设施的同时，保持纯粹轻量的调度 Facade。`Agent(builder)` 只接收 `AgentConfigBuilder`：构造时通过 `self.cfg = builder.build()` 一步取得运行配置（含由 `CliToolConfigBuilder.build()` 独占创建的 `0700` Socket 目录），拉起配套 `Harness`、常驻 `exe` 及本 Agent 独占的工具实例。构造失败按依赖顺序回滚。支持 `with`；`close()` 在运行中拒绝，先停止工具服务，再依次关闭 Harness、Execution 与 `cfg`（由 `cfg.close()` 先经 `clits.close()` 以 `rmdir` 回收空 Socket 目录、非空保留重试，再经 `env.close()` 回收环境资源），完成后幂等，失败保留可重试句柄，关闭过程中不可开始新工作。单独调用 `builder.build()` 的调用方同样拥有返回的 `AgentConfig` 并须调用 `close()` 回收 Socket 目录与临时工作区。用户的工作区、上下文、工具的外部业务依赖和已交付记录不随 Agent 消亡。调用方通过 `agent.cfg.env.copyWorkspace(destination)` 导出自有工作区，拒绝相互包含的目录。
 
 `AgentContext()` 由调用方创建。对话和工作环境独立：同一 Agent 可用新上下文开始另一会话，复用上下文可延续历史。Harness 基类把新增记录直接合入原会话。需要保留起点时，调用方在运行前用 `ctx.fork()` 分支或 `ctx.save()` 保存。
 
@@ -113,7 +113,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 `Agent.arun` 独占 Agent 和原会话，校验上下文、Prompt 与 ID。受理前拒绝不写历史；受理后暂存本轮 `Prompt`，供投影和压缩引用。此时 `result.getTurns()` 为空。
 
-工作线程调用 `self._harness(self.exe, context, result)`。基类 `Harness.__call__(execution, actx, result)` 检查参数和设施状态，独占设施，通过 `serialize` 得到产品输入，再调用同一实例的 `run(execution, hctx, emit) -> Status`。产品装配默认指导、工具和技能，驱动原生协议。**运行中用 `emit` 报告新内容，返回时用 `Status` 说明主会话如何结束。**
+工作线程调用 `self.harness(self.exe, context, result)`。基类 `Harness.__call__(execution, actx, result)` 检查参数和设施状态，独占设施，通过 `serialize` 得到产品输入，再调用同一实例的 `run(execution, hctx, emit) -> Status`。产品装配默认指导、工具和技能，驱动原生协议。**运行中用 `emit` 报告新内容，返回时用 `Status` 说明主会话如何结束。**
 
 `emit(fragment, *, session_id=None)` 是基类为本次调用提供的同步回调，只在 `run` 期间按顺序使用。`fragment` 必须是原生 `HarnessContext` 片段。只提交新增内容，不重复提交已导入的历史或本轮输入。
 
@@ -136,7 +136,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **校验边界。** Agent 在运行入口检查调用方的上下文。直接使用 Serializer 时由调用方保证已有上下文合法，需要时可显式调用 `ctx.validate()`。Serializer 负责产品表达能力、新片段自身及其与目标的衔接，不重复校验旧历史。导入时核对片段携带的 ID 是否冲突、消息顺序和压缩引用是否有效。Native 的普通模型回执不携带公共 turn ID，按新增记录生成身份，无需为每条回执重建历史 ID 集合。
 
-`tokenUsage` 使用相同的输入投影，不追加记录。合法输入无法投影到该产品或无法准确计量时返回 `None`；输入本身非法仍报错。
+调用方通过 `agent.harness.tokenUsage(context, unit)` 使用相同的输入投影，不追加记录。合法输入无法投影到该产品或无法准确计量时返回 `None`；输入本身非法仍报错。该方法独占 Harness 与 AgentContext 的锁，不能在运行、关闭或并发使用上下文时调用，也不注入 CLI 工具技能。
 
 ### 3.2.1 静态配置管理和模型取得
 
@@ -166,7 +166,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **连接按 Agent 隔离。** `CliToolConfigBuilder.build()` 为配有工具的构建在 `HOME_CACHE/clits/` 下独占创建 `0700` 短目录并写入本实例的 `AGENTRIG_TOOL_SOCKET_DIR`，完整路径超过平台限制时在构建期明确报错，沙箱只为本实例开放该子目录的写权限。客户端定位 `<工具名>.sock`；`CliToolConfig.close()`（经 `AgentConfig.close()` 委托）在停止工具服务后以 `rmdir` 回收该空目录（非空保留重试）。Socket 目录不进入 `EnvConfig.owned_paths`，`Agent` 不直接创建或删除该目录。
 
-**临时技能只服务于本次投影。** Agent 在独占上下文时为执行与计量提供相同的 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记这一项，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
+**临时技能只服务于本次执行投影。** Agent 在独占上下文时为执行提供 `agentrig-cli-tools` 技能。计量由 `agent.harness.tokenUsage(context, unit)` 直接投影调用方提供的上下文，不注入 CLI 工具技能。同名冲突在受理前拒绝。只临时登记执行所需技能，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
 
 **记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
 
@@ -213,3 +213,15 @@ NDJSON 是观测证据，不足以区分摘要与回答。核验 export 的会�
 ### 6.2 Native
 
 通过 `Execution` 运行独立 `python -I` 传输进程，凭据和附加头走 stdin。使用 OpenAI-compatible 非流式请求，逐次处理响应、工具请求和反馈；只运行明确授权的 `run_command`。支持推理字段差异，协议错误、截断与明确拒答不算成功。最后必须有有效回答。不能重放的压缩、工具或产品声明明确拒绝。
+
+### 6.3 Codex
+
+Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`，默认前者）和 `search` 布尔值；批准策略始终为 `never`。`canExecuteCommands` 在 `workspace-write` 或 `danger-full-access` 时为真。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。API 密钥与自定义请求头均经单次命令环境变量透传（`env_key` / `env_http_headers`），不以明文落盘。当运行环境为 `sandbox` 模式时，外层 `bwrap` 已提供原路径白名单隔离，内层 `workspace-write` 自动映射为 `danger-full-access` 以避免嵌套沙箱冲突。
+
+每轮由 `CodexSerializer` 从 `AgentContext` 重新生成最小产品私有输入：系统提示、指令文件和 `_resolveSkills()` 材料合并到临时 `model_instructions_file`，当前轮的 `File` 保持为对象直到 CLI `-i` 边界。声明工具无法无损表示时拒绝。首轮不带 rollout；有历史时生成包含 `session_meta` 与受支持 response item 的 rollout，并使用确定性 UUID-like thread ID。`CodexHarness` 不持有会话状态；它在 `cfg.env.owned_paths` 下创建本轮 `CODEX_HOME`，以 stdin 传入 prompt 并以字面量 `-` 结尾，随后删除临时目录；清理失败即失败。
+
+JSONL 只交付已完成且已核验的 reasoning、agent message 和 command execution。成功必须同时具备完整 agent message 与正常 `turn.completed`；取消、坏协议、运行失败和不支持的图片/PDF 分别保持真实终态。Codex 的 `turn.completed.usage` 不用于 `tokenUsage()`，该方法返回 `None`。
+
+### 6.4 跨产品残留不变量
+
+一次 Harness 运行及其清理完成后，产品只能留下调用方持有的 `AgentContext`。产品拥有的 session database、rollout、state sqlite 和其他临时文件都必须位于本轮运行目录，并在清理时删除；清理失败使本轮失败，同时保留已经发出的上下文前缀。host 模式可以读取调用方已有的配置和认证材料，但不得把它们作为产品状态或临时文件的写入目的地。

@@ -249,7 +249,7 @@ AgentRig 不内置多 Agent 编排引擎。消息总线、任务状态机与路�
 
 ### 并发使用时的四条边界
 
-- **单个 `Agent` 实例严格串行**：运行中再次调用 `run`、`arun`、`tokenUsage()`、`copyWorkspace()` 或 `close()` 都会立即抛出 `RuntimeError`。需要并行跑多个任务时，必须创建多个独立的 `Agent` 实例。
+- **单个 `Agent` 实例严格串行**：运行中再次调用 `run`、`arun` 或 `close()` 都会立即抛出 `RuntimeError`。工作区复制由 `agent.cfg.env.copyWorkspace()` 管理；需要并行跑多个任务时，必须创建多个独立的 `Agent` 实例。
 - **同一个 `AgentContext` 不可并发运行**：`AgentContext` 公开了实例锁 `ctx.lock`（`threading.Lock`）。如果两个并发 `Agent` 同时传入同一个 `ctx`，后发起者会立刻抛出 `RuntimeError`。外部读写、保存同一个实例时也应协调占用。
 - **多个 `Agent` 指向同一显式工作区时无文件锁保护**：如果多个写手同时修改同一个宿主机目录，彼此会产生文件或 Git 竞争。并发场景下，只读角色建议使用临时工作区配合沙箱只读白名单 `env.paths([(repo, False)])`，多写手建议分配独立目录或各自的 `git worktree`。
 - **数据根目录常量只在启动期设置**：`EnvConfigBuilder.home()` 修改的是进程级类常量，应在程序初始化时设置一次，不要在多线程并发构建期间动态切换。

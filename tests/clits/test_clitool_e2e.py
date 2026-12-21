@@ -98,7 +98,7 @@ class BookingModel:
         return {"role": "assistant", "content": "Done"}
 
 
-def test_native_cli_tools_recover_from_rejection_and_isolate_run_results(tmp_path, cli_home):
+def test_native_tools_recover_from_rejection_and_isolate_run_results(tmp_path, cli_home):
     model = BookingModel()
     model_errors = []
     requests = []

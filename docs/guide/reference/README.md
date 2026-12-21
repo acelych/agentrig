@@ -33,7 +33,7 @@
 | 二、配置值与模型规格 | [02-config-values.md](./02-config-values.md) | `AgentConfig`、`EnvConfig`、`HarnessConfig`、`CliToolConfig`、`ProviderConfig`、`ProviderSpec`、`ModelSpec`、`ApiFormat` | 8 |
 | 三、运行时、执行设施与 CLI 工具 | [03-runtime.md](./03-runtime.md) | `Agent`、`AgentResult`、`AgentEvent`、`Status`、`Execution`、`ExecutionResult`、`CliTool`、`CliToolResult` | 8 |
 | 四、上下文与轮次模型 | [04-context-turns.md](./04-context-turns.md) | `AgentContext`、`PersistContext`、`ToolDesc`、`CustomToolDesc`、`TurnContext`、`Prompt`、`File`、`FileType`、`Reasoning`、`ReasoningState`、`Answer`、`Compaction`、`ToolCall`、`ReadToolCall`、`WriteToolCall`、`EditToolCall`、`GrepToolCall`、`GlobToolCall`、`WebFetchToolCall`、`SubagentToolCall`、`BashToolCall`、`SkillToolCall`、`CustomToolCall` | 23 |
-| 五、Harness 扩展契约与内置产品 | [05-harness-contracts.md](./05-harness-contracts.md) | `HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`、`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`、`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext` | 13 |
+| 五、Harness 扩展契约与内置产品 | [05-harness-contracts.md](./05-harness-contracts.md) | `HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`、`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`、`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext`、`CodexHarnessFactory`、`CodexHarness`、`CodexSerializer`、`CodexContext` | 17 |
 
 索引对应[类模型](../../mmds/agent-class-model.mmd)，类型及成员由 `tests/test_class_model_parity.py` 双向核对。
 

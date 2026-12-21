@@ -48,7 +48,7 @@ with Agent(builder) as agent:
     plan = agent.cfg.env.workspace / "plan.md"
     if plan.is_symlink() or not plan.is_file() or not plan.stat().st_size:
         raise ValueError("会话完成，但没有交付非空的 plan.md 文件")
-    exported = agent.copyWorkspace(Path("./out/refactor-plan"))
+    exported = agent.cfg.env.copyWorkspace(Path("./out/refactor-plan"))
 ```
 
 这里做了两次检查：`result.status` 告诉你会话是否正常完成，第二次检查确认交付的是非空的普通文件。`copyWorkspace` 会复制整个临时工作区，因此要在退出 `with` 前调用。目标与工作区重合或互相包含时会报错；显式工作区则会告警并返回 `None`。

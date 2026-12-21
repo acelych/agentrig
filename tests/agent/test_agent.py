@@ -192,9 +192,9 @@ def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkey
             with pytest.raises(RuntimeError):
                 first.arun(AgentContext(), "same agent")
             with pytest.raises(RuntimeError):
-                first.tokenUsage(AgentContext())
+                first.harness.tokenUsage(AgentContext())
             with pytest.raises(RuntimeError):
-                second.tokenUsage(context)
+                second.harness.tokenUsage(context)
             with pytest.raises(RuntimeError):
                 context.fork()
             with pytest.raises(RuntimeError):
@@ -309,7 +309,7 @@ def test_projection_failure_leaves_history_reusable(agent, monkeypatch, error, e
     with monkeypatch.context() as fault:
         fault.setattr(Serializer, "serialize", fail)
         if isinstance(error, NotImplementedError):
-            assert agent.tokenUsage(context) is None
+            assert agent.harness.tokenUsage(context) is None
         result = agent.run(context, prompt)
     assert result.status is expected
     assert result.events[-1].status is expected and result.getTurns() == []
@@ -326,7 +326,7 @@ def test_product_modal_terminal_passes_through_harness_to_agent(agent, monkeypat
     result = agent.arun(context, "input").join()
     assert result.status is status and result.status.base() is Status.UNSUPPORTED
     assert result.events[-1].status is status and context.turns == []
-    assert agent._harness.state is HarnessState.READY
+    assert agent.harness.state is HarnessState.READY
 
 
 @pytest.mark.parametrize("with_child", [False, True], ids=["no-output", "child-only"])
@@ -410,31 +410,6 @@ def cli_builder(builder):
     return builder.clits.add(Report)
 
 
-@pytest.mark.parametrize("invalid", ["history", "persist", "skills"])
-def test_cli_token_usage_rejects_invalid_context_without_leaking_skill(cli_builder, invalid):
-    prompt = Prompt("old")
-    summary = Compaction("summary", prompt.id)
-    context = AgentContext(turns=[prompt, summary])
-    context.persist.skills["local"] = ("local entry", "body")
-    before = context.toJson()
-    target, field, bad_value = {
-        "history": (summary, "replaces_through", "missing-turn"),
-        "persist": (context, "persist", None),
-        "skills": (context.persist, "skills", None),
-    }[invalid]
-    valid_value = getattr(target, field)
-    setattr(target, field, bad_value)
-
-    with Agent(cli_builder) as instance:
-        with pytest.raises(ValueError):
-            instance.tokenUsage(context)
-        assert getattr(target, field) == bad_value
-        setattr(target, field, valid_value)
-        assert context.toJson() == before
-        assert instance.tokenUsage(context) == 7
-        assert context.toJson() == before
-
-
 def test_cli_reader_can_subscribe_before_tool_registration(cli_builder, monkeypatch):
     starting, allow_start = Event(), Event()
     running, finish = Event(), Event()
@@ -491,7 +466,7 @@ def test_cli_reader_can_subscribe_before_tool_registration(cli_builder, monkeypa
         assert result.status is Status.FAILED
 
 
-@pytest.mark.parametrize("entry", ["run", "arun", "tokenUsage"], ids=["projection-failure", "cancel", "usage-failure"])
+@pytest.mark.parametrize("entry", ["run", "arun"], ids=["projection-failure", "cancel"])
 def test_cli_skill_conflict_and_cleanup_after_aborted_round(cli_builder, monkeypatch, entry):
     skill_name = "agentrig-cli-tools"
     context = AgentContext(turns=[Prompt("old")])
@@ -515,7 +490,7 @@ def test_cli_skill_conflict_and_cleanup_after_aborted_round(cli_builder, monkeyp
 
     with Agent(cli_builder) as instance:
         operation = getattr(instance, entry)
-        args = (context,) if entry == "tokenUsage" else (context, prompt)
+        args = (context, prompt)
         with monkeypatch.context() as fault:
             fault.setattr(Serializer, "serialize", serialize)
             fault.setattr(Product, "run", run)
@@ -535,8 +510,6 @@ def test_cli_skill_conflict_and_cleanup_after_aborted_round(cli_builder, monkeyp
                 assert observed.status is Status.CANCELLED
             elif entry == "run":
                 assert observed.status is Status.UNSUPPORTED
-            else:
-                assert observed is None
 
         assert len(projections) == 1
         assert context.toJson() == before

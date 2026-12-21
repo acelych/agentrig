@@ -189,16 +189,14 @@ class OpenCodeHarness(Harness):
                     or private_cache and any(cache.iterdir())):
                 return Status.FAILED
             run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=cache))
-            env = {"OPENCODE_DISABLE_PRUNE": "1", "npm_config_offline": str(options["npmOffline"]).lower()}
-            if "OPENCODE_DB" not in environment:
-                env["OPENCODE_DB"] = str(run_dir / "session.db")
-            if private_cache:
-                for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
-                                  ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
-                                  ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp")):
-                    directory = run_dir / name
-                    directory.mkdir(mode=0o700)
-                    env[key] = str(directory)
+            env = {"OPENCODE_DISABLE_PRUNE": "1", "npm_config_offline": str(options["npmOffline"]).lower(),
+                   "OPENCODE_DB": str(run_dir / "session.db")}
+            for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                              ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"),
+                              ("XDG_STATE_HOME", "state"), ("TMPDIR", "tmp")):
+                directory = run_dir / name
+                directory.mkdir(mode=0o700)
+                env[key] = str(directory)
             # --auto handles residual asks. Keep denies and following exceptions at session priority.
             rules = []
             home = env.get("HOME", environment.get("HOME")) if os.name != "nt" else environment.get("USERPROFILE")
@@ -419,13 +417,7 @@ class OpenCodeHarness(Harness):
             return terminal if terminal is not None else Status.FAILED
         finally:
             if run_dir is not None:
-                try:
-                    shutil.rmtree(run_dir)
-                except OSError as error:
-                    try:
-                        warnings.warn(f"Failed to remove OpenCode run directory: {error}", ResourceWarning)
-                    except Warning:
-                        pass
+                shutil.rmtree(run_dir)
 
 class OpenCodeHarnessFactory(HarnessFactory):
     """Create the OpenCode product family."""

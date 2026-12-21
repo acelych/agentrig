@@ -1021,8 +1021,26 @@ def test_run_cache_is_isolated_and_cleaned(tmp_path, status, error_event):
 
 
 @pytest.mark.integration
+def test_host_run_forces_local_database_and_removes_all_transient_state(tmp_path):
+    external = tmp_path / "external.db"
+    external.write_bytes(b"caller-owned")
+    config = agentConfig(tmp_path, env_vals={"OPENCODE_DB": str(external)})
+    harness = OpenCodeHarnessFactory.getHarness(config)
+    execution = ScriptedExecution()
+    context = AgentContext(turns=[Prompt("go")])
+
+    assert runScript(harness, context, execution) is Status.SUCCEEDED
+    assert external.read_bytes() == b"caller-owned"
+    assert all(kwargs["env"]["OPENCODE_DB"] != str(external) for _, kwargs in execution.calls)
+    db = Path(execution.calls[0][1]["env"]["OPENCODE_DB"])
+    assert db.name == "session.db"
+    assert not db.parent.exists()
+    assert not list(config.env.home_cache.glob("opencode/run-*"))
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("warning_as_error", [False, True])
-def test_cleanup_failure_does_not_replace_run_result(tmp_path, monkeypatch, warning_as_error):
+def test_cleanup_failure_replaces_run_result(tmp_path, monkeypatch, warning_as_error):
     config = agentConfig(tmp_path)
     harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
@@ -1034,9 +1052,8 @@ def test_cleanup_failure_does_not_replace_run_result(tmp_path, monkeypatch, warn
     result = AgentResult()
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("error" if warning_as_error else "always", ResourceWarning)
-        assert runScript(harness, context, ScriptedExecution(), result) is Status.SUCCEEDED
+        assert runScript(harness, context, ScriptedExecution(), result) is Status.FAILED
     assert [turn.content for turn in result.getTurns()] == ["go", "answer"]
-    assert warning_as_error or any(isinstance(item.message, ResourceWarning) for item in recorded)
 
 
 @pytest.mark.integration

@@ -4,8 +4,8 @@ classDiagram
         +Agent(builder)
         +cfg : AgentConfig
         +exe : Execution
-        -_harness : Harness
-        -_cli_tools : Dict~String,CliTool~
+        +harness : Harness
+        +clits : Mapping~String,CliTool~
         -_run_lock : Lock
         -_cancel_lock : Lock
         -_closed : bool
@@ -14,8 +14,6 @@ classDiagram
         +__exit__(exc_type, exc_val, exc_tb) bool
         +run(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
         +arun(context, prompt : Prompt | String | List&lt;String | Path | Set~String~&gt;) AgentResult
-        +copyWorkspace(destination) Optional~Path~
-        +tokenUsage(context, unit) Optional~int~
         +cancel()
         +close()
         +__del__()
@@ -124,18 +122,19 @@ classDiagram
             +home : Path
             +home_contexts : Path
             +home_cache : Path
-            +workspace : Optional~Path~
-            +owns_workspace : bool
+        +workspace : Optional~Path~
+        +owns_workspace : bool
             +paths : Tuple~Tuple~
             +owned_paths : Tuple~Path~
             +mode : String
             -_env_vals : Dict~String,String~
             -_env_lock : Lock
             -_closed : bool
-            +getEnv() Mapping~String,String~
-            +setEnv(key, value)
+        +getEnv() Mapping~String,String~
+        +setEnv(key, value)
             +updateEnv(values)
             +unsetEnv(key)
+            +copyWorkspace(destination) Optional~Path~
             +close()
             +__del__()
         }
@@ -479,6 +478,40 @@ classDiagram
             +definitions(allowed) List~Mapping~$
         }
     }
+    namespace CodexProduct {
+        class CodexHarnessFactory {
+            +validThreadId(value) bool$
+            +executable(env_vals) Optional~Path~$
+        }
+        class CodexSerializer {
+            -_textMaterial(value, workspace) String
+            -_system(persist, workspace) Optional~String~
+            -_content(content, workspace, skills, current=False) Tuple~String,Tuple~File~~
+            -_resolveSkills(skills, workspace, names=None) List~Mapping~
+            -_responseItem(turn, workspace, skills, ordinal : int) Mapping | Tuple~Mapping~
+            -_threadId(context) String
+            -_eventTurn(event) TurnContext
+        }
+        class CodexContext {
+            +system : Optional~String~
+            +rollout : Tuple~Mapping~
+            +prompt : String
+            +files : Tuple~File~
+            +workspace : Path
+            +events : List~Mapping~
+            +thread_id : Optional~String~
+        }
+    class CodexHarness {
+            -_record(hctx, line)
+            -_tomlInlineTable(values) String
+            -_config(hctx, directory)
+            -_writeRollout(hctx, run_dir)
+            -_cleanup(run_dir) bool
+            -_run(execution, hctx, emit, run_holder) Status
+            -_runRoot() Optional~Path~
+        }
+    }
+    CodexHarness ..> Json
     namespace Exec {
         class Execution {
             +cfg : AgentConfig
@@ -542,8 +575,7 @@ classDiagram
     Agent *-- AgentConfig : cfg
     Agent *-- Harness : harness
     Agent *-- Execution : exe
-    Agent "1" *-- "0..*" CliTool : 构造并独占／跨轮复用
-    Agent ..> PersistContext : 临时注入 CLI 技能提示
+    Agent o-- "0..*" CliTool : 构造并独占／跨轮复用
     Agent ..> HarnessFactory : Builder 解析／创建 Harness
     Agent ..> Prompt : 规范化本轮输入
     Agent ..> AgentContext : 暂存 Prompt／无主输出时移除
@@ -661,6 +693,9 @@ classDiagram
     %% relation: NativeHarness --|> Harness
     %% relation: NativeSerializer --|> HarnessSerializer
     %% relation: NativeContext --|> HarnessContext
+    %% relation: CodexHarness --|> Harness
+    %% relation: CodexSerializer --|> HarnessSerializer
+    %% relation: CodexContext --|> HarnessContext
     OpenCodeHarnessFactory --|> HarnessFactory
     OpenCodeHarnessFactory ..> Json : 默认导入显式启用 JSONC
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates
@@ -677,6 +712,13 @@ classDiagram
     NativeSerializer ..> ToolDesc : 编解码工具声明
     NativeSerializer ..> Json : 严格解析原生协议文本
     NativeHarness ..> NativeContext : executes
+    CodexHarnessFactory --|> HarnessFactory
+    CodexHarnessFactory ..> CodexHarness : creates
+    CodexHarnessFactory ..> CodexSerializer : creates
+    CodexSerializer ..> CodexContext : creates
+    CodexSerializer ..> File : prompt attachments
+    CodexHarness ..> CodexContext : executes and parses JSONL
+    CodexHarness ..> CodexHarnessFactory : validates thread IDs
     Execution --> AgentConfig : cfg
     Execution ..> ExecutionResult : «create»
     ExecutionResult --> Status : status

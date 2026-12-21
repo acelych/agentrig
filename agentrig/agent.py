@@ -1,14 +1,14 @@
 """The configured work subject and its result value."""
 
 from pathlib import Path
-import shutil
+from collections.abc import Mapping
 from threading import Event, Lock, Thread
+from types import MappingProxyType
 from typing import Literal
-import warnings
 
 from .clits import CliTool, CliToolResult
 from .utils.configbuilder import AgentConfigBuilder
-from .utils.context import AgentContext, PersistContext, Prompt
+from .utils.context import AgentContext, Prompt
 from .utils.result import AgentResult
 from .utils.misc import Status
 from .exec.execution import Execution
@@ -29,16 +29,18 @@ class Agent:
         self._cancel_lock = Lock()
         self._closed = False
         self._closing = False
-        self._harness = None
+        self.harness = None
         self.exe = None
         self.cfg = None
-        self._cli_tools: dict[str, CliTool] = {}
+        self.clits: Mapping[str, CliTool] = MappingProxyType({})
         try:
             self.cfg = builder.build()
+            tools = {}
             for name, (tool_type, args, kwargs) in self.cfg.clits.tools.items():
-                self._cli_tools[name] = tool_type(self.cfg, *args, **kwargs)
+                tools[name] = tool_type(self.cfg, *args, **kwargs)
+            self.clits = MappingProxyType(tools)
             factory = self.cfg.builder.harness.resolveFactory()
-            self._harness = factory.getHarness(self.cfg)
+            self.harness = factory.getHarness(self.cfg)
             self.exe = Execution(self.cfg)
         except BaseException as error:
             try:
@@ -56,55 +58,6 @@ class Agent:
     def __exit__(self, exc_type, exc_val, exc_tb) -> Literal[False]:
         self.close()
         return False
-
-    def copyWorkspace(self, destination: str | Path) -> Path | None:
-        """Export the Agent-owned temporary workspace to ``destination``."""
-        if not isinstance(destination, (str, Path)):
-            raise TypeError("copyWorkspace destination must be a path")
-        if isinstance(destination, str) and not destination.strip():
-            raise ValueError("copyWorkspace destination must not be empty")
-        if not self._run_lock.acquire(blocking=False):
-            raise RuntimeError("Cannot copy the workspace while the agent is running")
-        try:
-            if self._closed or self._closing:
-                raise RuntimeError("Cannot copy the workspace of a closed agent")
-            env = self.cfg.env
-            if not env.owns_workspace:
-                warnings.warn(
-                    "copyWorkspace has no effect for a caller-provided workspace",
-                    stacklevel=2,
-                )
-                return None
-            workspace = env.workspace
-            if not workspace.is_dir():
-                warnings.warn(
-                    "copyWorkspace has no Agent-owned workspace to export",
-                    stacklevel=2,
-                )
-                return None
-            target = Path(destination)
-            resolvedSource = workspace.resolve()
-            resolvedTarget = target.resolve()
-            if (
-                resolvedTarget == resolvedSource
-                or resolvedTarget.is_relative_to(resolvedSource)
-            ):
-                raise ValueError(
-                    "copyWorkspace destination must not be inside the Agent workspace"
-                )
-            if resolvedSource.is_relative_to(resolvedTarget):
-                raise ValueError(
-                    "copyWorkspace destination must not contain the Agent workspace"
-                )
-            existing = target.exists()
-            if existing and not target.is_dir():
-                raise NotADirectoryError(target)
-            shutil.copytree(
-                workspace, target, dirs_exist_ok=existing, symlinks=True,
-            )
-            return target
-        finally:
-            self._run_lock.release()
 
     def run(
         self, context: AgentContext,
@@ -160,16 +113,16 @@ class Agent:
                 raise ValueError("duplicate turn id")
             skills = context.persist.skills
             cli_skill = None
-            if self._cli_tools:
+            if self.clits:
                 if _CLI_SKILL in skills:
                     raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
                 cli_skill = (
                     "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
-                              for name, tool in self._cli_tools.items()),
+                              for name, tool in self.clits.items()),
                     _CLITS_DIR / _CLI_SKILL,
                 )
             result = AgentResult()
-            result._clits_names = set(self._cli_tools)
+            result._clits_names = set(self.clits)
             round_start = len(context.turns)
             context.turns.append(prompt)
         except BaseException:
@@ -192,7 +145,7 @@ class Agent:
                         del skills[_CLI_SKILL]
                     self._closing = any(
                         tool._socket is not None or tool._thread is not None
-                        for tool in self._cli_tools.values()
+                        for tool in self.clits.values()
                     )
                     if self._closing:
                         status = Status.FAILED
@@ -249,7 +202,7 @@ class Agent:
                     if cli_skill is not None:
                         skills[_CLI_SKILL] = cli_skill
                     result._publish(Status.RUNNING)
-                for name, tool in self._cli_tools.items():
+                for name, tool in self.clits.items():
                     if self.exe.cancellationRequested():
                         break
                     record = tool.start(self.cfg.clits.socket_dir / f"{name}.sock")
@@ -266,7 +219,7 @@ class Agent:
                 if self.exe.cancellationRequested():
                     status = Status.CANCELLED
                 else:
-                    status = self._harness(self.exe, context, result)
+                    status = self.harness(self.exe, context, result)
             except BaseException as error:
                 status = workerFailure(error)
             finally:
@@ -315,41 +268,6 @@ class Agent:
 
         return result
 
-    def tokenUsage(self, context: AgentContext, unit: str = "tokens") -> int | None:
-        if not isinstance(context, AgentContext):
-            raise TypeError("context must be an AgentContext")
-        if not self._run_lock.acquire(blocking=False):
-            raise RuntimeError("Cannot count tokens while the agent is running")
-        try:
-            if self._closed or self._closing:
-                raise RuntimeError("Cannot count tokens for a closed agent")
-            if not context.lock.acquire(blocking=False):
-                raise RuntimeError("AgentContext is already in use")
-            skills = cli_skill = None
-            try:
-                # Let Harness.tokenUsage reject malformed contexts, even when
-                # their skill storage cannot accept the temporary entry.
-                if (self._cli_tools and isinstance(context.persist, PersistContext)
-                        and isinstance(context.persist.skills, dict)):
-                    skills = context.persist.skills
-                    if _CLI_SKILL in skills:
-                        raise ValueError(f"Reserved CLI tool skill already registered: {_CLI_SKILL}")
-                    cli_skill = (
-                        "\n".join(_CLI_CUE.format(name=name, desc=type(tool).desc)
-                                  for name, tool in self._cli_tools.items()),
-                        _CLITS_DIR / _CLI_SKILL,
-                    )
-                    skills[_CLI_SKILL] = cli_skill
-                return self._harness.tokenUsage(context, unit)
-            finally:
-                try:
-                    if cli_skill is not None and skills.get(_CLI_SKILL) is cli_skill:
-                        del skills[_CLI_SKILL]
-                finally:
-                    context.lock.release()
-        finally:
-            self._run_lock.release()
-
     def cancel(self) -> None:
         with self._cancel_lock:
             if self._closed or self._closing:
@@ -367,7 +285,7 @@ class Agent:
             self._closing = True
         try:
             failed = []
-            for name, tool in reversed(self._cli_tools.items()):
+            for name, tool in reversed(self.clits.items()):
                 if tool._socket is None and tool._thread is None:
                     continue
                 tool.stop()
@@ -375,15 +293,14 @@ class Agent:
                     failed.append(name)
             if failed:
                 raise RuntimeError(f"CLI tools could not be closed: {', '.join(failed)}")
-            if self._harness is not None:
-                self._harness.close()
-                self._harness = None
+            self.clits = MappingProxyType({})
+            if self.harness is not None:
+                self.harness.close()
             if self.exe is not None:
                 self.exe.close()
                 self.exe = None
             if self.cfg is not None:
                 self.cfg.close()
-            self._cli_tools.clear()
             with self._cancel_lock:
                 self._closed = True
         finally:

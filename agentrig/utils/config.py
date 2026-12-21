@@ -332,6 +332,40 @@ class EnvConfig:
         with self._env_lock:
             self._env_vals.pop(key, None)
 
+    def copyWorkspace(self, destination: str | Path) -> Path | None:
+        """Copy this EnvConfig's owned workspace to ``destination``."""
+        if not isinstance(destination, (str, Path)):
+            raise TypeError("copyWorkspace destination must be a path")
+        if isinstance(destination, str) and not destination.strip():
+            raise ValueError("copyWorkspace destination must not be empty")
+        if self._closed:
+            raise RuntimeError("Cannot copy workspace for a closed EnvConfig")
+        if not self.owns_workspace or self.workspace is None:
+            warnings.warn(
+                "copyWorkspace has no effect for a caller-provided workspace",
+                stacklevel=2,
+            )
+            return None
+        workspace = self.workspace
+        if not workspace.is_dir():
+            warnings.warn(
+                "copyWorkspace has no owned workspace to export",
+                stacklevel=2,
+            )
+            return None
+        target = Path(destination)
+        resolved_source = workspace.resolve()
+        resolved_target = target.resolve()
+        if resolved_target == resolved_source or resolved_target.is_relative_to(resolved_source):
+            raise ValueError("copyWorkspace destination must not be inside the workspace")
+        if resolved_source.is_relative_to(resolved_target):
+            raise ValueError("copyWorkspace destination must not contain the workspace")
+        existing = target.exists()
+        if existing and not target.is_dir():
+            raise NotADirectoryError(target)
+        shutil.copytree(workspace, target, dirs_exist_ok=existing, symlinks=True)
+        return target
+
     def close(self):
         while self.owned_paths:
             path = self.owned_paths[-1]

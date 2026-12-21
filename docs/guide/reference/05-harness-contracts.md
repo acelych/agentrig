@@ -1,10 +1,11 @@
 # 五、Harness 扩展契约与内置产品
 
-本节涵盖产品适配层的全部 13 个类，分成三组：
+本节涵盖产品适配层的全部 17 个类，分成三组：
 
 - **通用扩展契约**：`HarnessFactory`、`Harness`、`HarnessState`、`HarnessSerializer`、`HarnessContext`（导出于 `agentrig.harness`）
 - **内置 Native 产品**：`NativeHarnessFactory`、`NativeHarness`、`NativeSerializer`、`NativeContext`（位于 `agentrig.harness.native`）
 - **内置 OpenCode 产品**：`OpenCodeHarnessFactory`、`OpenCodeHarness`、`OpenCodeSerializer`、`OpenCodeContext`（位于 `agentrig.harness.entry.opencode`）
+- **内置 Codex 产品**：`CodexHarnessFactory`、`CodexHarness`、`CodexSerializer`、`CodexContext`（位于 `agentrig.harness.entry.codex`）
 
 ---
 
@@ -65,7 +66,7 @@
     Agent 调用 `harness(execution, actx, result)`。基类检查参数和设施状态，拒绝重入。`actx` 已经校验，末尾暂存本轮 Prompt。进入 `RUNNING` 后投影输入，无法表达时返回 `UNSUPPORTED`。基类调用产品 `run`，核验返回的会话终态，退出时恢复 `READY`。主终态由 Agent 收尾后发布。
   - **产品实现 `run(execution: Execution, hctx: HarnessContext, emit) -> Status`**
     `hctx` 是本产品的原生输入。用传入的 `execution` 执行命令，按协议选择新内容交给 `emit`，最后返回主会话的产品状态。已知退出原因由产品解释，不能直接返回进程退出码。
-  - **`tokenUsage(context: AgentContext, unit: str) -> int | None`**  
+  - **`harness.tokenUsage(context: AgentContext, unit: str = "tokens") -> int | None`**
     在持锁且 `READY` 状态下校验上下文，复用执行时的输入投影，再调用 `self.serializer.tokenUsage(product, unit)`。合法会话不支持投影（`NotImplementedError`）或无法准确统计时返回 `None`；类型、内容等输入错误仍报错。
   - **`close() -> None`**  
     运行中调用抛出 `RuntimeError`；空闲时幂等将状态切至 `CLOSED`。
@@ -232,3 +233,14 @@
   - `mergePart(message: dict, part: dict) -> None`：将单个 OpenCode `part` 合并进会话消息，已消费的 part 必须与原值深相等；
   - `jsonEqual(left, right) -> bool`（类方法）：严格 JSON 结构深相等比较（区分 `bool` 与 `int`）。
 - 观测证据用于核验，不代表消费进度。由 Harness 选择实际提交的范围。
+
+## 四、内置 Codex 产品
+
+`Codex` 使用本机 `codex exec` 的 Responses JSONL 接口。它是无状态的：每轮从 `AgentContext` 投影输入，并在 `cfg.env.owned_paths` 内生成临时 `CODEX_HOME`。产品选项只有 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`）和 `search`；默认沙箱为 `read-only`，`getHarnessOptions()` 返回 `{"sandbox": "danger-full-access"}`。审批策略固定为 `never`，`canExecuteCommands` 在 `workspace-write` 或 `danger-full-access` 时为真。
+
+### 15. CodexHarnessFactory、CodexHarness、CodexSerializer 与 CodexContext
+
+- `CodexHarnessFactory` 要求已选供应商和模型。`setCfgBuilderOptions(builder, default=True)` 只补齐 Codex 的非交互默认选项，不读取或导入本机 Codex 配置；供应商的 `base_url`、`env_key`、`http_headers` 和模型写入临时配置，API key 只通过本次执行环境传入。
+- `CodexSerializer.serialize()` 将系统文本、指令文件和技能材料确定性合并为系统提示，并在运行目录生成 `model_instructions_file`。首轮 `rollout` 为空；历史只投影为能确认无损的 `session_meta`、文本、推理、`function_call`/`function_call_output` 与图片 `input_image` 记录，其他类型直接 `NotImplementedError`。
+- `CodexHarness.run()` 首轮调用 `codex exec --ephemeral --json`；有历史时先写入最小 rollout，再调用 `codex exec resume --ephemeral --json --skip-git-repo-check <thread_id> -`，以 stdin 传入 prompt。它只接受已完成的 reasoning、agent message 和 command execution 记录；必须有回答及正常 `turn.completed` 才成功。
+- `CodexContext` 只保存本轮投影的 `system`、`rollout`、`prompt`、`files`、`workspace`、已核验 `events` 和 `thread_id`。不保存 usage 或跨轮运行状态；`tokenUsage()` 恒返回 `None`。

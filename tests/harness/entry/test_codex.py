@@ -71,7 +71,7 @@ class ResponsesChainHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         size = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(size))
-        self.__class__.requests.append((self.path, dict(self.headers), request))
+        self.__class__.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}, request))
         use_tool = self.__class__.force_tool and len(self.__class__.requests) == 1
         response_id = f"resp-{len(self.__class__.requests)}"
         response = {"id": response_id, "object": "response", "status": "in_progress",
@@ -356,15 +356,45 @@ def test_config_projects_provider_policy_search_headers_and_instruction_file(tmp
     run_dir = tmp_path / "run-config"
     run_dir.mkdir()
     product = CodexContext("system guidance", (), "hello", (), cfg.env.workspace)
-    harness._config(product, run_dir)
+    header_env, sandbox_mode = harness._config(product, run_dir)
     config_text = (run_dir / "config.toml").read_text(encoding="utf-8")
+    assert sandbox_mode == "read-only"
     assert 'approval_policy = "never"' in config_text
     assert 'sandbox_mode = "read-only"' in config_text
     assert 'web_search = "live"' in config_text
     assert 'base_url = "http://127.0.0.1:1"' in config_text
     assert 'wire_api = "responses"' in config_text
-    assert 'http_headers = { "X-Test" = "ok" }' in config_text
+    assert 'env_http_headers = { "X-Test" = "AGENTRIG_CODEX_HEADER_0" }' in config_text
+    assert header_env == {"AGENTRIG_CODEX_HEADER_0": "ok"}
+    assert '"ok"' not in config_text
     assert "secret" not in config_text
+
+
+@pytest.mark.unit
+def test_config_maps_workspace_write_to_danger_full_access_in_sandbox_mode(tmp_path):
+    spec, model = provider()
+    cfg = config(tmp_path, sandbox="workspace-write", spec=spec, model=model)
+    product = CodexContext(None, (), "hello", (), cfg.env.workspace)
+
+    host_dir = tmp_path / "run-host"
+    host_dir.mkdir()
+    _, host_sandbox = CodexHarnessFactory.getHarness(cfg)._config(product, host_dir)
+    assert host_sandbox == "workspace-write"
+    assert 'sandbox_mode = "workspace-write"' in (host_dir / "config.toml").read_text(encoding="utf-8")
+
+    cfg.env.mode = "sandbox"
+    sb_dir = tmp_path / "run-sandbox"
+    sb_dir.mkdir()
+    _, sb_sandbox = CodexHarnessFactory.getHarness(cfg)._config(product, sb_dir)
+    assert sb_sandbox == "danger-full-access"
+    assert 'sandbox_mode = "danger-full-access"' in (sb_dir / "config.toml").read_text(encoding="utf-8")
+
+    cfg.harness.options = {"sandbox": "read-only", "search": False}
+    ro_dir = tmp_path / "run-ro"
+    ro_dir.mkdir()
+    _, ro_sandbox = CodexHarnessFactory.getHarness(cfg)._config(product, ro_dir)
+    assert ro_sandbox == "read-only"
+    assert 'sandbox_mode = "read-only"' in (ro_dir / "config.toml").read_text(encoding="utf-8")
 
 
 @pytest.mark.unit
@@ -708,7 +738,7 @@ def test_real_public_agent_codex_bwrap_sandbox_loopback(tmp_path, monkeypatch):
         monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", rig_home / "contexts")
         monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", rig_home / "cache")
         builder, _, _ = _real_responses_agent(
-            tmp_path, server, rig_home=rig_home, sandbox="danger-full-access",
+            tmp_path, server, rig_home=rig_home, sandbox="workspace-write",
             paths=((tmp_path / "workspace", True), (Path("/bin"), False), (Path("/usr/bin"), False)),
         )
         builder.env.mode("sandbox").env.env_vals({"PATH": os.environ["PATH"]})
@@ -717,6 +747,7 @@ def test_real_public_agent_codex_bwrap_sandbox_loopback(tmp_path, monkeypatch):
         assert result.status is Status.SUCCEEDED
         assert any(isinstance(turn, BashToolCall) and turn.status is Status.FAILED and turn.exit_code == 1
                    for turn in result.getTurns())
+        assert ResponsesChainHandler.requests[0][1].get("x-loopback") == "codex-test"
     finally:
         shutil.rmtree(rig_home, ignore_errors=True)
         server.shutdown()

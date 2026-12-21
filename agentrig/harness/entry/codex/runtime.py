@@ -74,11 +74,14 @@ class CodexHarness(Harness):
         spec = self.cfg.provider.spec
         if model is None or spec is None:
             raise ValueError("Codex requires a provider and model")
+        sandbox_mode = self.cfg.harness.options["sandbox"]
+        if self.cfg.env.mode == "sandbox" and sandbox_mode == "workspace-write":
+            sandbox_mode = "danger-full-access"
         lines = [
             f'model = {json.dumps(model.name)}',
             f'model_provider = {json.dumps(spec.name)}',
             'approval_policy = "never"',
-            f'sandbox_mode = {json.dumps(self.cfg.harness.options["sandbox"])}',
+            f'sandbox_mode = {json.dumps(sandbox_mode)}',
         ]
         if model.effort:
             lines.append(f'model_reasoning_effort = {json.dumps(model.effort)}')
@@ -87,13 +90,20 @@ class CodexHarness(Harness):
         if hctx.system is not None:
             lines.append(f'model_instructions_file = {json.dumps(str(directory / "model-instructions.md"), ensure_ascii=False)}')
         provider_name = json.dumps(spec.name, ensure_ascii=False)
+        header_env = {}
+        env_headers = {}
+        for index, (key, value) in enumerate(spec.headers.items()):
+            env_name = f"AGENTRIG_CODEX_HEADER_{index}"
+            env_headers[key] = env_name
+            header_env[env_name] = value
         (directory / "config.toml").write_text(
             "\n".join(lines) + "\n[model_providers." + provider_name + "]\n"
             f'name = {json.dumps(spec.name)}\nbase_url = {json.dumps(spec.gateway)}\n'
             'wire_api = "responses"\nenv_key = "AGENTRIG_CODEX_API_KEY"\n'
-            + f'http_headers = {self._tomlInlineTable(spec.headers)}\n',
+            + f'env_http_headers = {self._tomlInlineTable(env_headers)}\n',
             encoding="utf-8",
         )
+        return header_env, sandbox_mode
 
     def run(self, execution, hctx: CodexContext, emit) -> Status:
         run_holder = []
@@ -122,20 +132,20 @@ class CodexHarness(Harness):
             run_holder.append(run_dir)
             if run_dir.is_symlink() or not run_dir.is_dir():
                 return Status.FAILED
-            self._config(hctx, run_dir)
+            header_env, sandbox_mode = self._config(hctx, run_dir)
             if hctx.system is not None:
                 instruction_file = run_dir / "model-instructions.md"
                 instruction_file.write_text(hctx.system, encoding="utf-8")
                 with instruction_file.open("a", encoding="utf-8") as stream:
                     stream.write("\n")
             env = dict(environment)
-            env.update({"CODEX_HOME": str(run_dir), "AGENTRIG_CODEX_API_KEY": self.cfg.provider.spec.api_key})
+            env.update({"CODEX_HOME": str(run_dir), "AGENTRIG_CODEX_API_KEY": self.cfg.provider.spec.api_key, **header_env})
             temp_dir = run_dir / "tmp"
             temp_dir.mkdir(mode=0o700)
             env["TMPDIR"] = str(temp_dir)
             if hctx.thread_id is None:
                 command = [str(executable), "exec", "--ephemeral", "--json", "--skip-git-repo-check",
-                           "--sandbox", self.cfg.harness.options["sandbox"]]
+                           "--sandbox", sandbox_mode]
             else:
                 self._writeRollout(hctx, run_dir)
                 command = [str(executable), "exec", "resume", "--ephemeral", "--json", "--skip-git-repo-check",

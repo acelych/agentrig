@@ -172,6 +172,10 @@ def test_serializer_rejects_unsupported_history_and_pdf(tmp_path):
     with pytest.raises(NotImplementedError):
         serializer.serialize(AgentContext(turns=[Prompt("old"), CustomToolCall("c", Status.SUCCEEDED, "other", "tool", {}, {}), Prompt("next")]), tmp_path)
     with pytest.raises(NotImplementedError):
+        serializer.serialize(AgentContext(turns=[Prompt("old"), CustomToolCall("c", Status.SUCCEEDED, "codex", "tool", {}, {}), Prompt("next")]), tmp_path)
+    with pytest.raises(NotImplementedError):
+        serializer.serialize(AgentContext(turns=[Prompt("old"), BashToolCall("c", Status.FAILED, "echo", "", "", exit_code=1, error="failed"), Prompt("next")]), tmp_path)
+    with pytest.raises(NotImplementedError):
         old = Prompt("old")
         serializer.serialize(AgentContext(turns=[old, Compaction("summary", old.id), Prompt("next")]), tmp_path)
 

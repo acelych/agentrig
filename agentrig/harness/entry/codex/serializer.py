@@ -113,7 +113,8 @@ class CodexSerializer(HarnessSerializer):
                 "type": "reasoning", "summary": [{"type": "summary_text", "text": turn.content}],
             }}
         if isinstance(turn, BashToolCall):
-            if turn.input is not None or turn.workdir is not None or turn.stderr:
+            if (turn.status is not Status.SUCCEEDED or turn.error is not None
+                    or turn.input is not None or turn.workdir is not None or turn.stderr):
                 raise NotImplementedError("Codex cannot replay this bash call losslessly")
             call = {"type": "function_call", "call_id": turn.call_id, "name": "exec_command",
                     "arguments": json.dumps({"cmd": turn.command}, ensure_ascii=False)}
@@ -122,12 +123,7 @@ class CodexSerializer(HarnessSerializer):
             return (stamp | {"type": "response_item", "payload": call},
                     stamp | {"ordinal": ordinal + 1, "type": "response_item", "payload": output})
         if isinstance(turn, CustomToolCall):
-            if turn.harness_name != "codex":
-                raise NotImplementedError("Codex cannot replay a foreign custom tool")
-            return stamp | {"type": "response_item", "payload": {
-                "type": "function_call", "call_id": turn.call_id, "name": turn.name,
-                "arguments": json.dumps(turn.request, ensure_ascii=False),
-            }}
+            raise NotImplementedError("Codex cannot replay a custom tool losslessly")
         if isinstance(turn, Compaction) or isinstance(turn, ToolCall):
             raise NotImplementedError("Codex cannot replay this turn")
         raise NotImplementedError("Codex cannot replay this turn")

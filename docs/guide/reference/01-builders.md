@@ -152,8 +152,8 @@ builder = (
   - `model(value: ModelSpec | None = _UNSET) -> ModelSpec | None | AgentConfigBuilder`  
     不传参时返回当前 `ModelSpec | None`；传参时校验类型并写入，返回 `root`。
 - **静态方法**
-  - `getProvidedModelList(spec: ProviderSpec, try_efforts: bool = False) -> tuple[ModelSpec, ...]`  
-    向 `spec.gateway` 发起有界 HTTP `GET /models` 请求，返回规范化后的 `tuple[ModelSpec, ...]`。默认 `try_efforts=False` 只填 `(provider, api_format, name)`。传入 `try_efforts=True` 时，为每个模型额外发送一次带无效推理档位的请求。若网关在 `400`/`422` 响应中列出支持值，则解析填入 `efforts`，否则保持 `efforts=()`。网关可能忽略该参数，是否推理和计费由网关决定。该方法不修改构建器。
+  - `getProvidedModelList(spec: ProviderSpec, fetch_details: bool = False) -> tuple[ModelSpec, ...]`
+    向 `spec.gateway` 发起有界 HTTP `GET /models` 请求，返回规范化后的 `tuple[ModelSpec, ...]`。无论 `fetch_details` 取值为何，都会被动提取网关响应中自带的正整数 `context_window`/`max_tokens` 扩展字段。默认 `fetch_details=False` 不发额外请求。传入 `fetch_details=True` 时：① 为每个模型额外发送一次带无效推理档位的 0-token 探测请求，从 `400`/`422` 错误体解析支持的 `efforts`（网关可能忽略该参数，是否推理和计费由网关决定）；② 若仍有模型缺少 `context_window`、`max_tokens` 或 `efforts`，发起一次有界 `GET https://models.dev/api.json`（不附带网关密钥与自定义请求头）按模型名补全；③ 若仍缺失，再从 `agentrig.harness.__all__` 中导出的 `HarnessFactory.getProvidedModelList()` 本地元数据兜底。外部目录和本地工厂失败均静默降级。字段优先级为：网关 `/models` 字段（或推理档位实测）> `models.dev` > 本机 Harness > `None`/`()`。该方法不修改构建器。
   - `validate(spec: ProviderSpec, model: ModelSpec | None = None) -> bool`
     探测 `spec` 对应的网关与凭据是否可达；传入 `model` 时一并确认该模型存在于远端 `/models` 列表（仅核对身份，不验证推理能力）。目标网关可达但指定模型不存在时返回 `False`；参数非法、网络故障、鉴权失败或返回非法 JSON 时抛出对应异常（`TypeError` / `ValueError` / `RuntimeError`）。
 

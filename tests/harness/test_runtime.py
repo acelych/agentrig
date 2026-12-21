@@ -41,11 +41,6 @@ class ProductSerializer(HarnessSerializer):
             raise source.error
         return persist, turns or None
 
-    def tokenUsage(self, context, unit):
-        assert isinstance(context, ProductContext)
-        assert unit == "tokens"
-        return None
-
 
 class ProductHarness(Harness):
     def __init__(self, cfg, action):
@@ -346,20 +341,45 @@ def test_execution_exposes_cancellation_signal(setup):
         execution.waitForCancellation(-1)
 
 
-def test_unsupported_projection_and_token_usage(setup):
+def test_unsupported_projection(setup):
     cfg, execution, context = setup
     harness = ProductHarness(cfg, lambda *args: pytest.fail("must not execute"))
-    assert harness.tokenUsage(context, "tokens") is None
 
     class UnsupportedSerializer(ProductSerializer):
         def serialize(self, context, workspace):
             raise NotImplementedError("cannot represent turn")
 
     harness.serializer = UnsupportedSerializer()
-    assert harness(execution, context, AgentResult()) is Status.UNSUPPORTED
-    assert harness.tokenUsage(context, "tokens") is None
-    with pytest.raises(TypeError):
-        harness.tokenUsage(context, None)
+    result = AgentResult()
+    assert harness(execution, context, result) is Status.UNSUPPORTED
+    assert result.token_usage is None
+
+
+@pytest.mark.parametrize("reported,expected", [(42, 42), (0, 0), (None, None), (-1, None), (True, None)])
+def test_harness_records_product_token_usage(setup, reported, expected):
+    cfg, execution, context = setup
+
+    def action(execution, product, emit):
+        product.token_usage = reported
+        return Status.SUCCEEDED
+
+    harness = ProductHarness(cfg, action)
+    result = AgentResult()
+    assert harness(execution, context, result) is Status.SUCCEEDED
+    assert result.token_usage == expected
+
+
+def test_harness_records_token_usage_even_when_run_cancels(setup):
+    cfg, execution, context = setup
+
+    def action(execution, product, emit):
+        product.token_usage = 123
+        return Status.CANCELLED
+
+    harness = ProductHarness(cfg, action)
+    result = AgentResult()
+    assert harness(execution, context, result) is Status.CANCELLED
+    assert result.token_usage == 123
 
 
 def test_concurrent_operations_and_close(setup):
@@ -384,8 +404,6 @@ def test_concurrent_operations_and_close(setup):
         with pytest.raises(RuntimeError):
             harness(execution, context, AgentResult())
         with pytest.raises(RuntimeError):
-            harness.tokenUsage(context, "tokens")
-        with pytest.raises(RuntimeError):
             harness.close()
     finally:
         release.set()
@@ -397,15 +415,3 @@ def test_concurrent_operations_and_close(setup):
     assert harness.state is HarnessState.CLOSED
     with pytest.raises(RuntimeError):
         harness(execution, context, AgentResult())
-
-
-def test_token_usage_owns_context_lock_and_rejects_closed_harness(setup):
-    cfg, _, context = setup
-    harness = ProductHarness(cfg, lambda *args: Status.SUCCEEDED)
-    with context.lock:
-        with pytest.raises(RuntimeError, match="already in use"):
-            harness.tokenUsage(context)
-    assert harness.tokenUsage(context) is None
-    harness.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        harness.tokenUsage(context)

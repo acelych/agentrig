@@ -10,6 +10,8 @@ from ..utils.context import AgentContext, PersistContext, TurnContext
 class HarnessContext(ABC):
     """Base for a product's private representation of one context."""
 
+    token_usage: int | None = None
+
 
 class HarnessSerializer(ABC):
     """Translate contexts without retaining per-run state.
@@ -28,10 +30,6 @@ class HarnessSerializer(ABC):
         PersistContext | None, list[TurnContext] | None
     ]:
         """Merge the supplied fragment and return the newly translated records."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def tokenUsage(self, context: HarnessContext, unit: str) -> int | None:
         raise NotImplementedError
 
     @staticmethod

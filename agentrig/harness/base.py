@@ -233,6 +233,9 @@ class Harness(ABC):
                     status = self.run(execution, product, emit)
                 finally:
                     active = False
+                    if type(product.token_usage) is int and product.token_usage >= 0:
+                        with result._condition:
+                            result.token_usage = product.token_usage
                     staged_children.clear()
                     if pending_receipts:
                         with result._condition:
@@ -257,37 +260,6 @@ class Harness(ABC):
         finally:
             if self.state is HarnessState.RUNNING:
                 self.state = HarnessState.READY
-            self._run_lock.release()
-
-    def tokenUsage(self, context: AgentContext, unit: str = "tokens") -> int | None:
-        if not isinstance(context, AgentContext):
-            raise TypeError("context must be an AgentContext")
-        if not isinstance(unit, str):
-            raise TypeError("unit must be a string")
-        if not self._run_lock.acquire(blocking=False):
-            raise RuntimeError("Harness is already running")
-        context_locked = False
-        try:
-            if self.state is not HarnessState.READY:
-                raise RuntimeError(f"Harness is {self.state.value}")
-            if not context.lock.acquire(blocking=False):
-                raise RuntimeError("AgentContext is already in use")
-            context_locked = True
-            try:
-                context.validate()
-                try:
-                    product = self.serializer.serialize(context, self.cfg.env.workspace)
-                except NotImplementedError:
-                    return None
-                if not isinstance(product, HarnessContext):
-                    raise TypeError("serialize must return a HarnessContext")
-                return self.serializer.tokenUsage(product, unit)
-            finally:
-                context.lock.release()
-                context_locked = False
-        finally:
-            if context_locked:
-                context.lock.release()
             self._run_lock.release()
 
     def close(self) -> None:

@@ -117,10 +117,6 @@ class AcmeSerializer(HarnessSerializer):
             actx.persist.merge(persist)
         actx.turns.extend(turns)
         return persist, turns or None
-
-    def tokenUsage(self, context: AcmeContext, unit: str) -> int | None:
-        # 拿不到准确计数时返回 None，不要用字符数估算
-        return None
 ```
 
 ## 哪一行才算完整回答？

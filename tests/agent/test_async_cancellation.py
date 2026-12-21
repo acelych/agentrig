@@ -31,9 +31,6 @@ class ProcessSerializer(HarnessSerializer):
         target.turns.extend(source.turns)
         return None, source.turns or None
 
-    def tokenUsage(self, context, unit):
-        return None
-
 
 class ProcessHarness(Harness):
     def __init__(self, cfg, serializer):

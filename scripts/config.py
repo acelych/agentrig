@@ -654,15 +654,21 @@ class ConfigManager:
     def _fetch_provider_models(
         self, name: str, api_format: ApiFormat, gateway: str, api_key: str, headers: dict[str, str] | None = None,
     ) -> tuple[ModelSpec, ...] | None:
-        status_info(f"fetching {gateway.rstrip('/')}/models (probing reasoning efforts) ...")
+        status_info(f"fetching {gateway.rstrip('/')}/models (fetching model details) ...")
         try:
             spec = ProviderSpec(name, api_format, gateway, api_key, (), headers or {})
-            models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
+            models = ProviderConfigBuilder.getProvidedModelList(spec, fetch_details=True)
         except Exception as error:
             status_err(f"model discovery failed: {error}")
             return None
         with_efforts = sum(1 for m in models if m.efforts)
-        suffix = f" ({with_efforts} with probed efforts)" if with_efforts else ""
+        with_limits = sum(1 for m in models if m.context_window is not None or m.max_tokens is not None)
+        parts = []
+        if with_efforts:
+            parts.append(f"{with_efforts} with efforts")
+        if with_limits:
+            parts.append(f"{with_limits} with limits")
+        suffix = f" ({', '.join(parts)})" if parts else ""
         status_ok(f"discovered {len(models)} model(s){suffix}")
         return models
 

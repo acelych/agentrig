@@ -170,15 +170,6 @@ def test_projection_rejects_unsupported_reasoning_and_missing_files(tmp_path):
         serializer.serialize(context, tmp_path)
 
 
-@pytest.mark.unit
-def test_token_usage_accepts_a_completed_history(tmp_path):
-    config = agentConfig(tmp_path)
-    harness = OpenCodeHarnessFactory.getHarness(config)
-    context = AgentContext(turns=[Prompt("question"), Answer("answer")])
-
-    assert harness.tokenUsage(context, "tokens") is None
-
-
 def toolFromExport(tmp_path, tool, state, *, include_parent_session=False):
     serializer = OpenCodeSerializer()
     target = AgentContext(turns=[Prompt("go")])
@@ -503,7 +494,8 @@ def test_host_serializer_reads_explicit_material_outside_sandbox_grants(tmp_path
     context.persist.instructions.append(material)
     try:
         harness = OpenCodeHarnessFactory.getHarness(config)
-        assert harness.tokenUsage(context, "tokens") is None
+        product = harness.serializer.serialize(context, workspace)
+        assert product.token_usage is None
     finally:
         config.close()
 
@@ -1797,3 +1789,54 @@ def test_provider_overlay_includes_custom_headers_when_present(tmp_path):
         "apiKey": "jwt-secret",
         "headers": {"x-api-vkey": "vk-secret"},
     }
+
+
+@pytest.mark.unit
+def test_opencode_context_records_step_finish_token_usage(tmp_path):
+    product = OpenCodeSerializer().serialize(AgentContext(turns=[Prompt("hi")]), tmp_path)
+    assert product.token_usage is None
+
+    product.readEvent(json.dumps({
+        "type": "step_finish",
+        "sessionID": product.session_id,
+        "part": {
+            "id": "prt_1",
+            "sessionID": product.session_id,
+            "messageID": "msg_1",
+            "type": "step-finish",
+            "tokens": {"input": 40, "output": 15, "cache": {"read": 10, "write": 5}},
+        },
+    }))
+    assert product.token_usage == 70
+
+    # Synthetic zero total does not clobber a previously observed non-zero value.
+    product.recordTokenUsage({"total": 0})
+    assert product.token_usage == 70
+
+    # Explicit non-zero total overwrites (does not accumulate).
+    product.recordTokenUsage({"total": 120, "input": 10, "output": 2})
+    assert product.token_usage == 120
+
+
+@pytest.mark.integration
+def test_opencode_export_populates_result_token_usage(tmp_path):
+    config = agentConfig(tmp_path)
+    harness = OpenCodeHarnessFactory.getHarness(config)
+    context = AgentContext(turns=[Prompt("question")])
+    execution = ScriptedExecution()
+    original_execute = execution.execute
+
+    def execute_with_tokens(argv, **kwargs):
+        result = original_execute(argv, **kwargs)
+        if argv[1] == "export" and result.status is Status.SUCCEEDED:
+            doc = Json.loads(result.stdout)
+            for item in doc["messages"]:
+                if item.get("info", {}).get("role") == "assistant":
+                    item["info"]["tokens"] = {"input": 50, "output": 12, "cache": {"read": 8, "write": 0}}
+            return ExecutionResult(Status.SUCCEEDED, 0, stdout=json.dumps(doc))
+        return result
+
+    execution.execute = execute_with_tokens
+    result = AgentResult()
+    assert runScript(harness, context, execution, result) is Status.SUCCEEDED
+    assert result.token_usage == 70

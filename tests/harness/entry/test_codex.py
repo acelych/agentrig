@@ -156,6 +156,64 @@ class LoopbackCli(CliTool):
 
 
 @pytest.mark.unit
+def test_codex_get_provided_model_list_cache_and_config_override(tmp_path, monkeypatch):
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    cache = {
+        "models": [
+            {
+                "slug": "gpt-5",
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "low"}],
+                "context_window": 200000,
+                "max_output_tokens": 16384,
+            },
+            {
+                "slug": "gpt-5-mini",
+                "supported_reasoning_levels": [{"effort": "medium"}],
+                "context_window": 128000,
+            },
+            {"slug": "gpt-5"},  # duplicate slug ignored
+            {"slug": ""},       # invalid slug ignored
+        ]
+    }
+    (codex_home / "models_cache.json").write_text(json.dumps(cache), encoding="utf-8")
+    (codex_home / "config.toml").write_text(
+        'model = "gpt-5"\nmodel_context_window = 400000\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    assert CodexHarnessFactory.getProvidedModelList() == (
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5", ("low", "high"), None, 400000, 16384),
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5-mini", ("medium",), None, 128000, None),
+    )
+
+    # config.toml appends a model not present in models_cache.json
+    (codex_home / "config.toml").write_text(
+        'model = "custom-codex-model"\nmodel_context_window = 256000\n',
+        encoding="utf-8",
+    )
+    assert CodexHarnessFactory.getProvidedModelList() == (
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5", ("low", "high"), None, 200000, 16384),
+        ModelSpec("codex", ApiFormat.OPENAI, "gpt-5-mini", ("medium",), None, 128000, None),
+        ModelSpec("codex", ApiFormat.OPENAI, "custom-codex-model", (), None, 256000, None),
+    )
+
+
+@pytest.mark.unit
+def test_codex_get_provided_model_list_missing_or_corrupt_returns_empty(tmp_path, monkeypatch):
+    missing_dir = tmp_path / "does-not-exist"
+    monkeypatch.setenv("CODEX_HOME", str(missing_dir))
+    assert CodexHarnessFactory.getProvidedModelList() == ()
+
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "models_cache.json").write_text("{not valid json", encoding="utf-8")
+    (corrupt_dir / "config.toml").write_text("model = [broken", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(corrupt_dir))
+    assert CodexHarnessFactory.getProvidedModelList() == ()
+
+
+@pytest.mark.unit
 def test_factory_options_and_command_permission(tmp_path, monkeypatch):
     assert CodexHarnessFactory.getHarnessOptions() == {"sandbox": "danger-full-access"}
     spec, model = provider()
@@ -197,7 +255,6 @@ def test_serializer_projection_and_minimal_rollout(tmp_path):
     assert product.rollout[0]["payload"]["role"] == "user"
     assert [record["ordinal"] for record in product.rollout] == list(range(1, len(product.rollout) + 1))
     assert product.system == "base\n\nextra\n\nSkill one\ncue\nbody"
-    assert serializer.tokenUsage(product, "tokens") is None
 
 
 @pytest.mark.unit
@@ -753,3 +810,25 @@ def test_real_public_agent_codex_bwrap_sandbox_loopback(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("usage,expected", [
+    ({"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 25}, 125),
+    ({"total_tokens": 200, "input_tokens": 100, "output_tokens": 25}, 200),
+    (None, None),
+    ({"input_tokens": True, "output_tokens": 5}, None),
+])
+def test_codex_record_extracts_turn_completed_usage(tmp_path, usage, expected):
+    serializer = CodexSerializer()
+    product = serializer.serialize(AgentContext(turns=[Prompt("hello")]), tmp_path)
+    cfg = AgentConfigBuilder().env.workspace(tmp_path).provider.provider(
+        ProviderSpec("openai", ApiFormat.OPENAI, "https://example.org/v1", "secret")
+    ).provider.model(ModelSpec("openai", ApiFormat.OPENAI, "gpt-5")).harness.name("codex").build()
+    try:
+        harness = CodexHarnessFactory.getHarness(cfg)
+        line = json.dumps({"type": "turn.completed", "usage": usage})
+        harness._record(product, line, lambda *args, **kwargs: None)
+        assert product.token_usage == expected
+    finally:
+        cfg.close()

@@ -361,6 +361,10 @@ class OpenCodeHarness(Harness):
                     continue
                 if info.get("role") != "assistant" or not isinstance(parts := item.get("parts"), list):
                     continue
+                if not hctx.recordTokenUsage(info.get("tokens")):
+                    for part in parts:
+                        if isinstance(part, dict) and part.get("type") == "step-finish":
+                            hctx.recordTokenUsage(part.get("tokens"))
                 identity = (info.get("providerID"), info.get("modelID"))
                 for part in parts:
                     state = part.get("state") if isinstance(part, dict) else None

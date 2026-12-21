@@ -550,7 +550,7 @@ def test_gateway_discovery_and_validation(monkeypatch):
 
 
 @pytest.mark.unit
-def test_provider_discovery_try_efforts_best_effort(monkeypatch):
+def test_provider_discovery_fetch_details_best_effort(monkeypatch):
     import agentrig.utils.configbuilder as module
 
     class Response:
@@ -575,6 +575,8 @@ def test_provider_discovery_try_efforts_best_effort(monkeypatch):
         seen_requests.append((request.full_url, request.data))
         if request.full_url.endswith("/models"):
             return Response(b'{"data":[{"id":"gpt-6"},{"id":"plain"},{"id":"unrelated"},{"id":"offline"}]}')
+        if request.full_url == "https://models.dev/api.json":
+            raise URLError("offline")
         payload = Json.loads(request.data.decode("utf-8"))
         name = payload["model"]
         if name == "gpt-6":
@@ -600,9 +602,10 @@ def test_provider_discovery_try_efforts_best_effort(monkeypatch):
         raise URLError("timeout")
 
     monkeypatch.setattr(module, "urlopen", open_url)
+    monkeypatch.setattr(harness, "__all__", [])
 
     openai_spec = ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")
-    discovered = ProviderConfigBuilder.getProvidedModelList(openai_spec, try_efforts=True)
+    discovered = ProviderConfigBuilder.getProvidedModelList(openai_spec, fetch_details=True)
     assert discovered == (
         ModelSpec("vendor", ApiFormat.OPENAI, "gpt-6", ("none", "minimal", "low", "medium", "high", "xhigh", "max")),
         ModelSpec("vendor", ApiFormat.OPENAI, "plain"),
@@ -614,12 +617,181 @@ def test_provider_discovery_try_efforts_best_effort(monkeypatch):
 
     seen_requests.clear()
     compat_spec = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")
-    compat_discovered = ProviderConfigBuilder.getProvidedModelList(compat_spec, try_efforts=True)
+    compat_discovered = ProviderConfigBuilder.getProvidedModelList(compat_spec, fetch_details=True)
     assert compat_discovered[0].efforts == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     assert {url for url, data in seen_requests if data is not None} == {"https://example.test/v1/chat/completions"}
 
     with pytest.raises(TypeError):
-        ProviderConfigBuilder.getProvidedModelList(openai_spec, try_efforts="yes")
+        ProviderConfigBuilder.getProvidedModelList(openai_spec, fetch_details="yes")
+
+
+@pytest.mark.unit
+def test_provider_discovery_passive_extracts_extension_fields_without_extra_requests(monkeypatch):
+    import agentrig.utils.configbuilder as module
+
+    seen_urls = []
+
+    class FakeResponse:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self, size=-1):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def open_url(request, timeout=None):
+        seen_urls.append(request.full_url)
+        return FakeResponse(json.dumps({
+            "data": [
+                {"id": "m1", "context_window": 200000, "max_output_tokens": 16384},
+                {"id": "m2", "context_length": 128000, "max_completion_tokens": 8192},
+                {"id": "m3", "max_model_len": 64000, "max_tokens": 4096},
+                {"id": "m4", "limit": {"context": 32000, "output": 2048}},
+                {"id": "m5", "max_context_length": "bad", "max_input_tokens": 16000,
+                 "top_provider": {"max_completion_tokens": 1024}},
+                {"id": "m6", "context_window": 0, "max_tokens": True},
+            ]
+        }).encode("utf-8"))
+
+    monkeypatch.setattr(module, "urlopen", open_url)
+    spec = ProviderSpec("vendor", ApiFormat.OPENAI_COMPATIBLE, "https://example.test/v1", "secret")
+    models = ProviderConfigBuilder.getProvidedModelList(spec, fetch_details=False)
+    assert seen_urls == ["https://example.test/v1/models"]
+    assert [(m.name, m.context_window, m.max_tokens, m.efforts) for m in models] == [
+        ("m1", 200000, 16384, ()),
+        ("m2", 128000, 8192, ()),
+        ("m3", 64000, 4096, ()),
+        ("m4", 32000, 2048, ()),
+        ("m5", 16000, 1024, ()),
+        ("m6", None, None, ()),
+    ]
+
+
+@pytest.mark.unit
+def test_provider_discovery_fetch_details_merges_models_dev_and_local_harness_precedence(monkeypatch, factory):
+    import agentrig.utils.configbuilder as module
+
+    class FakeResponse:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self, size=-1):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def make_http_error(url, code, body):
+        return HTTPError(url, code, "Bad Request", {}, io.BytesIO(body.encode("utf-8")))
+
+    models_dev_payload = {
+        "openai": {
+            "models": {
+                "gpt-5": {
+                    "id": "gpt-5",
+                    "limit": {"context": 400000, "output": 128000},
+                    "variants": {"low": {}, "medium": {}, "high": {}},
+                },
+                "openai/prefixed": {
+                    "id": "openai/prefixed",
+                    "limit": {"context": 256000, "output": 32000},
+                    "variants": {"minimal": {}, "high": {}},
+                },
+                "gw-wins": {
+                    "id": "gw-wins",
+                    "limit": {"context": 111, "output": 222},
+                    "variants": {"low": {}},
+                },
+            }
+        }
+    }
+
+    local_models = (
+        ModelSpec("test", ApiFormat.OPENAI, "local-only", ("low", "high"), None, 300000, 16000),
+        ModelSpec("test", ApiFormat.OPENAI, "gw-wins", ("max",), None, 333, 444),
+        ModelSpec("test", ApiFormat.OPENAI, "gpt-5", ("fallback",), None, 999, 888),
+    )
+    monkeypatch.setattr(factory, "getProvidedModelList", classmethod(lambda cls: local_models))
+
+    def open_url(request, timeout=None):
+        if request.full_url == "https://example.test/v1/models":
+            return FakeResponse(json.dumps({
+                "data": [
+                    {"id": "gpt-5"},
+                    {"id": "vendor/prefixed"},
+                    {"id": "gw-wins", "context_window": 900000, "max_output_tokens": 50000},
+                    {"id": "local-only"},
+                    {"id": "unknown-model"},
+                ]
+            }).encode("utf-8"))
+        if request.full_url == "https://models.dev/api.json":
+            return FakeResponse(json.dumps(models_dev_payload).encode("utf-8"))
+        payload = Json.loads(request.data.decode("utf-8"))
+        if payload["model"] == "gw-wins":
+            body = json.dumps({
+                "error": {
+                    "message": "Invalid value: '__agentrig_probe__'. Supported values are: 'medium', 'xhigh'.",
+                    "param": "reasoning.effort",
+                }
+            })
+            raise make_http_error(request.full_url, 400, body)
+        return FakeResponse(b"{}")
+
+    monkeypatch.setattr(module, "urlopen", open_url)
+    spec = ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")
+    models = {m.name: m for m in ProviderConfigBuilder.getProvidedModelList(spec, fetch_details=True)}
+    assert models["gpt-5"] == ModelSpec("vendor", ApiFormat.OPENAI, "gpt-5", ("low", "medium", "high"), None, 400000, 128000)
+    assert models["vendor/prefixed"] == ModelSpec("vendor", ApiFormat.OPENAI, "vendor/prefixed", ("minimal", "high"), None, 256000, 32000)
+    assert models["gw-wins"] == ModelSpec("vendor", ApiFormat.OPENAI, "gw-wins", ("medium", "xhigh"), None, 900000, 50000)
+    assert models["local-only"] == ModelSpec("vendor", ApiFormat.OPENAI, "local-only", ("low", "high"), None, 300000, 16000)
+    assert models["unknown-model"] == ModelSpec("vendor", ApiFormat.OPENAI, "unknown-model", (), None, None, None)
+
+
+@pytest.mark.unit
+def test_provider_discovery_models_dev_failure_falls_back_to_local_harness(monkeypatch, factory):
+    import agentrig.utils.configbuilder as module
+
+    class FakeResponse:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self, size=-1):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        factory,
+        "getProvidedModelList",
+        classmethod(lambda cls: (
+            ModelSpec("test", ApiFormat.OPENAI, "m-local", ("low", "high"), None, 128000, 8192),
+        )),
+    )
+
+    def open_url(request, timeout=None):
+        if request.full_url == "https://example.test/v1/models":
+            return FakeResponse(json.dumps({"data": [{"id": "m-local"}, {"id": "m-miss"}]}).encode("utf-8"))
+        if request.full_url == "https://models.dev/api.json":
+            raise URLError("models.dev unreachable")
+        return FakeResponse(b"{}")
+
+    monkeypatch.setattr(module, "urlopen", open_url)
+    spec = ProviderSpec("vendor", ApiFormat.OPENAI, "https://example.test/v1", "secret")
+    models = {m.name: m for m in ProviderConfigBuilder.getProvidedModelList(spec, fetch_details=True)}
+    assert models["m-local"] == ModelSpec("vendor", ApiFormat.OPENAI, "m-local", ("low", "high"), None, 128000, 8192)
+    assert models["m-miss"] == ModelSpec("vendor", ApiFormat.OPENAI, "m-miss", (), None, None, None)
 
 
 @pytest.mark.unit
@@ -849,9 +1021,14 @@ def test_provider_model_discovery_forwards_custom_headers(monkeypatch):
         (),
         {"x-api-vkey": "vk-secret"},
     )
-    models = ProviderConfigBuilder.getProvidedModelList(spec, try_efforts=True)
+    models = ProviderConfigBuilder.getProvidedModelList(spec, fetch_details=True)
     assert [m.name for m in models] == ["m1"]
-    assert len(seen_headers) == 2
-    for _, headers in seen_headers:
+    gateway_requests = [(url, headers) for url, headers in seen_headers if url.startswith("https://example.test/")]
+    models_dev_requests = [(url, headers) for url, headers in seen_headers if url == "https://models.dev/api.json"]
+    assert len(gateway_requests) == 2
+    for _, headers in gateway_requests:
         assert headers["authorization"] == "Bearer jwt-secret"
         assert headers["x-api-vkey"] == "vk-secret"
+    for _, headers in models_dev_requests:
+        assert "authorization" not in headers
+        assert "x-api-vkey" not in headers

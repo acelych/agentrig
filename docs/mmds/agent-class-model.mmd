@@ -479,6 +479,34 @@ classDiagram
             +definitions(allowed) List~Mapping~$
         }
     }
+    namespace CodexProduct {
+        class CodexHarnessFactory {
+            +validThreadId(value) bool$
+        }
+        class CodexSerializer {
+            -_textMaterial(value, workspace) String
+            -_system(persist, workspace) Optional~String~
+            -_content(content, workspace, skills, current=False) Tuple~String,Tuple~File~
+            -_responseItem(turn, workspace, skills, ordinal) Mapping | Tuple~Mapping~
+            -_threadId(context) String
+            -_eventTurn(event) TurnContext
+        }
+        class CodexContext {
+            +system : Optional~String~
+            +rollout : Tuple~Mapping~
+            +prompt : String
+            +files : Tuple~File~
+            +workspace : Path
+            +events : List~Mapping~
+            +thread_id : Optional~String~
+        }
+        class CodexHarness {
+            -_record(hctx, line)
+            -_config(hctx, directory)
+            -_writeRollout(hctx, run_dir)
+            -_runRoot() Optional~Path~
+        }
+    }
     namespace Exec {
         class Execution {
             +cfg : AgentConfig
@@ -661,6 +689,9 @@ classDiagram
     %% relation: NativeHarness --|> Harness
     %% relation: NativeSerializer --|> HarnessSerializer
     %% relation: NativeContext --|> HarnessContext
+    %% relation: CodexHarness --|> Harness
+    %% relation: CodexSerializer --|> HarnessSerializer
+    %% relation: CodexContext --|> HarnessContext
     OpenCodeHarnessFactory --|> HarnessFactory
     OpenCodeHarnessFactory ..> Json : 默认导入显式启用 JSONC
     OpenCodeHarnessFactory ..> OpenCodeHarness : creates
@@ -677,6 +708,13 @@ classDiagram
     NativeSerializer ..> ToolDesc : 编解码工具声明
     NativeSerializer ..> Json : 严格解析原生协议文本
     NativeHarness ..> NativeContext : executes
+    CodexHarnessFactory --|> HarnessFactory
+    CodexHarnessFactory ..> CodexHarness : creates
+    CodexHarnessFactory ..> CodexSerializer : creates
+    CodexSerializer ..> CodexContext : creates
+    CodexSerializer ..> File : prompt attachments
+    CodexHarness ..> CodexContext : executes and parses JSONL
+    CodexHarness ..> CodexHarnessFactory : validates thread IDs
     Execution --> AgentConfig : cfg
     Execution ..> ExecutionResult : «create»
     ExecutionResult --> Status : status

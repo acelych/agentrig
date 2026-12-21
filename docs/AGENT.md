@@ -213,3 +213,11 @@ NDJSON 是观测证据，不足以区分摘要与回答。核验 export 的会�
 ### 6.2 Native
 
 通过 `Execution` 运行独立 `python -I` 传输进程，凭据和附加头走 stdin。使用 OpenAI-compatible 非流式请求，逐次处理响应、工具请求和反馈；只运行明确授权的 `run_command`。支持推理字段差异，协议错误、截断与明确拒答不算成功。最后必须有有效回答。不能重放的压缩、工具或产品声明明确拒绝。
+
+### 6.3 Codex
+
+Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only` 或 `workspace-write`，默认前者）、可选非空 `profile` 和 `search` 布尔值；批准策略始终为 `never`，不接受交互批准或危险沙箱选项。`canExecuteCommands` 仅在 `workspace-write` 时为真。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。
+
+每轮由 `CodexSerializer` 从 `AgentContext` 重新生成最小产品私有输入：系统提示、指令文件和 `_resolveSkills()` 材料合并到临时 `model_instructions_file`，当前轮的 `File` 保持为对象直到 CLI `-i` 边界。声明工具无法无损表示时拒绝。首轮不带 rollout；有历史时生成包含 `session_meta` 与受支持 response item 的 rollout，并使用确定性 UUID-like thread ID。`CodexHarness` 不持有会话状态；它在 `cfg.env.owned_paths` 下创建本轮 `CODEX_HOME`，关闭 stdin，调用 `codex exec resume --ephemeral --json --skip-git-repo-check <thread_id> <prompt>`，随后有界删除临时目录。
+
+JSONL 只交付已完成且已核验的 reasoning、agent message 和 command execution。成功必须同时具备完整 agent message 与正常 `turn.completed`；取消、坏协议、运行失败和不支持的图片/PDF 分别保持真实终态。Codex 的 `turn.completed.usage` 不用于 `tokenUsage()`，该方法返回 `None`。

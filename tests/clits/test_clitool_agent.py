@@ -49,6 +49,32 @@ class Secondary(Submit):
     name = "stop_failure"
 
 
+class HookRecorder(Submit):
+    def hookInit(self, log, label, *, fail_before=False, fail_after=False):
+        self.log = log
+        self.label = label
+        self.fail_before = fail_before
+        self.fail_after = fail_after
+
+    def hookBeforeRun(self, context):
+        self.log.append(f"before:{self.label}")
+        if self.fail_before:
+            raise RuntimeError(f"before:{self.label}")
+
+    def hookAfterRun(self, context, result):
+        self.log.append(f"after:{self.label}")
+        if self.fail_after:
+            raise RuntimeError(f"after:{self.label}")
+
+
+class FirstHook(HookRecorder):
+    name = "first_hook"
+
+
+class SecondHook(HookRecorder):
+    name = "second_hook"
+
+
 class Projection(HarnessContext):
     def __init__(self, skills=None, request=None, *, turns=()):
         self.skills = skills
@@ -184,6 +210,58 @@ def test_cli_rounds_match_usage_and_leave_blueprint_and_persist_clean(builder, t
         assert Json.readFile(before) == Json.readFile(after)
 
     assert not socket_dir.exists()
+
+
+@pytest.mark.integration
+def test_round_hooks_are_ordered_and_after_failures_are_isolated(builder):
+    log = []
+    context = AgentContext()
+    with Agent(builder.clits.add(Submit).clits.add(FirstHook, log, "first").clits.add(
+        SecondHook, log, "second", fail_after=True
+    )) as agent:
+        result = agent.run(context, "1")
+
+    assert result.status is Status.FAILED
+    assert log == ["before:first", "before:second", "after:second", "after:first"]
+    assert len(context.turns) == 2
+
+
+@pytest.mark.integration
+def test_before_hook_failure_runs_reverse_cleanup_and_rolls_back_prompt(builder):
+    log = []
+    context = AgentContext()
+    with Agent(builder.clits.add(Submit).clits.add(FirstHook, log, "first").clits.add(
+        SecondHook, log, "second", fail_before=True
+    )) as agent:
+        result = agent.run(context, "1")
+
+    assert result.status is Status.FAILED
+    assert log == ["before:first", "before:second", "after:second", "after:first"]
+    assert context.turns == []
+
+
+@pytest.mark.integration
+def test_cancelled_round_still_runs_after_hooks(builder, monkeypatch):
+    ready, release = Event(), Event()
+
+    class BlockingProduct(Product):
+        def run(self, execution, hctx, emit):
+            ready.set()
+            if not release.wait(5):
+                return Status.TIMEOUT
+            return Status.SUCCEEDED
+
+    monkeypatch.setattr(Factory, "getHarness", lambda config: BlockingProduct(config, Serializer()))
+    log = []
+    with Agent(builder.clits.add(FirstHook, log, "first")) as agent:
+        result = agent.arun(AgentContext(), "1")
+        assert ready.wait(3)
+        agent.cancel()
+        release.set()
+        result.join()
+
+    assert result.status is Status.CANCELLED
+    assert log == ["before:first", "after:first"]
 
 
 @pytest.mark.integration

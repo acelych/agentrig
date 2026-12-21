@@ -19,6 +19,7 @@ from ..utils.config import AgentConfig
 from ..utils.misc import Json, JsonValue, Status
 
 if TYPE_CHECKING:
+    from ..utils.context import AgentContext
     from ..utils.result import AgentResult
 
 
@@ -65,6 +66,12 @@ class CliTool(ABC):
 
     def hookInit(self) -> None:
         """Initialize business state once; subclasses may declare business parameters."""
+
+    def hookBeforeRun(self, context: AgentContext) -> None:
+        """Prepare a tool's round-scoped projection before the Harness runs."""
+
+    def hookAfterRun(self, context: AgentContext, result: AgentResult) -> None:
+        """Finalize a tool's round-scoped state after all service cleanup."""
 
     @abstractmethod
     def schema(self) -> Mapping[str, object]:

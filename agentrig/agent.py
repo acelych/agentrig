@@ -134,13 +134,20 @@ class Agent:
             raise
 
         launched = False
+        prompt_rolled_back = False
+
+        def rollbackPrompt():
+            nonlocal prompt_rolled_back
+            if prompt_rolled_back:
+                return
+            if (len(context.turns) == round_start + 1
+                    and context.turns[round_start] is prompt):
+                del context.turns[round_start]
+            prompt_rolled_back = True
 
         def finish(status):
             with self._cancel_lock, result._condition:
                 try:
-                    if (len(context.turns) == round_start + 1
-                            and context.turns[round_start] is prompt):
-                        del context.turns[round_start]
                     if cli_skill is not None and skills.get(_CLI_SKILL) is cli_skill:
                         del skills[_CLI_SKILL]
                     self._closing = any(
@@ -177,6 +184,7 @@ class Agent:
                 if not launched:
                     return
             started = []
+            before_called = []
             cleanup_done = Event()
             cancel_errors = []
             cancel_worker = None
@@ -219,7 +227,16 @@ class Agent:
                 if self.exe.cancellationRequested():
                     status = Status.CANCELLED
                 else:
-                    status = self.harness(self.exe, context, result)
+                    for tool in self.clits.values():
+                        if self.exe.cancellationRequested():
+                            status = Status.CANCELLED
+                            break
+                        before_called.append(tool)
+                        tool.hookBeforeRun(context)
+                    if self.exe.cancellationRequested():
+                        status = Status.CANCELLED
+                    else:
+                        status = self.harness(self.exe, context, result)
             except BaseException as error:
                 status = workerFailure(error)
             finally:
@@ -251,7 +268,17 @@ class Agent:
                 except BaseException:
                     status = Status.FAILED
                 finally:
-                    finish(status)
+                    try:
+                        rollbackPrompt()
+                        for tool in reversed(before_called):
+                            try:
+                                tool.hookAfterRun(context, result)
+                            except BaseException:
+                                status = Status.FAILED
+                    except BaseException:
+                        status = Status.FAILED
+                    finally:
+                        finish(status)
 
         launch_error = None
         with result._condition:
@@ -262,6 +289,7 @@ class Agent:
                 launched = False
                 launch_error = error
         if launch_error is not None:
+            rollbackPrompt()
             finish(Status.CANCELLED if isinstance(launch_error, KeyboardInterrupt) else Status.FAILED)
             if not isinstance(launch_error, Exception):
                 raise launch_error

@@ -565,12 +565,45 @@ classDiagram
             +CliTool(cfg, *args, **kwargs)
             +__init_subclass__(**kwargs)$
             +hookInit(*args, **kwargs)
+            +hookBeforeRun(context : AgentContext)
+            +hookAfterRun(context : AgentContext, result : AgentResult)
             +schema() Mapping*
             +hookQuery() Object
             +hookReply(data) Object
             +fetch(result : AgentResult) CliToolResult$
             +start(socket_path : Path) CliToolResult
             +stop(cancel=False) CliToolResult
+        }
+        class MemoryRecallTool {
+            +name : String
+            +desc : String
+            +path : Path
+            +overflow_ratio : Float
+            +keep_recent_rounds : Integer
+            +max_working_rounds : Optional~Integer~
+            +recall_capacity : Integer
+            +default_top_k : Integer
+            -_lock : RLock
+            -_recall : List~Mapping~
+            -_injected_instruction : Optional~String~
+            -_next_seq : Integer
+            +hookInit(path, *, overflow_ratio=0.75, keep_recent_rounds=4, max_working_rounds=None, recall_capacity=6, default_top_k=3)
+            +schema() Mapping
+            +hookBeforeRun(context : AgentContext)
+            +hookReply(data) Object
+            +hookAfterRun(context : AgentContext, result : AgentResult)
+            -_newHistoryFile(directory) Path
+            -_readNextSeq() Integer
+            -_readRecords() List~Mapping~
+            -_tokenize(text) List~String~
+            -_rankRecords(records, query, top_k) List~Mapping~
+            -_remember(record)
+            -_removeInjectedInstruction(context)
+            -_roundGroups(turns) List~List~TurnContext~~
+            -_shouldArchive(result, round_count) Boolean
+            -_archiveRecords(context, groups) List~Mapping~
+            -_textValue(turns) String
+            -_appendRecords(records)
         }
     }
     Agent *-- AgentConfig : cfg
@@ -592,6 +625,11 @@ classDiagram
     CliTool ..> Json : 解析 IPC 帧／校验提交与回调值
     CliTool o-- "0..1" CliToolResult : 当前轮记录
     CliToolResult --> Status : status
+    MemoryRecallTool --|> CliTool
+    CliTool ..> AgentContext : hookBeforeRun
+    CliTool ..> AgentContext : hookAfterRun
+    CliTool ..> AgentResult : hookAfterRun
+    MemoryRecallTool ..> Prompt : _roundGroups
     AgentConfig *-- EnvConfig : env
     AgentConfig *-- HarnessConfig : harness
     AgentConfig *-- ProviderConfig : provider

@@ -168,7 +168,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **临时技能只服务于本次执行投影。** Agent 在独占上下文时为执行提供 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记执行所需技能，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
 
-**记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
+**记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。每轮在确认未取消后，Agent 按工具登记顺序调用 `hookBeforeRun(context)`；轮后在所有工具服务和取消监视线程彻底结束、且无主输出的暂存 Prompt 已回滚之后，按已调用工具的逆序调用 `hookAfterRun(context, result)`。轮前钩子失败不跳过已调用工具的轮后清理，轮后单个钩子失败也不阻断其余清理，并使本轮失败。详见[工具与校验协议](guide/06-clitool.md)。
 
 **服务故障与清理重试。** `CliTool` 负责启动回滚和资源回收。只有 `FAILED_CLEANUP` 可在清理重试成功后恢复为 `SUCCEEDED` 或 `CANCELLED`。服务故障即使同时遇到清理失败，也保持 `FAILED`；关闭后保留故障与业务拒收诊断。已回收的服务故障不阻止关闭。主会话的失败终态不随工具清理重试改变。
 

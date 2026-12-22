@@ -14,7 +14,7 @@ from threading import RLock
 from uuid import uuid4
 
 from ...clits import CliTool
-from ....utils.context import AgentContext, Prompt
+from ....utils.context import AgentContext, Compaction, Prompt
 from ....utils.misc import Json
 
 
@@ -151,7 +151,21 @@ class MemoryRecallTool(CliTool):
             groups = self._roundGroups(context.turns)
             if not self._shouldArchive(result, len(groups)) or len(groups) <= self.keep_recent_rounds:
                 return
-            old_groups = groups[:-self.keep_recent_rounds]
+            cut = len(groups) - self.keep_recent_rounds
+            while cut > 0:
+                archived_ids = {turn.id for group in groups[:cut] for turn in group}
+                kept_refs = {
+                    turn.replaces_through
+                    for group in groups[cut:]
+                    for turn in group
+                    if isinstance(turn, Compaction)
+                }
+                if not (archived_ids & kept_refs):
+                    break
+                cut -= 1
+            if cut == 0:
+                return
+            old_groups = groups[:cut]
             records = self._archiveRecords(context, old_groups)
             self._appendRecords(records)
             removed = sum(len(group) for group in old_groups)

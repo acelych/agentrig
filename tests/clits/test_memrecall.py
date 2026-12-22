@@ -315,3 +315,48 @@ def test_agent_memrecall_round_trip_archives_recalls_and_projects_across_four_ro
         )
 
     assert context.persist.instructions == ["caller instruction"]
+
+
+def test_memrecall_preserves_compaction_reference_integrity(tmp_path):
+    from agentrig.utils.context import Compaction
+    from agentrig.utils.result import AgentResult
+
+    history = tmp_path / "compaction.jsonl"
+    builder = AgentConfigBuilder().env.workspace(tmp_path)
+    builder.provider.provider(ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "key"))
+    builder.provider.model(ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", context_window=100))
+    with builder.build() as cfg:
+        tool = MemoryRecallTool(cfg, history, overflow_ratio=0.75, keep_recent_rounds=2)
+
+    p1 = Prompt("r1")
+    a1 = Answer("a1")
+    p2 = Prompt("r2")
+    a2 = Answer("a2")
+    p3 = Prompt("r3")
+    c3 = Compaction("summary", a2.id)
+    a3 = Answer("a3")
+    p4 = Prompt("r4")
+    a4 = Answer("a4")
+
+    context = AgentContext(turns=[p1, a1, p2, a2, p3, c3, a3, p4, a4])
+    result = AgentResult()
+    result.token_usage = 90
+
+    tool.hookAfterRun(context, result)
+    context.validate()
+    # Round 1 is archived safely; round 2 is retained because round 3's Compaction references a2.
+    assert [turn.content for turn in context.turns if isinstance(turn, Prompt)] == ["r2", "r3", "r4"]
+    records = [json.loads(line) for line in history.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert [turn["id"] for turn in records[0]["turns"]] == [p1.id, a1.id]
+
+    # When Compaction references round 1 directly, archiving cannot cut round 1 without breaking validate().
+    history2 = tmp_path / "compaction2.jsonl"
+    with builder.build() as cfg:
+        tool2 = MemoryRecallTool(cfg, history2, overflow_ratio=0.75, keep_recent_rounds=2)
+    c2 = Compaction("summary", a1.id)
+    context2 = AgentContext(turns=[p1, a1, p2, c2, a2, p3, a3])
+    tool2.hookAfterRun(context2, result)
+    context2.validate()
+    assert [turn.content for turn in context2.turns if isinstance(turn, Prompt)] == ["r1", "r2", "r3"]
+    assert not history2.exists()

@@ -97,10 +97,6 @@ class MemoryFactory(HarnessFactory):
         pass
 
     @classmethod
-    def canExecuteCommands(cls, builder):
-        return True
-
-    @classmethod
     def getHarness(cls, config):
         return MemoryHarness(config, MemorySerializer())
 

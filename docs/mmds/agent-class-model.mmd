@@ -159,6 +159,10 @@ classDiagram
         class HarnessConfig {
             +name : String
             +options : Mapping~String,Object~
+            +auto_compact : Optional~bool~
+            +allow_commands : Optional~bool~
+            +allow_web : Optional~bool~
+            +allow_subagents : Optional~bool~
         }
         class CliToolConfig {
             +CliToolConfig(tools=None, socket_dir=None, env_vals=None, paths=())
@@ -379,8 +383,16 @@ classDiagram
             +root : AgentConfigBuilder
             -_name : String
             -_options : Dict~String,Object~
+            -_auto_compact : Optional~bool~
+            -_allow_commands : Optional~bool~
+            -_allow_web : Optional~bool~
+            -_allow_subagents : Optional~bool~
             +name(value=_UNSET, *, default=False)
             +options(value)
+            +auto_compact(value=_UNSET)
+            +allow_commands(value=_UNSET)
+            +allow_web(value=_UNSET)
+            +allow_subagents(value=_UNSET)
             +default(target) AgentConfigBuilder
             +resolveFactory(target=None) Type~HarnessFactory~
             +validate()
@@ -394,8 +406,6 @@ classDiagram
             +canCfgBuilderWorks(builder)$*
             +setCfgBuilderOptions(cfg_builder : AgentConfigBuilder, default=False)$*
             +getProvidedModelList() Tuple~ModelSpec~$
-            +getHarnessOptions() Optional~Mapping~$
-            +canExecuteCommands(builder) bool$
             +getPosixRuntimePaths(executable) Tuple~Path~$
             +getRequiredPaths(env_vals, home_cache) Tuple&lt;Tuple~Path,bool~&gt;$
             +getOwnedPaths(env_vals, home_cache) Tuple~Path~$
@@ -564,6 +574,8 @@ classDiagram
             -_cancel_requested : Event
             +CliTool(cfg, *args, **kwargs)
             +__init_subclass__(**kwargs)$
+            +hookConfigure(builder : AgentConfigBuilder, *args, **kwargs)$
+            +hookValidate(builder : AgentConfigBuilder, *args, **kwargs)$
             +hookInit(*args, **kwargs)
             +hookBeforeRun(context : AgentContext)
             +hookAfterRun(context : AgentContext, result : AgentResult)
@@ -594,6 +606,7 @@ classDiagram
     CliTool ..> Json : 解析 IPC 帧／校验提交与回调值
     CliTool o-- "0..1" CliToolResult : 当前轮记录
     CliToolResult --> Status : status
+    CliTool ..> AgentConfigBuilder : hookConfigure／hookValidate
     CliTool ..> AgentContext : hookBeforeRun
     CliTool ..> AgentContext : hookAfterRun
     CliTool ..> AgentResult : hookAfterRun
@@ -619,7 +632,7 @@ classDiagram
     HarnessConfigBuilder ..> AgentConfigBuilder : 默认装配返回根构建器
     HarnessConfigBuilder ..> HarnessFactory : 解析与校验产品工厂
     HarnessConfigBuilder ..> Json : 校验选项快照
-    CliToolConfigBuilder ..> HarnessFactory : 校验产品可执行命令
+    CliToolConfigBuilder ..> HarnessFactory : 查询 POSIX 运行时路径
     CliToolConfigBuilder ..> CliToolConfig : build 候选
     CliToolConfigBuilder ..> CliTool : 仅登记类型与业务参数
     ProviderConfigBuilder *-- "0..1" ProviderSpec : provider

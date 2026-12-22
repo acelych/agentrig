@@ -36,7 +36,6 @@ def test_abstract_contracts_and_factory_defaults():
     assert HarnessFactory.getProvidedModelList() == ()
     assert HarnessFactory.getRequiredPaths({}, Path("/cache")) == ()
     assert HarnessFactory.getOwnedPaths({}, Path("/cache")) == ()
-    assert HarnessFactory.getHarnessOptions() is None
     assert {state.name for state in HarnessState} == {"READY", "RUNNING", "CLOSING", "CLOSED", "FAULTED"}
 
 

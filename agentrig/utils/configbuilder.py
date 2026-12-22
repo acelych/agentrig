@@ -26,7 +26,11 @@ if TYPE_CHECKING:
     from ..clits import CliTool
 
 _UNSET = object()
-_HOME_CONFIG_KEYS = {"provider_config", "default_harness", "default_model", "default_options"}
+_HARNESS_ABSTRACT_FIELDS = ("auto_compact", "allow_commands", "allow_web", "allow_subagents")
+_HOME_CONFIG_KEYS = {
+    "provider_config", "default_harness", "default_model", "default_options",
+    "default_auto_compact", "default_allow_commands", "default_allow_web", "default_allow_subagents",
+}
 
 
 class EnvConfigBuilder:
@@ -519,14 +523,32 @@ class HarnessConfigBuilder:
         self.root = root
         self._name = "native" if source is None else source.name()
         self._options = {} if source is None else source.options()
+        self._auto_compact = None if source is None else source.auto_compact()
+        self._allow_commands = None if source is None else source.allow_commands()
+        self._allow_web = None if source is None else source.allow_web()
+        self._allow_subagents = None if source is None else source.allow_subagents()
 
     def validate(self) -> None:
         self.resolveFactory()
         Json.validate(self._options)
+        for field_name, value in (
+            ("auto_compact", self._auto_compact),
+            ("allow_commands", self._allow_commands),
+            ("allow_web", self._allow_web),
+            ("allow_subagents", self._allow_subagents),
+        ):
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"Harness {field_name} must be a boolean or None")
 
     def build(self) -> HarnessConfig:
         self.validate()
-        return HarnessConfig(self._name, self._options)
+        return HarnessConfig(
+            self._name, self._options,
+            auto_compact=self._auto_compact,
+            allow_commands=self._allow_commands,
+            allow_web=self._allow_web,
+            allow_subagents=self._allow_subagents,
+        )
 
     def name(self, value=_UNSET, *, default=False):
         if value is _UNSET:
@@ -555,6 +577,38 @@ class HarnessConfigBuilder:
         if value is None:
             raise ValueError("Harness options must be a JSON object")
         self._options.update(plain(HarnessConfig(self._name, value).options))
+        return self.root
+
+    def auto_compact(self, value=_UNSET):
+        if value is _UNSET:
+            return self._auto_compact
+        if value is not None and type(value) is not bool:
+            raise ValueError("Harness auto_compact must be a boolean or None")
+        self._auto_compact = value
+        return self.root
+
+    def allow_commands(self, value=_UNSET):
+        if value is _UNSET:
+            return self._allow_commands
+        if value is not None and type(value) is not bool:
+            raise ValueError("Harness allow_commands must be a boolean or None")
+        self._allow_commands = value
+        return self.root
+
+    def allow_web(self, value=_UNSET):
+        if value is _UNSET:
+            return self._allow_web
+        if value is not None and type(value) is not bool:
+            raise ValueError("Harness allow_web must be a boolean or None")
+        self._allow_web = value
+        return self.root
+
+    def allow_subagents(self, value=_UNSET):
+        if value is _UNSET:
+            return self._allow_subagents
+        if value is not None and type(value) is not bool:
+            raise ValueError("Harness allow_subagents must be a boolean or None")
+        self._allow_subagents = value
         return self.root
 
     def default(self, target=None):
@@ -602,6 +656,7 @@ class CliToolConfigBuilder:
         name = tool_type.name
         if name in self._tools:
             raise ValueError(f"Duplicate CLI tool name: {name!r}")
+        tool_type.hookConfigure(self.root, *args, **kwargs)
         self._tools[name] = (tool_type, args, kwargs)
         return self.root
 
@@ -620,8 +675,8 @@ class CliToolConfigBuilder:
         }
 
     def validate(self) -> None:
-        if self._tools and not self.root.harness.resolveFactory().canExecuteCommands(self.root):
-            raise ValueError("CLI tools require explicit Harness command execution permission")
+        for tool_type, args, kwargs in self._tools.values():
+            tool_type.hookValidate(self.root, *args, **kwargs)
 
     def build(self) -> CliToolConfig:
         self.validate()
@@ -733,6 +788,14 @@ class AgentConfigBuilder:
         builder.harness.default(document.get("default_harness"))
         if (saved_options := document.get("default_options")) is not None:
             builder.harness.options(saved_options)
+        if "default_auto_compact" in document:
+            builder.harness.auto_compact(document["default_auto_compact"])
+        if "default_allow_commands" in document:
+            builder.harness.allow_commands(document["default_allow_commands"])
+        if "default_allow_web" in document:
+            builder.harness.allow_web(document["default_allow_web"])
+        if "default_allow_subagents" in document:
+            builder.harness.allow_subagents(document["default_allow_subagents"])
         if "default_model" in document:
             value = document["default_model"]
             builder.provider.model(None if value is None else ModelSpec.fromJson(value))
@@ -778,6 +841,14 @@ class AgentConfigBuilder:
                 "default_model": None if model is None else model.toJson(),
                 "default_options": self.harness.options(),
             }
+            for field_name, value in (
+                ("auto_compact", self.harness.auto_compact()),
+                ("allow_commands", self.harness.allow_commands()),
+                ("allow_web", self.harness.allow_web()),
+                ("allow_subagents", self.harness.allow_subagents()),
+            ):
+                if value is not None:
+                    document[f"default_{field_name}"] = value
             Json.validate(document)
             os.fchmod(fd, 0o700)
             Json.writeFile(home / "config.json", document)
@@ -820,9 +891,15 @@ class AgentConfigBuilder:
         ):
             raise ValueError("Configuration env.paths entries must be [path, writable] pairs")
         harness_doc = document["harness"]
-        if not isinstance(harness_doc, Mapping) or set(harness_doc) != {"name", "options"}:
-            raise ValueError("Configuration harness requires name and options")
-        harness = HarnessConfig(harness_doc["name"], harness_doc["options"])
+        allowed_harness_keys = {"name", "options", *_HARNESS_ABSTRACT_FIELDS}
+        if (not isinstance(harness_doc, Mapping)
+                or not {"name", "options"} <= set(harness_doc)
+                or set(harness_doc) - allowed_harness_keys):
+            raise ValueError("Configuration harness requires name and options and optional abstract flags")
+        harness = HarnessConfig(
+            harness_doc["name"], harness_doc["options"],
+            **{field_name: harness_doc.get(field_name) for field_name in _HARNESS_ABSTRACT_FIELDS},
+        )
         provider_raw = document["provider_config"]
         if isinstance(provider_raw, list):
             if len(provider_raw) > 1:
@@ -834,11 +911,30 @@ class AgentConfigBuilder:
                 .env.workspace(env["workspace"]).env.paths(env["paths"])
                 .env.env_vals(env["env_vals"]).env.mode(env["mode"])
                 .harness.name(harness.name).harness.options(harness_doc["options"])
+                .harness.auto_compact(harness.auto_compact)
+                .harness.allow_commands(harness.allow_commands)
+                .harness.allow_web(harness.allow_web)
+                .harness.allow_subagents(harness.allow_subagents)
                 .provider.provider(spec).provider.model(model))
 
     def save(self, path):
         workspace, model, provider = self.env.workspace(), self.provider.model(), self.provider.provider()
-        harness = HarnessConfig(self.harness.name(), self.harness.options())
+        harness = HarnessConfig(
+            self.harness.name(), self.harness.options(),
+            auto_compact=self.harness.auto_compact(),
+            allow_commands=self.harness.allow_commands(),
+            allow_web=self.harness.allow_web(),
+            allow_subagents=self.harness.allow_subagents(),
+        )
+        harness_doc = {"name": harness.name, "options": self.harness.options()}
+        for field_name, value in (
+            ("auto_compact", harness.auto_compact),
+            ("allow_commands", harness.allow_commands),
+            ("allow_web", harness.allow_web),
+            ("allow_subagents", harness.allow_subagents),
+        ):
+            if value is not None:
+                harness_doc[field_name] = value
         Json.writeFile(path, {
             "env": {
                 "workspace": None if workspace is None else str(workspace),
@@ -846,7 +942,7 @@ class AgentConfigBuilder:
                 "env_vals": self.env.env_vals(),
                 "mode": self.env.mode(),
             },
-            "harness": {"name": harness.name, "options": self.harness.options()},
+            "harness": harness_doc,
             "provider_config": None if provider is None else provider.toJson(),
             "model": None if model is None else model.toJson(),
         })

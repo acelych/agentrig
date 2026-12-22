@@ -86,18 +86,25 @@ class CodexHarness(Harness):
         spec = self.cfg.provider.spec
         if model is None or spec is None:
             raise ValueError("Codex requires a provider and model")
-        sandbox_mode = self.cfg.harness.options["sandbox"]
+        options = self.cfg.harness.options
+        if "sandbox" in options:
+            sandbox_mode = options["sandbox"]
+        else:
+            sandbox_mode = "danger-full-access" if self.cfg.harness.allow_commands is True else "read-only"
         if self.cfg.env.mode == "sandbox" and sandbox_mode == "workspace-write":
             sandbox_mode = "danger-full-access"
+        search_enabled = options["search"] if "search" in options else (self.cfg.harness.allow_web is True)
         lines = [
             f'model = {json.dumps(model.name)}',
             f'model_provider = {json.dumps(spec.name)}',
             'approval_policy = "never"',
             f'sandbox_mode = {json.dumps(sandbox_mode)}',
         ]
+        if self.cfg.harness.auto_compact is False:
+            lines.append("model_auto_compact_token_limit = 1000000000")
         if model.effort:
             lines.append(f'model_reasoning_effort = {json.dumps(model.effort)}')
-        if self.cfg.harness.options.get("search"):
+        if search_enabled:
             lines.append('web_search = "live"')
         if hctx.system is not None:
             lines.append(f'model_instructions_file = {json.dumps(str(directory / "model-instructions.md"), ensure_ascii=False)}')
@@ -257,20 +264,29 @@ class CodexHarnessFactory(HarnessFactory):
 
     @classmethod
     def setCfgBuilderOptions(cls, cfg_builder, default=False):
-        current = dict(cfg_builder.harness.options())
-        current.setdefault("sandbox", "read-only")
-        current.setdefault("search", False)
-        cfg_builder.harness.options(current)
+        return None
 
     @classmethod
     def canCfgBuilderWorks(cls, builder):
         options = builder.harness.options()
         if set(options) - {"sandbox", "search"}:
             raise ValueError("Codex configuration has invalid harness.options")
-        if options.get("sandbox", "read-only") not in {"read-only", "workspace-write", "danger-full-access"}:
+        if "sandbox" in options and options["sandbox"] not in {"read-only", "workspace-write", "danger-full-access"}:
             raise ValueError("Codex configuration has invalid sandbox")
-        if type(options.get("search", False)) is not bool:
+        if "search" in options and type(options["search"]) is not bool:
             raise ValueError("Codex configuration has invalid search")
+        allow_commands = builder.harness.allow_commands()
+        if allow_commands is not None and "sandbox" in options:
+            sandbox = options["sandbox"]
+            if allow_commands is True and sandbox == "read-only":
+                raise ValueError("Codex harness.allow_commands=True conflicts with options.sandbox='read-only'")
+            if allow_commands is False and sandbox in {"workspace-write", "danger-full-access"}:
+                raise ValueError(f"Codex harness.allow_commands=False conflicts with options.sandbox={sandbox!r}")
+        allow_web = builder.harness.allow_web()
+        if allow_web is not None and "search" in options and options["search"] is not allow_web:
+            raise ValueError(f"Codex harness.allow_web={allow_web} conflicts with options.search={options['search']}")
+        if builder.harness.allow_subagents() is True:
+            raise ValueError("Codex does not support harness.allow_subagents=True")
         spec, model = builder.provider.provider(), builder.provider.model()
         if spec is None or model is None:
             raise ValueError("Codex configuration requires provider and model")
@@ -349,14 +365,6 @@ class CodexHarnessFactory(HarnessFactory):
                 pass
 
         return tuple(models)
-
-    @classmethod
-    def getHarnessOptions(cls):
-        return {"sandbox": "danger-full-access"}
-
-    @classmethod
-    def canExecuteCommands(cls, builder):
-        return builder.harness.options().get("sandbox", "read-only") in {"workspace-write", "danger-full-access"}
 
     @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):

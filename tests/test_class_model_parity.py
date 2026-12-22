@@ -418,10 +418,6 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
             pass
 
         @classmethod
-        def canExecuteCommands(cls, builder):
-            return True
-
-        @classmethod
         def getHarness(cls, config):
             return LocalHarness(config, LocalSerializer())
 

@@ -34,8 +34,6 @@
   - `getHarness(cls, config: AgentConfig) -> Harness`：根据已冻结的 `AgentConfig` 创建对应的 `Harness`。
 - **可选覆写的类方法**
   - `getProvidedModelList(cls) -> tuple[ModelSpec, ...]`：默认返回 `()`。
-  - `getHarnessOptions(cls) -> Mapping[str, object] | None`：默认返回 `None`。
-  - `canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool`：检查产品是否允许执行命令。声明了工具时，根构建器在综合校验阶段检查此权限，拒绝时关闭候选环境，不启动工具。默认返回 `False`。
   - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[tuple[Path, bool], ...]`：沙箱已有路径和写权限，默认返回 `()`。
   - `getOwnedPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[Path, ...]`：沙箱专属目录，隐含可写，默认返回 `()`。
 - **内置共享工具类方法**
@@ -121,8 +119,6 @@
   - 校验当前 `sys.executable` 可执行且 `transport.py` 可读；
   - `harness.options` 只允许两个键：`requestTimeout`（有限正数，默认 `60` 秒，作用于单次 HTTP 请求）和 `allowedTools`（字符串列表，默认 `[]`，只接受 `NativeHarness.KNOWN_TOOLS` 中的成员）。
 - **`getProvidedModelList()`**：返回 `()`。
-- **`getHarnessOptions()`**：返回 `{"allowedTools": ["run_command"]}`。
-- **`canExecuteCommands(builder)`**：检查 `builder.harness.options().get("allowedTools", ())` 中是否包含 `"run_command"`。
 - **`getRequiredPaths(env_vals, home_cache)`**：组合 `getPosixRuntimePaths(sys.executable)` 与当前 Python 标准库、库目录及 `transport.py` 的只读路径；不请求任何可写或 `owned` 目录。
 - **`getHarness(config)`**：返回 `NativeHarness(config, NativeSerializer())`。
 
@@ -182,8 +178,7 @@
   - `npmOffline: bool`：默认 `True`，npm 仅使用本地可用的依赖。需要在线安装依赖时可设置 `builder.harness.options({"npmOffline": False})`。该设置不控制模型联网或 OpenCode 版本更新；
    - `permissions: "allow" | "deny" | Mapping[str, ...]`：未导入默认且未配置时拒绝。直接传入 `"ask"` 校验失败。保持规则顺序，缺少 `*` 时前置拒绝兜底。`--auto` 处理主会话及新子会话，强制禁用 `question`。旧 `session_id` 的跨运行复用不保证重新应用权限或自动应答。
 - **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择只补齐 `npmOffline`。`default=True` 时依据宿主机 `os.environ` 定位 `XDG_CONFIG_HOME/opencode`（未设置时使用 `HOME/.config/opencode`），依次合并 `config.json`、`opencode.json` 和 `opencode.jsonc`，最后应用显式 `OPENCODE_CONFIG` 文件；支持 JSONC 注释与尾逗号，不消费 `cfg_builder.env.env_vals()`。将 `"ask"` 转为 `"allow"`，保留显式拒绝，没有权限声明时采用允许默认值；强制禁用 `question`。匹配本机模型后清空供应商表，写入模型和选项；`sandbox` 模式下跳过外部 `opencode` 探测。
-- **`canCfgBuilderWorks(builder)`**：校验 `opencode` 可执行文件、选项合法性、供应商与模型映射、网络连接及运行环境；显式配置外部供应商时，要求选定的 `model.effort` 属于 OpenCode 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），使用原生模型时由 OpenCode 按原生目录结合 `--variant` 解析。
-- **`canExecuteCommands(builder)`**：按 `resolvePermissions(options.get("permissions", "deny"), default_deny=True)` 解析后核验是否放行 `bash` 命令执行（默认 `"deny"` 时返回 `False`）。
+- **`canCfgBuilderWorks(builder)`**：校验 `opencode` 可执行文件、选项合法性、抽象字段与 `options["permissions"]` 是否冲突、供应商与模型映射、网络连接及运行环境；显式配置外部供应商时，要求选定的 `model.effort` 属于 OpenCode 支持的 7 档集合（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`），使用原生模型时由 OpenCode 按原生目录结合 `--variant` 解析。
 - **`getRequiredPaths(env_vals, home_cache)`**：声明已有路径；`getOwnedPaths(env_vals, home_cache)` 单独声明 `home_cache / "opencode" / "agent-<uuid>"` 独占可写子目录，用于存放本实例每轮独立的 `HOME`、`XDG_*`、`TMPDIR` 与临时引导文件。指定 `OPENCODE_CONFIG` 时只读授权文件及其解析路径。指定非 `:memory:` 的 `OPENCODE_DB` 时，数据库父目录须已存在、路径不经过符号链接且只含该数据库及其配套文件，整个父目录会以可写方式授权。
 - **`getHarness(config)`**：返回 `OpenCodeHarness(config, OpenCodeSerializer())`。
 
@@ -231,7 +226,7 @@
 
 ## 四、内置 Codex 产品
 
-`Codex` 使用本机 `codex exec` 的 Responses JSONL 接口。它是无状态的：每轮从 `AgentContext` 投影输入，并在 `cfg.env.owned_paths` 内生成临时 `CODEX_HOME`。产品选项只有 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`）和 `search`；默认沙箱为 `read-only`，`getHarnessOptions()` 返回 `{"sandbox": "danger-full-access"}`。审批策略固定为 `never`，`canExecuteCommands` 在 `workspace-write` 或 `danger-full-access` 时为真。
+`Codex` 使用本机 `codex exec` 的 Responses JSONL 接口。它是无状态的：每轮从 `AgentContext` 投影输入，并在 `cfg.env.owned_paths` 内生成临时 `CODEX_HOME`。产品选项只有 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`）和 `search`；缺省时由抽象字段 `allow_commands`／`allow_web` 在运行期投影（`allow_commands=True` 为 `danger-full-access`，否则 `read-only`；`allow_web=True` 为 `web_search = "live"`）；`auto_compact=False` 写入 `model_auto_compact_token_limit = 1000000000`；`allow_subagents=True` 在 `canCfgBuilderWorks` 拒绝。审批策略固定为 `never`。
 
 ### 15. CodexHarnessFactory、CodexHarness、CodexSerializer 与 CodexContext
 

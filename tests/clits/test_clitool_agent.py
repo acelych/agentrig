@@ -118,10 +118,6 @@ class Factory(HarnessFactory):
         pass
 
     @classmethod
-    def canExecuteCommands(cls, builder):
-        return builder.harness.options().get("commands") is True
-
-    @classmethod
     def getHarness(cls, config):
         return Product(config, Serializer())
 
@@ -175,9 +171,15 @@ def test_agent_requires_builder_and_checks_permission_before_allocating(builder,
         pytest.fail("Unauthorized tools should not allocate runtime resources")
 
     monkeypatch.setattr(Submit, "hookInit", unexpected)
-    builder.harness.options({"commands": False})
-    with pytest.raises(ValueError, match="require explicit Harness command execution permission"):
-        Agent(builder.clits.add(Submit))
+    builder.harness.allow_commands(False)
+    with pytest.raises(ValueError, match="requires allow_commands=True"):
+        builder.clits.add(Submit)
+    assert builder.clits.tools() == {}
+    builder.harness.allow_commands(None).clits.add(Submit)
+    assert builder.harness.allow_commands() is True
+    builder.harness.allow_commands(False)
+    with pytest.raises(ValueError, match="requires allow_commands=True"):
+        Agent(builder)
     assert not any(EnvConfigBuilder.HOME_CACHE.glob("clits/*"))
 
 

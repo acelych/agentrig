@@ -96,7 +96,6 @@ def test_default_missing_config_allows_commands_without_question(isolatedOpenCod
     builder = isolatedOpenCodeDefaults
     builder.harness.default(OpenCodeHarnessFactory)
     assert builder.harness.options()["permissions"] == {"*": "allow", "question": "deny"}
-    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert builder.provider.model() is None
 
 
@@ -108,7 +107,6 @@ def test_default_ask_permissions_allow_commands_and_validate(isolatedOpenCodeDef
     path.write_text(json.dumps({"permission": permission}), encoding="utf-8")
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
     builder.harness.default(OpenCodeHarnessFactory)
-    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert list(builder.harness.options()["permissions"].items())[-1] == ("question", "deny")
     OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
@@ -127,7 +125,6 @@ def test_default_invalid_permission_fails_closed(isolatedOpenCodeDefaults, monke
         builder.harness.default(OpenCodeHarnessFactory)
     assert len(recorded) == 1
     assert builder.harness.options()["permissions"] == {"*": "deny", "question": "deny"}
-    assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
 
 
 @pytest.mark.integration

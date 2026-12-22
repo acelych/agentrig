@@ -19,6 +19,7 @@ from ..utils.config import AgentConfig
 from ..utils.misc import Json, JsonValue, Status
 
 if TYPE_CHECKING:
+    from ..utils.configbuilder import AgentConfigBuilder
     from ..utils.context import AgentContext
     from ..utils.result import AgentResult
 
@@ -63,6 +64,21 @@ class CliTool(ABC):
         self._cancel_requested = Event()
         self.hookInit(*args, **kwargs)
         CliTool.schema(self)
+
+    @classmethod
+    def hookConfigure(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        """Fill abstract harness prerequisites during CliToolConfigBuilder.add()."""
+        current = builder.harness.allow_commands()
+        if current is False:
+            raise ValueError(f"CLI tool {cls.name!r} requires allow_commands=True, but it is explicitly False")
+        if current is None:
+            builder.harness.allow_commands(True)
+
+    @classmethod
+    def hookValidate(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        """Verify abstract harness prerequisites during CliToolConfigBuilder.validate()."""
+        if builder.harness.allow_commands() is not True:
+            raise ValueError(f"CLI tool {cls.name!r} requires allow_commands=True")
 
     def hookInit(self) -> None:
         """Initialize business state once; subclasses may declare business parameters."""

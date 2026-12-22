@@ -39,10 +39,6 @@ def factory(monkeypatch, tmp_path):
             return ()
 
         @classmethod
-        def getHarnessOptions(cls):
-            return {}
-
-        @classmethod
         def getHarness(cls, config):
             raise NotImplementedError
 
@@ -903,7 +899,6 @@ def test_failed_final_assembly_reclaims_workspace_and_product_directories(factor
     monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
     monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", cache)
-    monkeypatch.setattr(factory, "canExecuteCommands", classmethod(lambda cls, builder: True))
     monkeypatch.setattr(factory, "getOwnedPaths", classmethod(lambda cls, values, home_cache: (private,)))
     builder = AgentConfigBuilder().harness.name("test").env.mode("sandbox").clits.add(Tool)
     captured = []
@@ -1032,3 +1027,66 @@ def test_provider_model_discovery_forwards_custom_headers(monkeypatch):
     for _, headers in models_dev_requests:
         assert "authorization" not in headers
         assert "x-api-vkey" not in headers
+
+
+@pytest.mark.unit
+def test_harness_abstract_fields_preserve_on_switch_and_persist_compat(tmp_path):
+    builder = AgentConfigBuilder()
+    for field_name in ("auto_compact", "allow_commands", "allow_web", "allow_subagents"):
+        accessor = getattr(builder.harness, field_name)
+        assert accessor() is None
+        with pytest.raises(ValueError, match=field_name):
+            accessor(1)
+        with pytest.raises(ValueError, match=field_name):
+            accessor("true")
+        assert accessor(True) is builder
+        assert accessor() is True
+        assert accessor(False) is builder
+        assert accessor() is False
+        assert accessor(None) is builder
+        assert accessor() is None
+
+    builder.harness.name("codex").harness.options({"sandbox": "danger-full-access"})
+    builder.harness.auto_compact(False).harness.allow_commands(True).harness.allow_web(False).harness.allow_subagents(False)
+
+    # Switching harness clears product options but preserves all four abstract fields.
+    builder.harness.name("native")
+    assert builder.harness.options() == {}
+    assert builder.harness.auto_compact() is False
+    assert builder.harness.allow_commands() is True
+    assert builder.harness.allow_web() is False
+    assert builder.harness.allow_subagents() is False
+
+    # Copy preserves abstract fields.
+    cloned = AgentConfigBuilder(builder)
+    assert cloned.harness.auto_compact() is False
+    assert cloned.harness.allow_commands() is True
+    assert cloned.harness.allow_web() is False
+    assert cloned.harness.allow_subagents() is False
+
+    # save() writes only non-None abstract keys; load() restores them.
+    saved = tmp_path / "with-flags.json"
+    builder.harness.allow_web(None).save(saved)
+    doc = json.loads(saved.read_text(encoding="utf-8"))
+    assert doc["harness"] == {
+        "name": "native",
+        "options": {},
+        "auto_compact": False,
+        "allow_commands": True,
+        "allow_subagents": False,
+    }
+    restored = AgentConfigBuilder.load(saved)
+    assert restored.harness.auto_compact() is False
+    assert restored.harness.allow_commands() is True
+    assert restored.harness.allow_web() is None
+    assert restored.harness.allow_subagents() is False
+
+    # Legacy file with only name and options loads with None defaults.
+    legacy = tmp_path / "legacy.json"
+    doc["harness"] = {"name": "native", "options": {}}
+    legacy.write_text(json.dumps(doc), encoding="utf-8")
+    loaded_legacy = AgentConfigBuilder.load(legacy)
+    assert loaded_legacy.harness.auto_compact() is None
+    assert loaded_legacy.harness.allow_commands() is None
+    assert loaded_legacy.harness.allow_web() is None
+    assert loaded_legacy.harness.allow_subagents() is None

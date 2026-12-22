@@ -192,9 +192,19 @@ class ProviderConfig:
 
 
 class HarnessConfig:
-    def __init__(self, name, options=None):
+    def __init__(self, name, options=None, *,
+                 auto_compact=None, allow_commands=None,
+                 allow_web=None, allow_subagents=None):
         if not isinstance(name, str) or not name or name.strip() != name:
             raise ValueError("Harness name must be nonempty text")
+        for field_name, field_value in (
+            ("auto_compact", auto_compact),
+            ("allow_commands", allow_commands),
+            ("allow_web", allow_web),
+            ("allow_subagents", allow_subagents),
+        ):
+            if field_value is not None and type(field_value) is not bool:
+                raise ValueError(f"Harness {field_name} must be a boolean or None")
         value = {} if options is None else options
         if not isinstance(value, Mapping):
             raise ValueError("Harness options must be a JSON object")
@@ -212,6 +222,10 @@ class HarnessConfig:
             raise ValueError("Harness options must contain JSON values")
         self.name = name
         self.options = freeze(value)
+        self.auto_compact = auto_compact
+        self.allow_commands = allow_commands
+        self.allow_web = allow_web
+        self.allow_subagents = allow_subagents
 
 
 class CliToolConfig:
@@ -402,7 +416,13 @@ class AgentConfig:
             raise TypeError("AgentConfig clits must be a CliToolConfig")
         if not isinstance(builder, AgentConfigBuilder):
             raise TypeError("AgentConfig builder must be an AgentConfigBuilder")
-        self.harness = HarnessConfig(harness.name, harness.options)
+        self.harness = HarnessConfig(
+            harness.name, harness.options,
+            auto_compact=harness.auto_compact,
+            allow_commands=harness.allow_commands,
+            allow_web=harness.allow_web,
+            allow_subagents=harness.allow_subagents,
+        )
         self.provider = ProviderConfig(provider.spec, provider.model)
         self.env = env
         self.clits = clits

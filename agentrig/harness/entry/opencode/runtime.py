@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -167,9 +166,23 @@ class OpenCodeHarness(Harness):
                 options.get("permissions", "deny"), default_deny=True)
             if isinstance(permissions, str):
                 permissions = {"*": permissions}
+            if self.cfg.harness.allow_commands is not None:
+                permissions.pop("bash", None)
+                permissions["bash"] = "allow" if self.cfg.harness.allow_commands else "deny"
+            if self.cfg.harness.allow_web is not None:
+                web_action = "allow" if self.cfg.harness.allow_web else "deny"
+                permissions.pop("webfetch", None)
+                permissions.pop("websearch", None)
+                permissions["webfetch"] = web_action
+                permissions["websearch"] = web_action
+            if self.cfg.harness.allow_subagents is not None:
+                permissions.pop("task", None)
+                permissions["task"] = "allow" if self.cfg.harness.allow_subagents else "deny"
             permissions.pop("question", None)
             permissions["question"] = "deny"
             overlay["permission"] = permissions
+            if self.cfg.harness.auto_compact is not None:
+                overlay["compaction"] = {"auto": self.cfg.harness.auto_compact}
             overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
             if options.get("promptMode") == "replace" and hctx.system is not None:
                 overlay.setdefault("agent", {}).setdefault(agent, {}).update(
@@ -575,9 +588,29 @@ class OpenCodeHarnessFactory(HarnessFactory):
             invalid.append("harness.options.promptMode")
         if "permissions" in options:
             try:
-                cls.resolvePermissions(options["permissions"])
+                resolved_permissions = cls.resolvePermissions(options["permissions"])
             except ValueError:
                 invalid.append("harness.options.permissions")
+            else:
+                for field_name, desired, tool_names in (
+                    ("allow_commands", builder.harness.allow_commands(), ("bash",)),
+                    ("allow_web", builder.harness.allow_web(), ("webfetch", "websearch")),
+                    ("allow_subagents", builder.harness.allow_subagents(), ("task",)),
+                ):
+                    if desired is None:
+                        continue
+                    expected_action = "allow" if desired else "deny"
+                    if isinstance(resolved_permissions, Mapping):
+                        for tool_name in tool_names:
+                            explicit = resolved_permissions.get(tool_name)
+                            if explicit is None:
+                                continue
+                            if isinstance(explicit, str) and explicit != expected_action:
+                                invalid.append(f"harness.{field_name}")
+                            elif isinstance(explicit, Mapping) and explicit.get("*") in ("allow", "deny") and explicit["*"] != expected_action:
+                                invalid.append(f"harness.{field_name}")
+                    elif isinstance(resolved_permissions, str) and resolved_permissions != expected_action:
+                        invalid.append(f"harness.{field_name}")
         provider, model = builder.provider.provider(), builder.provider.model()
         if provider is not None: provided.append("provider.provider")
         if model is not None: provided.append("model")
@@ -655,27 +688,6 @@ class OpenCodeHarnessFactory(HarnessFactory):
                 raise ValueError("Invalid OpenCode model limits or variants")
             models.append(ModelSpec(provider, api_format, name, tuple(variants), None, limits["context"], limits["output"]))
         return tuple(models)
-
-    @classmethod
-    def getHarnessOptions(cls):
-        return {"permissions": {"bash": "allow"}}
-
-    @classmethod
-    def canExecuteCommands(cls, builder) -> bool:
-        try:
-            permissions = cls.resolvePermissions(
-                builder.harness.options().get("permissions", "deny"), default_deny=True,
-            )
-        except ValueError:
-            return False
-        if isinstance(permissions, Mapping):
-            # OpenCode uses the last matching rule. Tool patterns support * and ?, not character classes.
-            for tool, rule in reversed(permissions.items()):
-                pattern = tool.removesuffix(" *").replace("[", "[[]")
-                if fnmatchcase("bash", pattern.lower() if os.name == "nt" else pattern):
-                    return rule == "allow"
-            return False
-        return permissions == "allow"
 
     @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):

@@ -73,25 +73,24 @@ class NativeHarnessFactory(HarnessFactory):
         tools = options.get("allowedTools", [])
         if not isinstance(tools, (list, tuple)) or any(not isinstance(tool, str) or tool not in NativeHarness.KNOWN_TOOLS for tool in tools):
             invalid.append("harness.options.allowedTools")
+        elif "allowedTools" in options:
+            allow_commands = builder.harness.allow_commands()
+            if allow_commands is True and NativeHarness.RUN_COMMAND not in tools:
+                invalid.append("harness.allow_commands")
+            elif allow_commands is False and NativeHarness.RUN_COMMAND in tools:
+                invalid.append("harness.allow_commands")
+        if builder.harness.auto_compact() is True:
+            invalid.append("harness.auto_compact")
+        if builder.harness.allow_web() is True:
+            invalid.append("harness.allow_web")
+        if builder.harness.allow_subagents() is True:
+            invalid.append("harness.allow_subagents")
         if missing or invalid:
             raise ValueError(f"Native configuration: supplied={supplied}; missing={missing}; invalid={invalid}")
 
     @classmethod
     def getProvidedModelList(cls):
         return ()
-
-    @classmethod
-    def getHarnessOptions(cls):
-        return {"allowedTools": ["run_command"]}
-
-    @classmethod
-    def canExecuteCommands(cls, builder) -> bool:
-        tools = builder.harness.options().get("allowedTools", [])
-        return (
-            isinstance(tools, (list, tuple))
-            and all(isinstance(tool, str) and tool in NativeHarness.KNOWN_TOOLS for tool in tools)
-            and NativeHarness.RUN_COMMAND in tools
-        )
 
     @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):
@@ -158,7 +157,10 @@ class NativeHarness(Harness):
         provider = self.cfg.provider.spec
         options = self.cfg.harness.options
         timeout = options.get("requestTimeout", 60)
-        allowed = tuple(options.get("allowedTools", ()))
+        if "allowedTools" in options:
+            allowed = tuple(options["allowedTools"])
+        else:
+            allowed = (self.RUN_COMMAND,) if self.cfg.harness.allow_commands is True else ()
         tools = self.definitions(allowed)
 
         while True:

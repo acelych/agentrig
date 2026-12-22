@@ -292,7 +292,6 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch,
     assert loaded.env.mode() == "host"
     assert loaded.harness.name() == "opencode"
     assert loaded.harness.options() == {"npmOffline": True, "permissions": {"bash": "allow", "question": "deny"}}
-    assert OpenCodeHarnessFactory.canExecuteCommands(loaded)
     assert loaded.provider.model() == _sample_model()
     assert loaded.provider.provider() == _sample_provider()
     assert AgentConfigBuilder.getProviderList() == [_sample_provider()]

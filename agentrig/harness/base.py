@@ -45,15 +45,6 @@ class HarnessFactory(ABC):
         return ()
 
     @classmethod
-    def getHarnessOptions(cls) -> Mapping[str, object] | None:
-        return None
-
-    @classmethod
-    def canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool:
-        """Check whether the current product options grant command execution."""
-        return False
-
-    @classmethod
     def getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[tuple[Path, bool], ...]:
         """Declare existing sandbox paths and their write permissions."""
         return ()

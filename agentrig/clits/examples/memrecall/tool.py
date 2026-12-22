@@ -11,11 +11,15 @@ import os
 import re
 from pathlib import Path
 from threading import RLock
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ...clits import CliTool
 from ....utils.context import AgentContext, Compaction, Prompt
 from ....utils.misc import Json
+
+if TYPE_CHECKING:
+    from ....utils.configbuilder import AgentConfigBuilder
 
 
 class MemoryRecallTool(CliTool):
@@ -34,6 +38,21 @@ class MemoryRecallTool(CliTool):
     _recall: list[dict]
     _injected_instruction: str | None
     _next_seq: int
+
+    @classmethod
+    def hookConfigure(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        super().hookConfigure(builder, *args, **kwargs)
+        current = builder.harness.auto_compact()
+        if current is True:
+            raise ValueError(f"CLI tool {cls.name!r} requires auto_compact=False, but it is explicitly True")
+        if current is None:
+            builder.harness.auto_compact(False)
+
+    @classmethod
+    def hookValidate(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        super().hookValidate(builder, *args, **kwargs)
+        if builder.harness.auto_compact() is not False:
+            raise ValueError(f"CLI tool {cls.name!r} requires auto_compact=False")
 
     def hookInit(
         self,

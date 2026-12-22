@@ -184,16 +184,34 @@ class NativeHarness(Harness):
                 if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                     raise ValueError("invalid worker response")
                 if not response["ok"]:
+                    http_status = response.get("http_status")
                     if (not isinstance(response.get("error"), str) or not response["error"]
-                            or response.get("http_status") not in (400, 415, 422)
+                            or http_status not in (400, 413, 415, 422)
                             or not isinstance(response.get("body"), str)):
                         return Status.FAILED
                     body = Json.loads(response["body"])
                     error = body.get("error") if isinstance(body, dict) else None
                     if not isinstance(error, dict):
                         return Status.FAILED
-                    rejected = {}
                     code, reason = error.get("code"), error.get("message")
+                    if http_status in (400, 413) and (
+                        (isinstance(code, str) and code.strip().lower() in (
+                            "context_length_exceeded", "context_window_exceeded",
+                        ))
+                        or (isinstance(reason, str) and any(marker in reason.lower() for marker in (
+                            "context_length_exceeded",
+                            "context_window_exceeded",
+                            "maximum context length",
+                            "context length exceeded",
+                            "context window exceeded",
+                            "exceeds the context window",
+                            "exceeds the maximum context",
+                        )))
+                    ):
+                        return Status.FAILED_CONTEXT_OVERFLOW
+                    if http_status not in (400, 415, 422):
+                        return Status.FAILED
+                    rejected = {}
                     if code in ("unsupported_image", "image_not_supported"):
                         rejected["image_url"] = Status.UNSUPPORTED_IMAGE
                     elif code in ("unsupported_pdf", "pdf_not_supported"):

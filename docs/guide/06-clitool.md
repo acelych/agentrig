@@ -31,8 +31,7 @@ Agent 负责判断这行代码有没有问题。Python 负责判定文件、行�
    - `hookInit(self, ...)`：每个工具实例只调用一次。形参由下游定义，接收 `builder.clits.add()` 中工具类型之后的位置参数和关键字参数。此时可以直接使用 `self.cfg`，无需覆写 `__init__`。
    - `hookQuery(self)`：当模型无参数调用 `AGENTRIG_TOOL <name>` 时触发；默认返回工具名、`desc` 与剔除 `validator` 后的纯 JSON Schema。
     - `hookReply(self, data)`：只有当模型提交的 JSON 通过全部检查后才会在宿主机子线程里调用；默认返回 `{"accepted": True}` 表示已收到，覆写后的返回值会直接回显给模型。
-    - `hookBeforeRun(self, context)`：在本轮确认未取消、Harness 投影之前按工具登记顺序调用。适合把轮次专属材料投影到调用方上下文；应只记录自己追加的对象，便于轮后精确撤销。
-    - `hookAfterRun(self, context, result)`：在所有 CLI 服务停止、取消监视线程结束且无主输出 Prompt 已回滚后，按已调用工具的逆序调用。异常不会阻断其他工具清理，但会把本轮标为失败。
+    - `hookOutRun(self, context, result, next_call) -> Status`：外部周期环绕钩子，默认 `return next_call()`。在所有 CLI 服务启动且取消监视线程就绪后，按工具登记顺序嵌套包裹 `invokeHarness()`（外层先进入、内层先退出）。可在 `try ... finally` 中完成轮前投影、调用 `next_call()` 拿到真实终态 `status`、按需续跑及轮后清理；返回值非 `Status` 时会被归类为 `Status.FAILED`。
 
 ### 怎么写 `schema()`？
 
@@ -182,7 +181,7 @@ else:
 
 这里展示两种消费方式。`inbox` 是应用交给工具的队列，可由常驻服务接收多个 Agent 的发现；`getClitsIter()` 是本轮的观察窗口。示例只从窗口打印进度。**不要两边都发评论**，否则同一条发现会发两次。生产中可以用提交版本、文件、行号和规则编号做去重键。
 
-官方还提供了一个可选的无损历史记忆示例：`from agentrig.clits.examples.memrecall import MemoryRecallTool`。它使用 `hookBeforeRun` 临时投影回忆区，使用 `hookAfterRun` 在溢出后按 `Prompt` 完整回合边界追加归档，并通过 `AGENTRIG_TOOL memrecall` 按中英文词项召回外置 `.jsonl` 历史；详见 [MemoryRecall README](../../agentrig/clits/examples/memrecall/README.md)。
+官方还提供了一个可选的无损历史记忆示例：`from agentrig.clits.examples.memrecall import MemoryRecallTool`。它使用 `hookOutRun` 在同一个 `try ... finally` 内临时投影回忆区、遇到 `Status.FAILED_CONTEXT_OVERFLOW` 时按 `Prompt` 完整回合边界归档弹出并续跑、成功态按溢出阈值归档，并通过 `AGENTRIG_TOOL memrecall` 按中英文词项召回外置 `.jsonl` 历史；详见 [MemoryRecall README](../../agentrig/clits/examples/memrecall/README.md)。
 
 ### 不调用模型，先验证拒收路径
 

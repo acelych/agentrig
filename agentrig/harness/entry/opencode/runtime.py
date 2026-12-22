@@ -28,6 +28,51 @@ class OpenCodeHarness(Harness):
         media_types = {"image/png": "image", "image/jpeg": "image", "image/webp": "image", "application/pdf": "pdf"}
         unsupported = {"image": Status.UNSUPPORTED_IMAGE, "pdf": Status.UNSUPPORTED_PDF}
 
+        def isOverflowMessage(value) -> bool:
+            if not isinstance(value, str):
+                return False
+            lowered = value.lower()
+            return any(marker in lowered for marker in (
+                "context_length_exceeded",
+                "context_window_exceeded",
+                "maximum context length",
+                "context length exceeded",
+                "context window exceeded",
+                "exceeds the context window",
+                "exceeds the maximum context",
+            ))
+
+        def isContextOverflowError(error) -> bool:
+            if not isinstance(error, dict):
+                return False
+            if error.get("name") == "ContextOverflowError":
+                return True
+            if error.get("name") != "APIError":
+                return False
+            data = error.get("data")
+            if not isinstance(data, dict):
+                return False
+            raw_body = data.get("responseBody")
+            if isinstance(raw_body, str):
+                try:
+                    parsed = Json.loads(raw_body)
+                except ValueError:
+                    parsed = None
+            elif isinstance(raw_body, dict):
+                parsed = raw_body
+            else:
+                parsed = None
+            err_obj = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err_obj, dict):
+                code = err_obj.get("code")
+                if isinstance(code, str) and code.strip().lower() in (
+                    "context_length_exceeded", "context_window_exceeded",
+                ):
+                    return True
+                if isOverflowMessage(err_obj.get("message")):
+                    return True
+            return isOverflowMessage(data.get("message"))
+
         def finalStatus(messages, modalities):
             assistants = [item["info"] for item in messages if isinstance(item, dict)
                           and isinstance(item.get("info"), dict) and item["info"].get("role") == "assistant"]
@@ -35,6 +80,8 @@ class OpenCodeHarness(Harness):
             if errors:
                 if all(isinstance(error, dict) and error.get("name") == "MessageAbortedError" for error in errors):
                     return Status.CANCELLED
+                if all(isContextOverflowError(error) for error in errors):
+                    return Status.FAILED_CONTEXT_OVERFLOW
                 codes = []
                 for error in errors:
                     if not isinstance(error, dict) or error.get("name") != "APIError":
@@ -408,9 +455,12 @@ class OpenCodeHarness(Harness):
                             elif not allowed:
                                 read_status = unsupported[modality]
             terminal = finalStatus(messages, expected_modalities)
+            explicit_overflow = terminal is Status.FAILED_CONTEXT_OVERFLOW
             explicit_rejection = terminal is not None and terminal.base() is Status.UNSUPPORTED
-            failed = malformed_event or (failed and not explicit_rejection) or terminal is Status.FAILED or (
-                terminal is Status.CANCELLED and not cancelled)
+            failed = (malformed_event
+                      or (failed and not explicit_rejection and not explicit_overflow)
+                      or terminal is Status.FAILED
+                      or (terminal is Status.CANCELLED and not cancelled))
             if terminal is Status.SUCCEEDED and read_status is not None:
                 terminal = read_status
             try:

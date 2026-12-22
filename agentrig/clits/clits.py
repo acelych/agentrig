@@ -7,7 +7,7 @@ import math
 import re
 import socket
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from errno import EBADF, ENOTCONN
 from pathlib import Path
 from select import POLLHUP, POLLIN, poll
@@ -65,29 +65,8 @@ class CliTool(ABC):
         self.hookInit(*args, **kwargs)
         CliTool.schema(self)
 
-    @classmethod
-    def hookConfigure(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
-        """Fill abstract harness prerequisites during CliToolConfigBuilder.add()."""
-        current = builder.harness.allow_commands()
-        if current is False:
-            raise ValueError(f"CLI tool {cls.name!r} requires allow_commands=True, but it is explicitly False")
-        if current is None:
-            builder.harness.allow_commands(True)
-
-    @classmethod
-    def hookValidate(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
-        """Verify abstract harness prerequisites during CliToolConfigBuilder.validate()."""
-        if builder.harness.allow_commands() is not True:
-            raise ValueError(f"CLI tool {cls.name!r} requires allow_commands=True")
-
     def hookInit(self) -> None:
         """Initialize business state once; subclasses may declare business parameters."""
-
-    def hookBeforeRun(self, context: AgentContext) -> None:
-        """Prepare a tool's round-scoped projection before the Harness runs."""
-
-    def hookAfterRun(self, context: AgentContext, result: AgentResult) -> None:
-        """Finalize a tool's round-scoped state after all service cleanup."""
 
     @abstractmethod
     def schema(self) -> Mapping[str, object]:
@@ -168,6 +147,30 @@ class CliTool(ABC):
 
     def hookReply(self, data: JsonValue) -> str | Mapping[str, JsonValue] | None:
         return {"accepted": True}
+
+    @classmethod
+    def hookOutConfigure(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        """Fill abstract harness prerequisites during CliToolConfigBuilder.add()."""
+        current = builder.harness.allow_commands()
+        if current is False:
+            raise ValueError(f"CLI tool {cls.name!r} requires allow_commands=True, but it is explicitly False")
+        if current is None:
+            builder.harness.allow_commands(True)
+
+    @classmethod
+    def hookOutValidate(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        """Verify abstract harness prerequisites during CliToolConfigBuilder.validate()."""
+        if builder.harness.allow_commands() is not True:
+            raise ValueError(f"CLI tool {cls.name!r} requires allow_commands=True")
+
+    def hookOutRun(
+        self,
+        context: AgentContext,
+        result: AgentResult,
+        next_call: Callable[[], Status],
+    ) -> Status:
+        """Wrap the Harness execution for this round; return the final Status."""
+        return next_call()
 
     @classmethod
     def fetch(cls, result: AgentResult) -> CliToolResult:

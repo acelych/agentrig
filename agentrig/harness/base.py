@@ -138,7 +138,8 @@ class Harness(ABC):
                     Status.SUCCEEDED, Status.FAILED, Status.CANCELLED,
                     Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED,
                     Status.UNSUPPORTED_IMAGE, Status.UNSUPPORTED_PDF,
-                    Status.FAILED_EARLY_EXIT, Status.FAILED_USAGE, Status.CANCELLED_INTERRUPT,
+                    Status.FAILED_EARLY_EXIT, Status.FAILED_USAGE,
+                    Status.FAILED_CONTEXT_OVERFLOW, Status.CANCELLED_INTERRUPT,
                 }
                 running_children: set[str] = set()
                 seen_calls: dict[tuple[str | None, str], SubagentToolCall | None] = {}

@@ -372,7 +372,7 @@ with Agent(builder) as agent:
 ### 使用约定
 
 - 工具类型通过 `builder.clits.add()` 登记。没有业务参数时可以省略 `hookInit`。文件读写不处理工具声明。
-- `add()` 触发 `CliTool.hookConfigure` 补齐抽象前提，`validate()` / `build()` 触发 `CliTool.hookValidate` 核验前提（默认要求 `allow_commands=True`），不满足时构造报错。
+- `add()` 触发 `CliTool.hookOutConfigure` 补齐抽象前提，`validate()` / `build()` 触发 `CliTool.hookOutValidate` 核验前提（默认要求 `allow_commands=True`），不满足时构造报错。
 - 执行与计量共用临时技能 `agentrig-cli-tools`。同名冲突时拒绝覆盖；本次登记的技能在释放上下文前移除，失败和取消也遵守此约定。
 
 ---

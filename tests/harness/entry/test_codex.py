@@ -859,3 +859,35 @@ def test_codex_record_extracts_turn_completed_usage(tmp_path, usage, expected):
         assert product.token_usage == expected
     finally:
         cfg.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("event_obj", "run_status", "expected"), [
+    ({"type": "error", "message": "context_length_exceeded"}, Status.FAILED, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"type": "turn.failed", "error": {"code": "context_window_exceeded", "message": "too long"}}, Status.SUCCEEDED, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"type": "turn.failed", "error": {"message": "Your input exceeds the maximum context length"}}, Status.SUCCEEDED, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"type": "turn.failed", "error": {"code": "invalid_api_key", "message": "bad key"}}, Status.FAILED, Status.FAILED),
+    ({"type": "error", "message": "network timeout"}, Status.FAILED, Status.FAILED),
+])
+def test_codex_maps_explicit_context_overflow_errors(tmp_path, monkeypatch, event_obj, run_status, expected):
+    monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env: Path("/bin/true")))
+    cfg = AgentConfigBuilder().env.workspace(tmp_path).provider.provider(
+        ProviderSpec("openai", ApiFormat.OPENAI, "https://example.org/v1", "secret")
+    ).provider.model(ModelSpec("openai", ApiFormat.OPENAI, "gpt-5")).harness.name("codex").build()
+    try:
+        harness = CodexHarnessFactory.getHarness(cfg)
+        product = CodexSerializer().serialize(AgentContext(turns=[Prompt("hello")]), tmp_path)
+
+        class FakeExecution:
+            def execute(self, argv, *, stdin=None, env=None, on_stdout=None):
+                if on_stdout is not None:
+                    on_stdout(json.dumps(event_obj))
+                return type("R", (), {"status": run_status})()
+
+            def cancellationRequested(self):
+                return False
+
+        status = harness.run(FakeExecution(), product, lambda *args, **kwargs: None)
+        assert status is expected
+    finally:
+        cfg.close()

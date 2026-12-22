@@ -89,17 +89,20 @@ AGENTRIG_TOOL memrecall '{"query": "bwrap sandbox permission error", "top_k": 3}
 
 ## 单轮生命周期
 
-`memrecall` 依赖 `CliTool` 的轮前／轮后串行钩子，不与运行中的 `Harness` 竞争 `AgentContext`：
+`memrecall` 依赖 `CliTool` 的外部环绕钩子 `hookOutRun(context, result, next_call)`，在单个 `try ... finally` 内协调轮前注入、溢出接管续跑、成功态归档与指令撤回，不与运行中的 `Harness` 竞争 `AgentContext`：
 
-1. **轮前（`hookBeforeRun(ctx)`）**：
-   - 将当前回忆区 FIFO 中的条目渲染为只读参考指令块（标明来源序号与归档时间），临时追加到 `ctx.persist.instructions`。
-   - 不直接往 `ctx.turns` 插入历史 `TurnContext`，因此对 **Native / OpenCode / Codex** 三家 Harness 100% 兼容，不会触发对话结构校验失败或跨产品不兼容。
-2. **轮中（`hookReply(data)`）**：
-   - 响应模型的 `AGENTRIG_TOOL memrecall` 检索请求，读取 `.jsonl` 归档文件返回命中片段，并更新回忆区 FIFO。
-3. **轮后（`hookAfterRun(ctx, result)`）**：
-   - 移除轮前注入的临时回忆指令，保持调用方 `ctx.persist` 干净；
-   - 根据 `result.token_usage` 与 `ModelSpec.context_window`（或 `max_working_rounds` 兜底）检查工作区是否溢出；
-   - 若溢出，按完整回合（`Prompt` 边界）从 `ctx.turns` 头部弹出最老的一批回合，无损序列化并追加写入 `.jsonl` 文件。
+1. **调用前（进入 `hookOutRun`）**：
+   - 将当前回忆区 FIFO 中的条目渲染为只读参考指令块（标明来源序号与归档时间），用局部变量保存并临时追加到 `context.persist.instructions`。
+   - 不直接往 `context.turns` 插入历史 `TurnContext`，因此对 **Native / OpenCode / Codex** 三家 Harness 100% 兼容，不会触发对话结构校验失败或跨产品不兼容。
+2. **调用中（`next_call()` / `hookReply(data)`）**：
+   - 释放内部锁后调用 `next_call()` 运行 `Harness`；模型通过 `AGENTRIG_TOOL memrecall` 检索时，`hookReply` 读取 `.jsonl` 归档文件返回命中片段，并更新回忆区 FIFO。
+3. **溢出接管与续跑**：
+   - 若 `next_call()` 返回 `Status.FAILED_CONTEXT_OVERFLOW`，则按 `Prompt` 边界尝试弹出最老回合（至少保留当前轮、遵守 `Compaction.replaces_through` 引用防线）并无损归档到 `.jsonl`；
+   - 若溢出发生在开头（末尾仍是原始 `Prompt`），直接带原 `Prompt` 续跑；若发生在单轮中途（末尾非 `Prompt`），追加 `Prompt("System: Continue with previous context.")` 后再调用 `next_call()`；
+   - 若无法继续弹出则停止续跑并诚实返回 `Status.FAILED_CONTEXT_OVERFLOW`。
+4. **收尾（成功态归档与 `finally`）**：
+   - 仅当最终 `status is Status.SUCCEEDED` 时，根据 `result.token_usage` 与 `ModelSpec.context_window`（或 `max_working_rounds` 兜底）执行常规归档；
+   - 在 `finally` 中按局部变量引用精准移除轮前注入的临时回忆指令，保持调用方 `context.persist` 干净。
 
 ---
 
@@ -119,5 +122,5 @@ AGENTRIG_TOOL memrecall '{"query": "bwrap sandbox permission error", "top_k": 3}
 ## 边界与非目标
 
 - **零第三方依赖**：检索与归档全部使用 Python 标准库，不引入向量数据库或外部 Embedding 服务（后续可通过子类覆盖检索器扩展外部向量检索）。
-- **不改写运行中历史**：所有对 `ctx.turns` 的出队归档仅发生在轮次结束后的 `hookAfterRun`，避免破坏正在运行的外部进程状态或 KV Cache。
+- **不改写运行中历史**：所有对 `ctx.turns` 的出队归档仅发生在 `next_call()` 返回后的 `hookOutRun`（溢出接管续跑或成功态常规归档），避免破坏正在运行的外部进程状态或 KV Cache。
 - **可选组件**：不注册 `MemoryRecallTool` 时，对 AgentRig 核心零开销、零侵入。

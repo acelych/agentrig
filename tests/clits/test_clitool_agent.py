@@ -56,15 +56,17 @@ class HookRecorder(Submit):
         self.fail_before = fail_before
         self.fail_after = fail_after
 
-    def hookBeforeRun(self, context):
-        self.log.append(f"before:{self.label}")
-        if self.fail_before:
-            raise RuntimeError(f"before:{self.label}")
-
-    def hookAfterRun(self, context, result):
-        self.log.append(f"after:{self.label}")
-        if self.fail_after:
-            raise RuntimeError(f"after:{self.label}")
+    def hookOutRun(self, context, result, next_call):
+        self.log.append(f"enter:{self.label}")
+        try:
+            if self.fail_before:
+                raise RuntimeError(f"enter:{self.label}")
+            status = next_call()
+            if self.fail_after:
+                raise RuntimeError(f"exit:{self.label}")
+            return status
+        finally:
+            self.log.append(f"exit:{self.label}")
 
 
 class FirstHook(HookRecorder):
@@ -224,7 +226,7 @@ def test_round_hooks_are_ordered_and_after_failures_are_isolated(builder):
         result = agent.run(context, "1")
 
     assert result.status is Status.FAILED
-    assert log == ["before:first", "before:second", "after:second", "after:first"]
+    assert log == ["enter:first", "enter:second", "exit:second", "exit:first"]
     assert len(context.turns) == 2
 
 
@@ -238,7 +240,7 @@ def test_before_hook_failure_runs_reverse_cleanup_and_rolls_back_prompt(builder)
         result = agent.run(context, "1")
 
     assert result.status is Status.FAILED
-    assert log == ["before:first", "before:second", "after:second", "after:first"]
+    assert log == ["enter:first", "enter:second", "exit:second", "exit:first"]
     assert context.turns == []
 
 
@@ -263,7 +265,128 @@ def test_cancelled_round_still_runs_after_hooks(builder, monkeypatch):
         result.join()
 
     assert result.status is Status.CANCELLED
-    assert log == ["before:first", "after:first"]
+    assert log == ["enter:first", "exit:first"]
+
+
+@pytest.mark.integration
+def test_hook_out_run_guardrails_cancel_retry_limit_validate_and_return_type(builder, monkeypatch):
+    calls = []
+
+    class RetryAfterCancel(Submit):
+        name = "retry_cancel"
+
+        def hookOutRun(self, context, result, next_call):
+            first = next_call()
+            second = next_call()
+            calls.extend([first, second])
+            return second
+
+    class CancelProduct(Product):
+        def __init__(self, config, serializer):
+            super().__init__(config, serializer)
+            self.count = 0
+
+        def run(self, execution, hctx, emit):
+            self.count += 1
+            execution.cancel()
+            return Status.FAILED_CONTEXT_OVERFLOW
+
+    product_holder = []
+
+    def make_cancel_product(config):
+        instance = CancelProduct(config, Serializer())
+        product_holder.append(instance)
+        return instance
+
+    monkeypatch.setattr(Factory, "getHarness", make_cancel_product)
+    with Agent(builder.clits.add(RetryAfterCancel)) as agent:
+        result = agent.run(AgentContext(), "1")
+
+    assert result.status is Status.CANCELLED
+    assert calls == [Status.FAILED_CONTEXT_OVERFLOW, Status.CANCELLED]
+    assert product_holder[0].count == 1
+
+    # Exceeding _MAX_ATTEMPTS returns Status.FAILED without infinite loop.
+    class LoopTool(Submit):
+        name = "loop_tool"
+
+        def hookOutRun(self, context, result, next_call):
+            status = next_call()
+            while status is Status.FAILED_CONTEXT_OVERFLOW:
+                status = next_call()
+            return status
+
+    overflow_calls = []
+
+    class AlwaysOverflow(Product):
+        def run(self, execution, hctx, emit):
+            overflow_calls.append(1)
+            return Status.FAILED_CONTEXT_OVERFLOW
+
+    monkeypatch.setattr(Factory, "getHarness", lambda config: AlwaysOverflow(config, Serializer()))
+    with Agent(AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True}).clits.add(LoopTool)) as agent:
+        result = agent.run(AgentContext(), "1")
+
+    assert result.status is Status.FAILED
+    assert len(overflow_calls) == 8
+
+    # Mutating context into an invalid state before next_call() fails validation.
+    class CorruptContextTool(Submit):
+        name = "corrupt_ctx"
+
+        def hookOutRun(self, context, result, next_call):
+            next_call()
+            context.turns.append("not-a-turn")
+            return next_call()
+
+    with Agent(AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True}).clits.add(CorruptContextTool)) as agent:
+        result = agent.run(AgentContext(), "1")
+
+    assert result.status is Status.FAILED
+
+    # Non-Status return value is coerced to Status.FAILED.
+    class BadReturnTool(Submit):
+        name = "bad_return"
+
+        def hookOutRun(self, context, result, next_call):
+            next_call()
+            return "invalid"
+
+    class OkProduct(Product):
+        def run(self, execution, hctx, emit):
+            return Status.SUCCEEDED
+
+    monkeypatch.setattr(Factory, "getHarness", lambda config: OkProduct(config, Serializer()))
+    with Agent(AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True}).clits.add(BadReturnTool)) as agent:
+        result = agent.run(AgentContext(), "1")
+
+    assert result.status is Status.FAILED
+
+
+@pytest.mark.integration
+def test_rollback_prompt_after_head_pop_without_main_output(builder, monkeypatch):
+    class PopOldRoundTool(Submit):
+        name = "pop_old"
+
+        def hookOutRun(self, context, result, next_call):
+            if len(context.turns) > 1:
+                del context.turns[:2]
+            return next_call()
+
+    class SilentFailProduct(Product):
+        def run(self, execution, hctx, emit):
+            return Status.FAILED
+
+    monkeypatch.setattr(Factory, "getHarness", lambda config: SilentFailProduct(config, Serializer()))
+    old_prompt = Prompt("old")
+    old_answer = Answer("old reply")
+    context = AgentContext(turns=[old_prompt, old_answer])
+
+    with Agent(builder.clits.add(PopOldRoundTool)) as agent:
+        result = agent.run(context, "new")
+
+    assert result.status is Status.FAILED
+    assert context.turns == []
 
 
 @pytest.mark.integration

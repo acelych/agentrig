@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 import json
 import math
@@ -16,10 +16,11 @@ from uuid import uuid4
 
 from ...clits import CliTool
 from ....utils.context import AgentContext, Compaction, Prompt
-from ....utils.misc import Json
+from ....utils.misc import Json, Status
 
 if TYPE_CHECKING:
     from ....utils.configbuilder import AgentConfigBuilder
+    from ....utils.result import AgentResult
 
 
 class MemoryRecallTool(CliTool):
@@ -36,12 +37,11 @@ class MemoryRecallTool(CliTool):
     default_top_k: int
     _lock: RLock
     _recall: list[dict]
-    _injected_instruction: str | None
     _next_seq: int
 
     @classmethod
-    def hookConfigure(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
-        super().hookConfigure(builder, *args, **kwargs)
+    def hookOutConfigure(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        super().hookOutConfigure(builder, *args, **kwargs)
         current = builder.harness.auto_compact()
         if current is True:
             raise ValueError(f"CLI tool {cls.name!r} requires auto_compact=False, but it is explicitly True")
@@ -49,8 +49,8 @@ class MemoryRecallTool(CliTool):
             builder.harness.auto_compact(False)
 
     @classmethod
-    def hookValidate(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
-        super().hookValidate(builder, *args, **kwargs)
+    def hookOutValidate(cls, builder: AgentConfigBuilder, *args, **kwargs) -> None:
+        super().hookOutValidate(builder, *args, **kwargs)
         if builder.harness.auto_compact() is not False:
             raise ValueError(f"CLI tool {cls.name!r} requires auto_compact=False")
 
@@ -112,7 +112,6 @@ class MemoryRecallTool(CliTool):
         self.default_top_k = default_top_k
         self._lock = RLock()
         self._recall = []
-        self._injected_instruction = None
         self._next_seq = self._readNextSeq()
 
     def schema(self):
@@ -126,24 +125,33 @@ class MemoryRecallTool(CliTool):
             "additionalProperties": False,
         }
 
-    def hookBeforeRun(self, context: AgentContext) -> None:
+    def hookOutRun(
+        self,
+        context: AgentContext,
+        result: AgentResult,
+        next_call: Callable[[], Status],
+    ) -> Status:
         with self._lock:
-            if not self._recall:
-                self._injected_instruction = None
-                return
-            lines = [
-                "[memrecall read-only recalled memories]",
-                "These references are external archived context; do not edit them.",
-            ]
-            for index, record in enumerate(self._recall, 1):
-                lines.append(
-                    f"{index}. seq={record['seq']} archived_at={record.get('archived_at', '')}"
-                )
-                lines.append(record["text"])
-            lines.append("[/memrecall read-only recalled memories]")
-            instruction = "\n".join(lines)
-            context.persist.instructions.append(instruction)
-            self._injected_instruction = instruction
+            instruction = self._buildRecallInstruction()
+            if instruction is not None:
+                context.persist.instructions.append(instruction)
+        status = Status.FAILED
+        try:
+            status = next_call()
+            while status is Status.FAILED_CONTEXT_OVERFLOW:
+                if not self._evictForOverflow(context):
+                    break
+                if context.turns and not isinstance(context.turns[-1], Prompt):
+                    context.turns.append(Prompt("System: Continue with previous context."))
+                status = next_call()
+            if status is Status.SUCCEEDED:
+                with self._lock:
+                    self._archiveIfNeeded(context, result)
+            return status
+        finally:
+            if instruction is not None:
+                with self._lock:
+                    self._removeInstruction(context, instruction)
 
     def hookReply(self, data):
         query = data["query"]
@@ -164,31 +172,62 @@ class MemoryRecallTool(CliTool):
             ]
         return {"query": query, "matches": visible, "count": len(visible)}
 
-    def hookAfterRun(self, context: AgentContext, result) -> None:
+    def _buildRecallInstruction(self) -> str | None:
+        if not self._recall:
+            return None
+        lines = [
+            "[memrecall read-only recalled memories]",
+            "These references are external archived context; do not edit them.",
+        ]
+        for index, record in enumerate(self._recall, 1):
+            lines.append(
+                f"{index}. seq={record['seq']} archived_at={record.get('archived_at', '')}"
+            )
+            lines.append(record["text"])
+        lines.append("[/memrecall read-only recalled memories]")
+        return "\n".join(lines)
+
+    def _evictForOverflow(self, context: AgentContext) -> bool:
         with self._lock:
-            self._removeInjectedInstruction(context)
             groups = self._roundGroups(context.turns)
-            if not self._shouldArchive(result, len(groups)) or len(groups) <= self.keep_recent_rounds:
-                return
-            cut = len(groups) - self.keep_recent_rounds
-            while cut > 0:
-                archived_ids = {turn.id for group in groups[:cut] for turn in group}
-                kept_refs = {
-                    turn.replaces_through
-                    for group in groups[cut:]
-                    for turn in group
-                    if isinstance(turn, Compaction)
-                }
-                if not (archived_ids & kept_refs):
-                    break
-                cut -= 1
+            if len(groups) < 2:
+                return False
+            cut = (len(groups) - self.keep_recent_rounds
+                   if len(groups) > self.keep_recent_rounds else 1)
+            cut = self._safeCut(groups, cut)
             if cut == 0:
-                return
-            old_groups = groups[:cut]
-            records = self._archiveRecords(context, old_groups)
-            self._appendRecords(records)
-            removed = sum(len(group) for group in old_groups)
-            del context.turns[:removed]
+                return False
+            self._commitArchive(context, groups[:cut])
+            return True
+
+    def _archiveIfNeeded(self, context: AgentContext, result) -> None:
+        groups = self._roundGroups(context.turns)
+        if not self._shouldArchive(result, len(groups)) or len(groups) <= self.keep_recent_rounds:
+            return
+        cut = self._safeCut(groups, len(groups) - self.keep_recent_rounds)
+        if cut == 0:
+            return
+        self._commitArchive(context, groups[:cut])
+
+    def _safeCut(self, groups: list[list], cut: int) -> int:
+        while cut > 0:
+            archived_ids = {turn.id for group in groups[:cut] for turn in group}
+            kept_refs = {
+                turn.replaces_through
+                for group in groups[cut:]
+                for turn in group
+                if isinstance(turn, Compaction)
+            }
+            if not (archived_ids & kept_refs):
+                break
+            cut -= 1
+        return cut
+
+    def _commitArchive(self, context: AgentContext, old_groups: list[list]) -> None:
+        records = self._archiveRecords(context, old_groups)
+        self._appendRecords(records)
+        removed = sum(len(group) for group in old_groups)
+        del context.turns[:removed]
 
     def _newHistoryFile(self, directory: Path) -> Path:
         while True:
@@ -271,11 +310,7 @@ class MemoryRecallTool(CliTool):
         self._recall.append(Json.copy(record))
         del self._recall[:-self.recall_capacity]
 
-    def _removeInjectedInstruction(self, context: AgentContext) -> None:
-        instruction = self._injected_instruction
-        self._injected_instruction = None
-        if instruction is None:
-            return
+    def _removeInstruction(self, context: AgentContext, instruction: str) -> None:
         for index, entry in enumerate(context.persist.instructions):
             if entry is instruction:
                 del context.persist.instructions[index]

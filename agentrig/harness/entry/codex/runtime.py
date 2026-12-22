@@ -191,9 +191,40 @@ class CodexHarness(Harness):
                                     on_stdout=lambda line: self._record(hctx, line, emit))
             if run.status is Status.CANCELLED or execution.cancellationRequested():
                 return Status.CANCELLED
+
+            def isContextOverflow(payload) -> bool:
+                if isinstance(payload, Mapping):
+                    code = payload.get("code")
+                    if isinstance(code, str) and code.strip().lower() in {
+                        "context_length_exceeded", "context_window_exceeded",
+                    }:
+                        return True
+                    for key in ("message", "error"):
+                        if key in payload and isContextOverflow(payload[key]):
+                            return True
+                    return False
+                if isinstance(payload, str):
+                    lowered = payload.lower()
+                    return any(marker in lowered for marker in (
+                        "context_length_exceeded",
+                        "context_window_exceeded",
+                        "maximum context length",
+                        "context length exceeded",
+                        "context window exceeded",
+                        "exceeds the context window",
+                        "exceeds the maximum context",
+                    ))
+                return False
+
+            error_events = [event for event in hctx.events if event.get("type") in {"error", "turn.failed"}]
             if run.status is not Status.SUCCEEDED:
+                if (run.status is Status.FAILED and error_events
+                        and any(isContextOverflow(event.get("message")) for event in error_events)):
+                    return Status.FAILED_CONTEXT_OVERFLOW
                 return run.status
-            if any(event.get("type") in {"error", "turn.failed"} for event in hctx.events):
+            if error_events:
+                if any(isContextOverflow(event.get("message")) for event in error_events):
+                    return Status.FAILED_CONTEXT_OVERFLOW
                 return Status.FAILED
             completed = [event for event in hctx.events if event.get("type") == "turn.completed"]
             answers = [event for event in hctx.events if event.get("type") == "agent_message"]

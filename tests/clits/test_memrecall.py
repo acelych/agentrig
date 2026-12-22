@@ -157,7 +157,7 @@ def test_archive_is_token_triggered_and_keeps_complete_tool_round(cli_cfg, tmp_p
     second_answer = Answer("new answer")
     context = AgentContext(turns=[first_prompt, first_bash, first_answer, second_prompt, second_answer])
 
-    tool.hookAfterRun(context, RoundResult(80))
+    tool.hookOutRun(context, RoundResult(80), lambda: Status.SUCCEEDED)
 
     [line] = history.read_text(encoding="utf-8").splitlines()
     archived = json.loads(line)
@@ -182,14 +182,14 @@ def test_fallback_none_is_fail_closed_and_recall_fifo_supports_english_and_chine
     )
     tool = MemoryRecallTool(cli_cfg, history, keep_recent_rounds=1, recall_capacity=2)
     context = AgentContext(turns=[Prompt("one"), Answer("one"), Prompt("two"), Answer("two")])
-    tool.hookAfterRun(context, RoundResult(999))
+    tool.hookOutRun(context, RoundResult(999), lambda: Status.SUCCEEDED)
     assert len(context.turns) == 4
 
     fallback = MemoryRecallTool(cli_cfg, history, keep_recent_rounds=1, max_working_rounds=1)
     fallback_context = AgentContext(
         turns=[Prompt("old round"), Answer("old"), Prompt("new round"), Answer("new")]
     )
-    fallback.hookAfterRun(fallback_context, RoundResult(None))
+    fallback.hookOutRun(fallback_context, RoundResult(None), lambda: Status.SUCCEEDED)
     assert [turn.content for turn in fallback_context.turns] == ["new round", "new"]
 
     english = tool.hookReply({"query": "sandbox permission", "top_k": 1})
@@ -199,10 +199,13 @@ def test_fallback_none_is_fail_closed_and_recall_fifo_supports_english_and_chine
     refreshed = tool.hookReply({"query": "sandbox", "top_k": 1})
     assert refreshed["matches"][0]["seq"] == 1
     context.persist.instructions.append("caller instruction")
-    tool.hookBeforeRun(context)
-    injected = context.persist.instructions[-1]
-    assert "seq=2" in injected and "seq=1" in injected and "archived_at=" in injected
-    tool.hookAfterRun(context, RoundResult())
+
+    def check_injected():
+        injected = context.persist.instructions[-1]
+        assert "seq=2" in injected and "seq=1" in injected and "archived_at=" in injected
+        return Status.SUCCEEDED
+
+    tool.hookOutRun(context, RoundResult(), check_injected)
     assert context.persist.instructions == ["caller instruction"]
 
 
@@ -235,7 +238,7 @@ def test_archive_write_failure_keeps_context_turns_intact(cli_cfg, tmp_path, mon
 
     monkeypatch.setattr(tool, "_appendRecords", fail)
     with pytest.raises(OSError, match="disk full"):
-        tool.hookAfterRun(context, RoundResult(80))
+        tool.hookOutRun(context, RoundResult(80), lambda: Status.SUCCEEDED)
     assert context.turns == original_turns
 
 
@@ -338,7 +341,7 @@ def test_memrecall_preserves_compaction_reference_integrity(tmp_path):
     result = AgentResult()
     result.token_usage = 90
 
-    tool.hookAfterRun(context, result)
+    tool.hookOutRun(context, result, lambda: Status.SUCCEEDED)
     context.validate()
     # Round 1 is archived safely; round 2 is retained because round 3's Compaction references a2.
     assert [turn.content for turn in context.turns if isinstance(turn, Prompt)] == ["r2", "r3", "r4"]
@@ -352,7 +355,130 @@ def test_memrecall_preserves_compaction_reference_integrity(tmp_path):
         tool2 = MemoryRecallTool(cfg, history2, overflow_ratio=0.75, keep_recent_rounds=2)
     c2 = Compaction("summary", a1.id)
     context2 = AgentContext(turns=[p1, a1, p2, c2, a2, p3, a3])
-    tool2.hookAfterRun(context2, result)
+    tool2.hookOutRun(context2, result, lambda: Status.SUCCEEDED)
     context2.validate()
     assert [turn.content for turn in context2.turns if isinstance(turn, Prompt)] == ["r1", "r2", "r3"]
     assert not history2.exists()
+
+
+def test_memrecall_overflow_recovery_at_head_mid_round_and_exhausted(
+    monkeypatch, cli_home, tmp_path,
+):
+    # 1. Head overflow: first run returns FAILED_CONTEXT_OVERFLOW without emitting -> evict old round & resume with original Prompt.
+    head_calls = []
+
+    class HeadOverflowHarness(Harness):
+        def run(self, execution, hctx, emit):
+            head_calls.append(hctx.prompt.content)
+            if len(head_calls) == 1:
+                return Status.FAILED_CONTEXT_OVERFLOW
+            emit(MemoryProjection(turns=[Answer("recovered after head overflow")], token_usage=10))
+            return Status.SUCCEEDED
+
+    class HeadOverflowFactory(HarnessFactory):
+        name = "memrecall-head-overflow"
+
+        @classmethod
+        def canCfgBuilderWorks(cls, builder):
+            pass
+
+        @classmethod
+        def setCfgBuilderOptions(cls, cfg_builder, default=False):
+            pass
+
+        @classmethod
+        def getHarness(cls, config):
+            return HeadOverflowHarness(config, MemorySerializer())
+
+    monkeypatch.setattr(products, "HeadOverflowFactory", HeadOverflowFactory, raising=False)
+    monkeypatch.setattr(products, "__all__", [*products.__all__, "HeadOverflowFactory"])
+    history1 = tmp_path / "head-overflow.jsonl"
+    builder1 = AgentConfigBuilder().env.workspace(tmp_path).harness.name(HeadOverflowFactory.name)
+    builder1.provider.provider(ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "key"))
+    builder1.provider.model(ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", context_window=100))
+    builder1.clits.add(MemoryRecallTool, history1, keep_recent_rounds=1)
+    ctx1 = AgentContext(turns=[Prompt("old-q"), Answer("old-a")])
+    ctx1.persist.instructions.append("keep-me")
+    with Agent(builder1) as agent:
+        res1 = agent.run(ctx1, "new-q")
+    assert res1.status is Status.SUCCEEDED
+    assert head_calls == ["new-q", "new-q"]
+    assert [t.content for t in ctx1.turns if isinstance(t, Prompt)] == ["new-q"]
+    assert ctx1.turns[-1].content == "recovered after head overflow"
+    assert ctx1.persist.instructions == ["keep-me"]
+    archived1 = [json.loads(line) for line in history1.read_text(encoding="utf-8").splitlines()]
+    assert len(archived1) == 1 and archived1[0]["turns"][0]["content"] == "old-q"
+
+    # 2. Mid-round overflow: first run emits BashToolCall then overflows -> evict old round + append continuation Prompt.
+    mid_calls = []
+
+    class MidOverflowHarness(Harness):
+        def run(self, execution, hctx, emit):
+            mid_calls.append(hctx.prompt.content)
+            if len(mid_calls) == 1:
+                emit(MemoryProjection(turns=[
+                    BashToolCall("call-mid", Status.SUCCEEDED, "echo hi", "hi", "", exit_code=0),
+                ]))
+                return Status.FAILED_CONTEXT_OVERFLOW
+            emit(MemoryProjection(turns=[Answer("recovered mid-round")], token_usage=10))
+            return Status.SUCCEEDED
+
+    class MidOverflowFactory(HarnessFactory):
+        name = "memrecall-mid-overflow"
+
+        @classmethod
+        def canCfgBuilderWorks(cls, builder):
+            pass
+
+        @classmethod
+        def setCfgBuilderOptions(cls, cfg_builder, default=False):
+            pass
+
+        @classmethod
+        def getHarness(cls, config):
+            return MidOverflowHarness(config, MemorySerializer())
+
+    monkeypatch.setattr(products, "MidOverflowFactory", MidOverflowFactory, raising=False)
+    monkeypatch.setattr(products, "__all__", [*products.__all__, "MidOverflowFactory"])
+    history2 = tmp_path / "mid-overflow.jsonl"
+    builder2 = AgentConfigBuilder().env.workspace(tmp_path).harness.name(MidOverflowFactory.name)
+    builder2.provider.provider(ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "key"))
+    builder2.provider.model(ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", context_window=100))
+    builder2.clits.add(MemoryRecallTool, history2, keep_recent_rounds=1)
+    ctx2 = AgentContext(turns=[Prompt("old-q"), Answer("old-a")])
+    ctx2.persist.instructions.append("keep-me")
+    with Agent(builder2) as agent:
+        res2 = agent.run(ctx2, "big-task")
+    assert res2.status is Status.SUCCEEDED
+    assert mid_calls == ["big-task", "System: Continue with previous context."]
+    assert any(isinstance(t, BashToolCall) and t.call_id == "call-mid" for t in res2.getTurns())
+    assert any(isinstance(t, Answer) and t.content == "recovered mid-round" for t in res2.getTurns())
+    assert ctx2.persist.instructions == ["keep-me"]
+
+    # 3. Single round remaining: cannot evict further -> returns FAILED_CONTEXT_OVERFLOW cleanly.
+    history3 = tmp_path / "exhausted.jsonl"
+    with builder1.build() as cfg3:
+        tool3 = MemoryRecallTool(cfg3, history3, keep_recent_rounds=1)
+    ctx3 = AgentContext(turns=[Prompt("only-round")])
+    ctx3.persist.instructions.append("keep-me")
+    tool3._recall.append(makeRecord(1, "recalled note"))
+    attempts = []
+
+    def always_overflow():
+        attempts.append(1)
+        return Status.FAILED_CONTEXT_OVERFLOW
+
+    final = tool3.hookOutRun(ctx3, RoundResult(95), always_overflow)
+    assert final is Status.FAILED_CONTEXT_OVERFLOW
+    assert len(attempts) == 1
+    assert not history3.exists()
+    assert ctx3.persist.instructions == ["keep-me"]
+
+    # 4. Failed round does not trigger normal archiving even if token_usage exceeds overflow_ratio.
+    history4 = tmp_path / "no-archive-on-fail.jsonl"
+    with builder1.build() as cfg4:
+        tool4 = MemoryRecallTool(cfg4, history4, overflow_ratio=0.5, keep_recent_rounds=1)
+    ctx4 = AgentContext(turns=[Prompt("r1"), Answer("a1"), Prompt("r2"), Answer("a2")])
+    assert tool4.hookOutRun(ctx4, RoundResult(95), lambda: Status.FAILED) is Status.FAILED
+    assert not history4.exists()
+    assert len(ctx4.turns) == 4

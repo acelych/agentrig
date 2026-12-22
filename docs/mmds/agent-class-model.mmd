@@ -55,6 +55,7 @@ classDiagram
             FAILED_CLEANUP = 101
             FAILED_EARLY_EXIT = 102
             FAILED_USAGE = 103
+            FAILED_CONTEXT_OVERFLOW = 104
             CANCELLED = 200
             CANCELLED_INTERRUPT = 201
             TIMEOUT = 300
@@ -574,17 +575,16 @@ classDiagram
             -_cancel_requested : Event
             +CliTool(cfg, *args, **kwargs)
             +__init_subclass__(**kwargs)$
-            +hookConfigure(builder : AgentConfigBuilder, *args, **kwargs)$
-            +hookValidate(builder : AgentConfigBuilder, *args, **kwargs)$
-            +hookInit(*args, **kwargs)
-            +hookBeforeRun(context : AgentContext)
-            +hookAfterRun(context : AgentContext, result : AgentResult)
             +schema() Mapping*
-            +hookQuery() Object
-            +hookReply(data) Object
             +fetch(result : AgentResult) CliToolResult$
             +start(socket_path : Path) CliToolResult
             +stop(cancel=False) CliToolResult
+            +hookInit(*args, **kwargs)
+            +hookQuery() Object
+            +hookReply(data) Object
+            +hookOutConfigure(builder : AgentConfigBuilder, *args, **kwargs)$
+            +hookOutValidate(builder : AgentConfigBuilder, *args, **kwargs)$
+            +hookOutRun(context : AgentContext, result : AgentResult, next_call) Status
         }
     }
     Agent *-- AgentConfig : cfg
@@ -606,10 +606,9 @@ classDiagram
     CliTool ..> Json : 解析 IPC 帧／校验提交与回调值
     CliTool o-- "0..1" CliToolResult : 当前轮记录
     CliToolResult --> Status : status
-    CliTool ..> AgentConfigBuilder : hookConfigure／hookValidate
-    CliTool ..> AgentContext : hookBeforeRun
-    CliTool ..> AgentContext : hookAfterRun
-    CliTool ..> AgentResult : hookAfterRun
+    CliTool ..> AgentConfigBuilder : hookOutConfigure／hookOutValidate
+    CliTool ..> AgentContext : hookOutRun
+    CliTool ..> AgentResult : hookOutRun
     AgentConfig *-- EnvConfig : env
     AgentConfig *-- HarnessConfig : harness
     AgentConfig *-- ProviderConfig : provider

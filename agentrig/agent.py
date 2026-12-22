@@ -17,6 +17,7 @@ from .exec.execution import Execution
 _CLITS_DIR = Path(__file__).resolve().with_name("clits")
 _CLI_SKILL = "agentrig-cli-tools"
 _CLI_CUE = "{name}: {desc}\n  Query: AGENTRIG_TOOL {name}\n  Submit: AGENTRIG_TOOL {name} '<json>'"
+_MAX_ATTEMPTS = 8
 
 
 class Agent:
@@ -140,9 +141,15 @@ class Agent:
             nonlocal prompt_rolled_back
             if prompt_rolled_back:
                 return
-            if (len(context.turns) == round_start + 1
-                    and context.turns[round_start] is prompt):
-                del context.turns[round_start]
+            with result._condition:
+                prompt_emitted = any(
+                    event.session_id is None
+                    and event.status is Status.UPDATED
+                    and event.turn is prompt
+                    for event in result.events
+                )
+            if not prompt_emitted and context.turns and context.turns[-1] is prompt:
+                del context.turns[-1]
             prompt_rolled_back = True
 
         def finish(status):
@@ -184,7 +191,6 @@ class Agent:
                 if not launched:
                     return
             started = []
-            before_called = []
             cleanup_done = Event()
             cancel_errors = []
             cancel_worker = None
@@ -227,16 +233,29 @@ class Agent:
                 if self.exe.cancellationRequested():
                     status = Status.CANCELLED
                 else:
-                    for tool in self.clits.values():
+                    attempts = 0
+
+                    def invokeHarness() -> Status:
+                        nonlocal attempts
                         if self.exe.cancellationRequested():
-                            status = Status.CANCELLED
-                            break
-                        before_called.append(tool)
-                        tool.hookBeforeRun(context)
-                    if self.exe.cancellationRequested():
-                        status = Status.CANCELLED
-                    else:
-                        status = self.harness(self.exe, context, result)
+                            return Status.CANCELLED
+                        if attempts >= _MAX_ATTEMPTS:
+                            return Status.FAILED
+                        if attempts > 0:
+                            context.validate()
+                        attempts += 1
+                        return self.harness(self.exe, context, result)
+
+                    chain = invokeHarness
+                    for tool in reversed(tuple(self.clits.values())):
+                        current_next = chain
+
+                        def wrap(active_tool=tool, active_next=current_next) -> Status:
+                            return active_tool.hookOutRun(context, result, active_next)
+
+                        chain = wrap
+                    returned = chain()
+                    status = returned if isinstance(returned, Status) else Status.FAILED
             except BaseException as error:
                 status = workerFailure(error)
             finally:
@@ -270,11 +289,6 @@ class Agent:
                 finally:
                     try:
                         rollbackPrompt()
-                        for tool in reversed(before_called):
-                            try:
-                                tool.hookAfterRun(context, result)
-                            except BaseException:
-                                status = Status.FAILED
                     except BaseException:
                         status = Status.FAILED
                     finally:

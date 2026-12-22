@@ -656,7 +656,7 @@ class CliToolConfigBuilder:
         name = tool_type.name
         if name in self._tools:
             raise ValueError(f"Duplicate CLI tool name: {name!r}")
-        tool_type.hookConfigure(self.root, *args, **kwargs)
+        tool_type.hookOutConfigure(self.root, *args, **kwargs)
         self._tools[name] = (tool_type, args, kwargs)
         return self.root
 
@@ -676,7 +676,7 @@ class CliToolConfigBuilder:
 
     def validate(self) -> None:
         for tool_type, args, kwargs in self._tools.values():
-            tool_type.hookValidate(self.root, *args, **kwargs)
+            tool_type.hookOutValidate(self.root, *args, **kwargs)
 
     def build(self) -> CliToolConfig:
         self.validate()

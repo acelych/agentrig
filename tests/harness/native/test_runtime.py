@@ -405,3 +405,18 @@ def test_native_records_latest_response_token_usage(tmp_path):
     status, result = execution_none.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
     assert status is Status.SUCCEEDED
     assert result.token_usage is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("http_status", "body", "expected"), [
+    (400, {"error": {"code": "context_length_exceeded", "message": "too long"}}, Status.FAILED_CONTEXT_OVERFLOW),
+    (413, {"error": {"message": "This model's maximum context length is 4096 tokens."}}, Status.FAILED_CONTEXT_OVERFLOW),
+    (400, {"error": {"code": "invalid_request_error", "message": "bad field"}}, Status.FAILED),
+    (413, {"error": {"code": "payload_too_large", "message": "request body too large"}}, Status.FAILED),
+    (500, {"error": {"code": "context_length_exceeded", "message": "server error"}}, Status.FAILED),
+])
+def test_native_maps_explicit_context_overflow_errors(tmp_path, http_status, body, expected):
+    payload = json.dumps({"ok": False, "error": "http error", "http_status": http_status, "body": json.dumps(body)})
+    execution = ScriptedExecution([ExecutionResult(Status.SUCCEEDED, 0, stdout=payload)])
+    status, _ = execution.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
+    assert status is expected

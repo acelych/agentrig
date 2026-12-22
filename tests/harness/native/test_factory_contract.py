@@ -13,15 +13,34 @@ from agentrig.utils.configbuilder import AgentConfigBuilder
 pytestmark = pytest.mark.unit
 
 
-def test_factory_accepts_selected_provider_and_returns_independent_options():
+def test_factory_accepts_selected_provider_and_abstract_flags():
     builder = AgentConfigBuilder()
     builder.provider.provider(ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret"))
     builder.provider.model(ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model"))
     NativeHarnessFactory.canCfgBuilderWorks(builder)
-    first = NativeHarnessFactory.getHarnessOptions()
-    first["allowedTools"].clear()
-    assert NativeHarnessFactory.getHarnessOptions() == {"allowedTools": ["run_command"]}
     assert NativeHarnessFactory.getProvidedModelList() == ()
+
+    for field_name in ("auto_compact", "allow_web", "allow_subagents"):
+        rejected = AgentConfigBuilder()
+        rejected.provider.provider(ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret"))
+        rejected.provider.model(ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model"))
+        getattr(rejected.harness, field_name)(True)
+        with pytest.raises(ValueError, match=f"harness.{field_name}"):
+            NativeHarnessFactory.canCfgBuilderWorks(rejected)
+
+    conflict = AgentConfigBuilder()
+    conflict.provider.provider(ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret"))
+    conflict.provider.model(ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model"))
+    conflict.harness.options({"allowedTools": []}).harness.allow_commands(True)
+    with pytest.raises(ValueError, match="harness.allow_commands"):
+        NativeHarnessFactory.canCfgBuilderWorks(conflict)
+
+    conflict_false = AgentConfigBuilder()
+    conflict_false.provider.provider(ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret"))
+    conflict_false.provider.model(ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model"))
+    conflict_false.harness.options({"allowedTools": ["run_command"]}).harness.allow_commands(False)
+    with pytest.raises(ValueError, match="harness.allow_commands"):
+        NativeHarnessFactory.canCfgBuilderWorks(conflict_false)
 
 
 def test_factory_reports_fields_without_provider_values():
@@ -64,7 +83,7 @@ def test_factory_default_preserves_explicit_provider_and_model():
 def test_native_declares_only_existing_read_only_paths(tmp_path):
     factory = NativeHarnessFactory
     required = factory.getRequiredPaths({}, tmp_path)
-    assert set(factory.getPosixRuntimePaths(Path(sys.executable))) <= {path for path, _ in required}
+    assert Path(sys.executable) in {path for path, _ in required}
     assert all(path.exists() and writable is False for path, writable in required)
     assert any(path.name == "transport.py" for path, _ in required)
     assert len(required) == len(set(required))

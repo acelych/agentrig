@@ -73,6 +73,18 @@ class NativeHarnessFactory(HarnessFactory):
         tools = options.get("allowedTools", [])
         if not isinstance(tools, (list, tuple)) or any(not isinstance(tool, str) or tool not in NativeHarness.KNOWN_TOOLS for tool in tools):
             invalid.append("harness.options.allowedTools")
+        elif "allowedTools" in options:
+            allow_commands = builder.harness.allow_commands()
+            if allow_commands is True and NativeHarness.RUN_COMMAND not in tools:
+                invalid.append("harness.allow_commands")
+            elif allow_commands is False and NativeHarness.RUN_COMMAND in tools:
+                invalid.append("harness.allow_commands")
+        if builder.harness.auto_compact() is True:
+            invalid.append("harness.auto_compact")
+        if builder.harness.allow_web() is True:
+            invalid.append("harness.allow_web")
+        if builder.harness.allow_subagents() is True:
+            invalid.append("harness.allow_subagents")
         if missing or invalid:
             raise ValueError(f"Native configuration: supplied={supplied}; missing={missing}; invalid={invalid}")
 
@@ -81,22 +93,9 @@ class NativeHarnessFactory(HarnessFactory):
         return ()
 
     @classmethod
-    def getHarnessOptions(cls):
-        return {"allowedTools": ["run_command"]}
-
-    @classmethod
-    def canExecuteCommands(cls, builder) -> bool:
-        tools = builder.harness.options().get("allowedTools", [])
-        return (
-            isinstance(tools, (list, tuple))
-            and all(isinstance(tool, str) and tool in NativeHarness.KNOWN_TOOLS for tool in tools)
-            and NativeHarness.RUN_COMMAND in tools
-        )
-
-    @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):
         executable = Path(sys.executable)
-        candidates = [Path(__file__).with_name("transport.py")]
+        candidates = [executable, Path(__file__).with_name("transport.py")]
         for name in ("stdlib", "platstdlib", "purelib", "platlib"):
             value = sysconfig.get_path(name)
             if value:
@@ -105,7 +104,7 @@ class NativeHarnessFactory(HarnessFactory):
             value = sysconfig.get_config_var(name)
             if isinstance(value, str) and value:
                 candidates.append(Path(value))
-        result = dict.fromkeys(cls.getPosixRuntimePaths(executable))
+        result = {}
         for path in candidates:
             if path.exists():
                 for actual in (path, path.resolve()):
@@ -158,7 +157,10 @@ class NativeHarness(Harness):
         provider = self.cfg.provider.spec
         options = self.cfg.harness.options
         timeout = options.get("requestTimeout", 60)
-        allowed = tuple(options.get("allowedTools", ()))
+        if "allowedTools" in options:
+            allowed = tuple(options["allowedTools"])
+        else:
+            allowed = (self.RUN_COMMAND,) if self.cfg.harness.allow_commands is True else ()
         tools = self.definitions(allowed)
 
         while True:
@@ -182,16 +184,34 @@ class NativeHarness(Harness):
                 if not isinstance(response, dict) or type(response.get("ok")) is not bool:
                     raise ValueError("invalid worker response")
                 if not response["ok"]:
+                    http_status = response.get("http_status")
                     if (not isinstance(response.get("error"), str) or not response["error"]
-                            or response.get("http_status") not in (400, 415, 422)
+                            or http_status not in (400, 413, 415, 422)
                             or not isinstance(response.get("body"), str)):
                         return Status.FAILED
                     body = Json.loads(response["body"])
                     error = body.get("error") if isinstance(body, dict) else None
                     if not isinstance(error, dict):
                         return Status.FAILED
-                    rejected = {}
                     code, reason = error.get("code"), error.get("message")
+                    if http_status in (400, 413) and (
+                        (isinstance(code, str) and code.strip().lower() in (
+                            "context_length_exceeded", "context_window_exceeded",
+                        ))
+                        or (isinstance(reason, str) and any(marker in reason.lower() for marker in (
+                            "context_length_exceeded",
+                            "context_window_exceeded",
+                            "maximum context length",
+                            "context length exceeded",
+                            "context window exceeded",
+                            "exceeds the context window",
+                            "exceeds the maximum context",
+                        )))
+                    ):
+                        return Status.FAILED_CONTEXT_OVERFLOW
+                    if http_status not in (400, 415, 422):
+                        return Status.FAILED
+                    rejected = {}
                     if code in ("unsupported_image", "image_not_supported"):
                         rejected["image_url"] = Status.UNSUPPORTED_IMAGE
                     elif code in ("unsupported_pdf", "pdf_not_supported"):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,51 @@ class OpenCodeHarness(Harness):
         media_types = {"image/png": "image", "image/jpeg": "image", "image/webp": "image", "application/pdf": "pdf"}
         unsupported = {"image": Status.UNSUPPORTED_IMAGE, "pdf": Status.UNSUPPORTED_PDF}
 
+        def isOverflowMessage(value) -> bool:
+            if not isinstance(value, str):
+                return False
+            lowered = value.lower()
+            return any(marker in lowered for marker in (
+                "context_length_exceeded",
+                "context_window_exceeded",
+                "maximum context length",
+                "context length exceeded",
+                "context window exceeded",
+                "exceeds the context window",
+                "exceeds the maximum context",
+            ))
+
+        def isContextOverflowError(error) -> bool:
+            if not isinstance(error, dict):
+                return False
+            if error.get("name") == "ContextOverflowError":
+                return True
+            if error.get("name") != "APIError":
+                return False
+            data = error.get("data")
+            if not isinstance(data, dict):
+                return False
+            raw_body = data.get("responseBody")
+            if isinstance(raw_body, str):
+                try:
+                    parsed = Json.loads(raw_body)
+                except ValueError:
+                    parsed = None
+            elif isinstance(raw_body, dict):
+                parsed = raw_body
+            else:
+                parsed = None
+            err_obj = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err_obj, dict):
+                code = err_obj.get("code")
+                if isinstance(code, str) and code.strip().lower() in (
+                    "context_length_exceeded", "context_window_exceeded",
+                ):
+                    return True
+                if isOverflowMessage(err_obj.get("message")):
+                    return True
+            return isOverflowMessage(data.get("message"))
+
         def finalStatus(messages, modalities):
             assistants = [item["info"] for item in messages if isinstance(item, dict)
                           and isinstance(item.get("info"), dict) and item["info"].get("role") == "assistant"]
@@ -36,6 +80,8 @@ class OpenCodeHarness(Harness):
             if errors:
                 if all(isinstance(error, dict) and error.get("name") == "MessageAbortedError" for error in errors):
                     return Status.CANCELLED
+                if all(isContextOverflowError(error) for error in errors):
+                    return Status.FAILED_CONTEXT_OVERFLOW
                 codes = []
                 for error in errors:
                     if not isinstance(error, dict) or error.get("name") != "APIError":
@@ -167,9 +213,23 @@ class OpenCodeHarness(Harness):
                 options.get("permissions", "deny"), default_deny=True)
             if isinstance(permissions, str):
                 permissions = {"*": permissions}
+            if self.cfg.harness.allow_commands is not None:
+                permissions.pop("bash", None)
+                permissions["bash"] = "allow" if self.cfg.harness.allow_commands else "deny"
+            if self.cfg.harness.allow_web is not None:
+                web_action = "allow" if self.cfg.harness.allow_web else "deny"
+                permissions.pop("webfetch", None)
+                permissions.pop("websearch", None)
+                permissions["webfetch"] = web_action
+                permissions["websearch"] = web_action
+            if self.cfg.harness.allow_subagents is not None:
+                permissions.pop("task", None)
+                permissions["task"] = "allow" if self.cfg.harness.allow_subagents else "deny"
             permissions.pop("question", None)
             permissions["question"] = "deny"
             overlay["permission"] = permissions
+            if self.cfg.harness.auto_compact is not None:
+                overlay["compaction"] = {"auto": self.cfg.harness.auto_compact}
             overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
             if options.get("promptMode") == "replace" and hctx.system is not None:
                 overlay.setdefault("agent", {}).setdefault(agent, {}).update(
@@ -395,9 +455,12 @@ class OpenCodeHarness(Harness):
                             elif not allowed:
                                 read_status = unsupported[modality]
             terminal = finalStatus(messages, expected_modalities)
+            explicit_overflow = terminal is Status.FAILED_CONTEXT_OVERFLOW
             explicit_rejection = terminal is not None and terminal.base() is Status.UNSUPPORTED
-            failed = malformed_event or (failed and not explicit_rejection) or terminal is Status.FAILED or (
-                terminal is Status.CANCELLED and not cancelled)
+            failed = (malformed_event
+                      or (failed and not explicit_rejection and not explicit_overflow)
+                      or terminal is Status.FAILED
+                      or (terminal is Status.CANCELLED and not cancelled))
             if terminal is Status.SUCCEEDED and read_status is not None:
                 terminal = read_status
             try:
@@ -575,9 +638,29 @@ class OpenCodeHarnessFactory(HarnessFactory):
             invalid.append("harness.options.promptMode")
         if "permissions" in options:
             try:
-                cls.resolvePermissions(options["permissions"])
+                resolved_permissions = cls.resolvePermissions(options["permissions"])
             except ValueError:
                 invalid.append("harness.options.permissions")
+            else:
+                for field_name, desired, tool_names in (
+                    ("allow_commands", builder.harness.allow_commands(), ("bash",)),
+                    ("allow_web", builder.harness.allow_web(), ("webfetch", "websearch")),
+                    ("allow_subagents", builder.harness.allow_subagents(), ("task",)),
+                ):
+                    if desired is None:
+                        continue
+                    expected_action = "allow" if desired else "deny"
+                    if isinstance(resolved_permissions, Mapping):
+                        for tool_name in tool_names:
+                            explicit = resolved_permissions.get(tool_name)
+                            if explicit is None:
+                                continue
+                            if isinstance(explicit, str) and explicit != expected_action:
+                                invalid.append(f"harness.{field_name}")
+                            elif isinstance(explicit, Mapping) and explicit.get("*") in ("allow", "deny") and explicit["*"] != expected_action:
+                                invalid.append(f"harness.{field_name}")
+                    elif isinstance(resolved_permissions, str) and resolved_permissions != expected_action:
+                        invalid.append(f"harness.{field_name}")
         provider, model = builder.provider.provider(), builder.provider.model()
         if provider is not None: provided.append("provider.provider")
         if model is not None: provided.append("model")
@@ -657,32 +740,11 @@ class OpenCodeHarnessFactory(HarnessFactory):
         return tuple(models)
 
     @classmethod
-    def getHarnessOptions(cls):
-        return {"permissions": {"bash": "allow"}}
-
-    @classmethod
-    def canExecuteCommands(cls, builder) -> bool:
-        try:
-            permissions = cls.resolvePermissions(
-                builder.harness.options().get("permissions", "deny"), default_deny=True,
-            )
-        except ValueError:
-            return False
-        if isinstance(permissions, Mapping):
-            # OpenCode uses the last matching rule. Tool patterns support * and ?, not character classes.
-            for tool, rule in reversed(permissions.items()):
-                pattern = tool.removesuffix(" *").replace("[", "[[]")
-                if fnmatchcase("bash", pattern.lower() if os.name == "nt" else pattern):
-                    return rule == "allow"
-            return False
-        return permissions == "allow"
-
-    @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):
         found = cls.executable(env_vals)
         if found is None:
             raise FileNotFoundError("OpenCode executable is unavailable")
-        paths = [(path, False) for path in cls.getPosixRuntimePaths(found)]
+        paths = [(found, False), (found.resolve(), False)]
         if env_vals.get("OPENCODE_CONFIG"):
             path = Path(env_vals["OPENCODE_CONFIG"])
             if not path.is_file():

@@ -104,11 +104,10 @@
   - `canCfgBuilderWorks(builder)$`（构建事务中的产品核实；docstring 即权威配置说明书，缺项报错列出字段名但不泄露值，可执行产品契约允许的有界探测）
   - `setCfgBuilderOptions(cfg_builder, default=False)$`（直接配置调用方的 Builder。选择时只补齐非交互选项；导入本机配置时由工厂先读完并校验，再写选项、模型及供应商）
   - `getProvidedModelList()$`（产品或安装配置自有模型）
-  - `getHarnessOptions()$`（是否支持下游命令工具及所需选项）
   - `getRequiredPaths(env_vals, home_cache)$` 声明外部路径及写权限，`getOwnedPaths(env_vals, home_cache)$` 声明专属目录。授权不意味着接管文件，构建器创建的目录由 `EnvConfig` 回收。
   - `getHarness(config)$`（原子创建匹配的 `Harness` 与无状态 `HarnessSerializer`）
 - **显式导出发现**：`AgentConfigBuilder.build()` 不查硬编码映射表，也不扫描私有子模块，而是直接检查 `agentrig.harness.__all__` 中明确导出的 `HarnessFactory` 具体子类并按 `name` 精确匹配，缺失或重名直接失败。
-- **红线**：`HarnessConfig` 只存 `(name, options)` 纯值；Factory 不写入 `AgentConfig`，也不由 `Agent` 长期持有。
+- **红线**：`HarnessConfig` 只存 `(name, options, auto_compact, allow_commands, allow_web, allow_subagents)` 纯值；Factory 不写入 `AgentConfig`，也不由 `Agent` 长期持有。
 
 ---
 

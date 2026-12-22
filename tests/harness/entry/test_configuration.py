@@ -76,11 +76,8 @@ def test_default_merges_global_jsonc_and_explicit_config(monkeypatch, tmp_path, 
             "edit": {"a": "allow", "b": "deny"}, "question": "deny",
         },
     }
-    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     builder.harness.options({"agent": "review"})
-    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     builder.harness.options({"permissions": {"read": "allow"}})
-    assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert builder.harness.options() == {"agent": "review", "permissions": {"read": "allow"}, "npmOffline": True}
 
 
@@ -108,7 +105,6 @@ def test_default_imports_only_selected_agent_permissions(monkeypatch, tmp_path, 
     assert builder.harness.options()["npmOffline"] is False
     assert builder.harness.options().get("agent", "build") == selected
     assert builder.harness.options()["permissions"] == {"*": "allow", "bash": "deny", "question": "deny"}
-    assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
 
 
 @pytest.mark.integration
@@ -238,10 +234,21 @@ def test_required_paths_include_explicit_config_link_target(tmp_path):
 
 
 @pytest.mark.unit
-def test_options_are_independent():
-    first = OpenCodeHarnessFactory.getHarnessOptions()
-    first["extra"] = True
-    assert OpenCodeHarnessFactory.getHarnessOptions() == {"permissions": {"bash": "allow"}}
+def test_opencode_abstract_flags_conflict_detection():
+    builder = AgentConfigBuilder().harness.name("opencode").env.mode("sandbox")
+    builder.harness.options({"permissions": {"bash": "deny"}}).harness.allow_commands(True)
+    with pytest.raises(ValueError, match="harness.allow_commands"):
+        OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
+
+    web_conflict = AgentConfigBuilder().harness.name("opencode").env.mode("sandbox")
+    web_conflict.harness.options({"permissions": {"webfetch": "deny"}}).harness.allow_web(True)
+    with pytest.raises(ValueError, match="harness.allow_web"):
+        OpenCodeHarnessFactory.canCfgBuilderWorks(web_conflict)
+
+    sub_conflict = AgentConfigBuilder().harness.name("opencode").env.mode("sandbox")
+    sub_conflict.harness.options({"permissions": {"task": "allow"}}).harness.allow_subagents(False)
+    with pytest.raises(ValueError, match="harness.allow_subagents"):
+        OpenCodeHarnessFactory.canCfgBuilderWorks(sub_conflict)
 
 
 @pytest.mark.unit

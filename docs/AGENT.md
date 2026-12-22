@@ -168,7 +168,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **临时技能只服务于本次执行投影。** Agent 在独占上下文时为执行提供 `agentrig-cli-tools` 技能。同名冲突在受理前拒绝。只临时登记执行所需技能，在释放占用前移除，失败或取消也要清除。保留调用方的其他常驻内容，不复制历史、不改写原蓝图。
 
-**记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。详见[工具与校验协议](guide/06-clitool.md)。
+**记录按轮交付。** `start(socket_path)` 创建并返回本轮记录，登记到 `result.clits[name]`；`fetch(result)`、服务线程与 `stop()` 使用同一对象。新的 start 不改旧记录。服务只把校验并接受的提交追加到 answers，拒收保留在 errors。`stop(cancel=True)` 立即发信号，正常 stop 等待在途回调并回收；清理失败可重试，不能提前宣称资源已释放。每轮在所有工具服务启动且取消监视线程就绪后，Agent 按工具登记顺序以嵌套环绕链调用 `hookOutRun(context, result, next_call) -> Status`（外层先进入、内层先退出，默认 `return next_call()`）。最内层 `invokeHarness()` 守住取消拦截、最多 `_MAX_ATTEMPTS = 8` 次尝试及续跑前 `context.validate()`；最终返回值非 `Status` 时归类为 `Status.FAILED`。`rollbackPrompt()` 仅在 `context.turns` 末尾仍是暂存的 `prompt` 且 `result.events` 中从未发布该 `prompt` 事件时执行删除。详见[工具与校验协议](guide/06-clitool.md)。
 
 **服务故障与清理重试。** `CliTool` 负责启动回滚和资源回收。只有 `FAILED_CLEANUP` 可在清理重试成功后恢复为 `SUCCEEDED` 或 `CANCELLED`。服务故障即使同时遇到清理失败，也保持 `FAILED`；关闭后保留故障与业务拒收诊断。已回收的服务故障不阻止关闭。主会话的失败终态不随工具清理重试改变。
 
@@ -186,11 +186,11 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 ## 5. 命令、取消与资源边界
 
-`AgentConfigBuilder.build()` 在同一构建事务中依次调用 `harness.build()`、`provider.build()`、`clits.build()`、`env.build()` 四个无参子构建器。每个子构建器自行执行一次局部 `validate()`。四份候选配置形成后，根构建器将 `CliToolConfig` 的客户端环境增量与沙箱路径授权合入候选 `EnvConfig`，调用 `factory.canCfgBuilderWorks(self)` 并完成跨对象综合校验（产品、供应商与模型、命令权限、路径冲突和资源边界），最后一次构造并交付冻结的 `AgentConfig(harness=..., provider=..., env=..., builder=..., clits=...)`；交付后 `Agent` 不再改写 `cfg.env`。`env.build()`、合并、综合校验或总装失败时回滚已创建的候选 `env` 与 `clits`；只有根构建器返回才完成交付。单独调用根 `validate()` 预检四个子构建器与工厂兼容性，不分配目录。
+`AgentConfigBuilder.build()` 在同一构建事务中解析产品工厂、依次调用 `harness.build()`、`provider.build()`、`clits.build(mode=..., env_vals=..., home_cache=...)`、`env.build(extra_paths=..., owned_paths=..., extra_env=...)`。每个子构建器自行执行局部 `validate()`，不再越过根构建器访问兄弟构建器或 `HarnessFactory`。`sandbox` 模式下由根构建器查询 `factory.getRequiredPaths()` 与 `factory.getOwnedPaths()` 并与 `clits.paths` 一并交给 `env.build()` 统一校验、核验冲突与物化目录；`clits.env_vals` 也通过 `extra_env` 一次合并，消除事后二次合并。随后根构建器调用 `factory.canCfgBuilderWorks(self)` 并构造交付冻结的 `AgentConfig(harness=..., provider=..., env=..., builder=..., clits=...)`；交付后 `Agent` 不再改写 `cfg.env`。任何步骤失败时统一回滚已创建的候选 `env` 与 `clits`；只有根构建器返回才完成交付。单独调用根 `validate()` 预检四个子构建器与工厂兼容性，不分配目录。
 
 单份蓝图由 `provider.provider()` 选定至多一家外部供应商，独立文件保存对象或 null。全局库保留列表，`writeHomeConfig()` 默认合并当前项，显式传 `providers` 才整体替换。`builder.provider.validate()` 只检查本地选择；`ProviderConfigBuilder.validate(spec, model=None)` 才会探测网关。
 
-仅 `sandbox` 调用工厂的 `getRequiredPaths()` 取得已有路径与写权限、`getOwnedPaths()` 取得专属可写目录，`getPosixRuntimePaths()` 返回只读依赖路径。`EnvConfigBuilder.build()` 校验并分配产品专属目录、归拢环境与产品路径授权，构造失败逆序回滚；`CliToolConfigBuilder.build()` 独占创建工具 Socket 目录，`CliToolConfig` 的客户端环境增量和 Socket 路径授权由根构建器在构建事务内合并。`EnvConfig` 只管理生效环境、路径白名单、`workspace`／`owns_workspace` 与产品 `owned_paths`；`AgentConfig.close()` 先调用 `clits.close()` 以 `rmdir` 回收空 Socket 目录（非空保留重试），再调用 `env.close()` 逆序清理 `owned_paths` 和自有临时工作区。直接构建环境、工具配置或总配置的调用方负责关闭返回值。
+仅 `sandbox` 调用工厂的 `getRequiredPaths()` 取得已有路径与写权限、`getOwnedPaths()` 取得专属可写目录；POSIX 可执行文件的运行时只读依赖（如动态链接器、共享库、CA 证书与 DNS 配置）由 `Execution.buildCommand()` 在组装 `bwrap` 命令时内部自动挂载，不再通过 `HarnessFactory` 暴露，也不混入 `EnvConfig.paths`。`EnvConfigBuilder.build(*, extra_paths=(), owned_paths=(), extra_env=None)` 校验并分配产品专属目录、统一核验路径权限与归属冲突（禁止授权整个 `HOME_CACHE` 或 `HOME_CACHE/clits` 根目录，但允许 `extra_paths` 传入单个实例的 `socket_dir`），构造失败逆序回滚；`CliToolConfigBuilder.build(*, mode="host", env_vals=None, home_cache=None)` 独占创建工具 Socket 目录。`EnvConfig` 只管理生效环境、路径白名单、`workspace`／`owns_workspace` 与产品 `owned_paths`；`AgentConfig.close()` 先调用 `clits.close()` 以 `rmdir` 回收空 Socket 目录（非空保留重试），再调用 `env.close()` 逆序清理 `owned_paths` 和自有临时工作区。直接构建环境、工具配置或总配置的调用方负责关闭返回值。
 
 `Execution` 常驻但不另存配置副本；每条命令按 `cfg.env` 读取工作区、路径和动态环境并叠加本次覆盖。sandbox 仅原路径白名单，不隐式授权整个 HOME 或 cache，不可用时明确失败。`Agent` 无总超时、无预算门禁和默认重试；单命令可有正有限 timeout。取消置位并终止进程组，关闭等待在途操作结束。仅明确的有界收尾命令可用 `cleanup=True`，不能清除已有取消信号，新取消或关闭可打断收尾。实现按独立短锁维护取消代数，不在锁内启动、终止或等待进程。见[执行与隔离](guide/03-isolation.md)。
 
@@ -216,7 +216,7 @@ NDJSON 是观测证据，不足以区分摘要与回答。核验 export 的会�
 
 ### 6.3 Codex
 
-Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`，默认前者）和 `search` 布尔值；批准策略始终为 `never`。`canExecuteCommands` 在 `workspace-write` 或 `danger-full-access` 时为真。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。API 密钥与自定义请求头均经单次命令环境变量透传（`env_key` / `env_http_headers`），不以明文落盘。当运行环境为 `sandbox` 模式时，外层 `bwrap` 已提供原路径白名单隔离，内层 `workspace-write` 自动映射为 `danger-full-access` 以避免嵌套沙箱冲突。`CodexHarnessFactory.getProvidedModelList()` 不启动子进程，仅只读解析本机 `$CODEX_HOME`（或 `~/.codex`）下的 `models_cache.json` 与 `config.toml`（跳过符号链接，异常安全降级为 `()`）。
+Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`）和 `search` 布尔值；批准策略始终为 `never`。缺省 `sandbox`／`search` 时在运行期按抽象字段 `allow_commands`／`allow_web` 投影（`allow_commands=True` 投影为 `danger-full-access`，否则 `read-only`；`allow_web=True` 写入 `web_search = "live"`）；`auto_compact=False` 在 `config.toml` 顶层写入 `model_auto_compact_token_limit = 1000000000`；`allow_subagents=True` 在 `canCfgBuilderWorks` 拒绝。显式 `options` 与抽象字段矛盾时一律报 `ValueError`。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。API 密钥与自定义请求头均经单次命令环境变量透传（`env_key` / `env_http_headers`），不以明文落盘。当运行环境为 `sandbox` 模式时，外层 `bwrap` 已提供原路径白名单隔离，内层 `workspace-write` 自动映射为 `danger-full-access` 以避免嵌套沙箱冲突。`CodexHarnessFactory.getProvidedModelList()` 不启动子进程，仅只读解析本机 `$CODEX_HOME`（或 `~/.codex`）下的 `models_cache.json` 与 `config.toml`（跳过符号链接，异常安全降级为 `()`）。
 
 每轮由 `CodexSerializer` 从 `AgentContext` 重新生成最小产品私有输入：系统提示、指令文件和 `_resolveSkills()` 材料合并到临时 `model_instructions_file`，当前轮的 `File` 保持为对象直到 CLI `-i` 边界。声明工具无法无损表示时拒绝。首轮不带 rollout；有历史时生成包含 `session_meta` 与受支持 response item 的 rollout，并使用确定性 UUID-like thread ID。`CodexHarness` 不持有会话状态；它在 `cfg.env.owned_paths` 下创建本轮 `CODEX_HOME`，以 stdin 传入 prompt 并以字面量 `-` 结尾，随后删除临时目录；清理失败即失败。
 

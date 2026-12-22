@@ -96,7 +96,6 @@ def test_default_missing_config_allows_commands_without_question(isolatedOpenCod
     builder = isolatedOpenCodeDefaults
     builder.harness.default(OpenCodeHarnessFactory)
     assert builder.harness.options()["permissions"] == {"*": "allow", "question": "deny"}
-    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert builder.provider.model() is None
 
 
@@ -108,7 +107,6 @@ def test_default_ask_permissions_allow_commands_and_validate(isolatedOpenCodeDef
     path.write_text(json.dumps({"permission": permission}), encoding="utf-8")
     monkeypatch.setenv("OPENCODE_CONFIG", str(path))
     builder.harness.default(OpenCodeHarnessFactory)
-    assert OpenCodeHarnessFactory.canExecuteCommands(builder)
     assert list(builder.harness.options()["permissions"].items())[-1] == ("question", "deny")
     OpenCodeHarnessFactory.canCfgBuilderWorks(builder)
 
@@ -127,7 +125,6 @@ def test_default_invalid_permission_fails_closed(isolatedOpenCodeDefaults, monke
         builder.harness.default(OpenCodeHarnessFactory)
     assert len(recorded) == 1
     assert builder.harness.options()["permissions"] == {"*": "deny", "question": "deny"}
-    assert not OpenCodeHarnessFactory.canExecuteCommands(builder)
 
 
 @pytest.mark.integration
@@ -1840,3 +1837,37 @@ def test_opencode_export_populates_result_token_usage(tmp_path):
     result = AgentResult()
     assert runScript(harness, context, execution, result) is Status.SUCCEEDED
     assert result.token_usage == 70
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("error_obj", "expected"), [
+    ({"name": "ContextOverflowError", "data": {"message": "context limit reached"}}, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"name": "APIError", "data": {"responseBody": json.dumps({"error": {"code": "context_length_exceeded"}})}}, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"name": "APIError", "data": {"responseBody": json.dumps({"error": {"message": "This model's maximum context length is 8192 tokens."}})}}, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"name": "APIError", "data": {"responseBody": json.dumps({"error": {"code": "rate_limit_exceeded"}})}}, Status.FAILED),
+    ({"name": "UnknownError", "data": {"message": "boom"}}, Status.FAILED),
+])
+def test_opencode_maps_explicit_context_overflow_errors(tmp_path, error_obj, expected):
+    config = agentConfig(tmp_path)
+    harness = OpenCodeHarnessFactory.getHarness(config)
+    context = AgentContext(turns=[Prompt("question")])
+    execution = ScriptedExecution()
+    original_execute = execution.execute
+
+    def execute_with_error(argv, **kwargs):
+        result = original_execute(argv, **kwargs)
+        if argv[1] == "run":
+            return ExecutionResult(Status.FAILED, 1, stderr="overflow")
+        if argv[1] == "export" and result.status is Status.SUCCEEDED:
+            doc = Json.loads(result.stdout)
+            for item in doc["messages"]:
+                if item.get("info", {}).get("role") == "assistant":
+                    item["info"]["error"] = error_obj
+                    item["info"].pop("finish", None)
+            return ExecutionResult(Status.SUCCEEDED, 0, stdout=json.dumps(doc))
+        return result
+
+    execution.execute = execute_with_error
+    result = AgentResult()
+    assert runScript(harness, context, execution, result) is expected
+    assert expected.base() is Status.FAILED

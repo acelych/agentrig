@@ -55,10 +55,6 @@ class Factory(HarnessFactory):
         pass
 
     @classmethod
-    def canExecuteCommands(cls, builder):
-        return True
-
-    @classmethod
     def getHarness(cls, config):
         return Product(config, Serializer())
 

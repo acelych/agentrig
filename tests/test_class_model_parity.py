@@ -16,6 +16,7 @@ from tests.class_model_relations import MermaidRelations, PythonRelations, compa
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = ROOT / "agentrig"
 MODEL_ROOT = ROOT / "docs" / "mmds"
+PARIGNORE_PATH = Path(__file__).resolve().parent / ".parignore"
 CLASS_DECLARATION = re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.MULTILINE)
 CLASS_BLOCK_START = re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
 METHOD_LINE = re.compile(r"^([+#-])\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -73,12 +74,36 @@ class ClassModelInventory:
             for dec in item.decorator_list
         )
 
+    @staticmethod
+    def loadParignore(ignore_file: Path = PARIGNORE_PATH) -> tuple[str, ...]:
+        if not ignore_file.is_file():
+            return ()
+        entries: list[str] = []
+        for raw in ignore_file.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            normalized = line.strip("/")
+            if normalized.startswith("agentrig/"):
+                normalized = normalized[len("agentrig/"):]
+            if normalized:
+                entries.append(normalized)
+        return tuple(entries)
+
     @classmethod
-    def sourceInventory(cls, source_root: Path = SOURCE_ROOT) -> tuple[dict[str, dict[str, set[str]]], set[str]]:
+    def sourceInventory(
+        cls, source_root: Path = SOURCE_ROOT, ignored: tuple[str, ...] | None = None,
+    ) -> tuple[dict[str, dict[str, set[str]]], set[str]]:
         declarations: list[str] = []
         inventory: dict[str, dict[str, set[str]]] = {}
+        if ignored is None:
+            ignored = cls.loadParignore() if source_root == SOURCE_ROOT else ()
+        ignored_prefixes = tuple(tuple(entry.strip("/").split("/")) for entry in ignored if entry.strip("/"))
         for path in sorted(source_root.rglob("*.py")):
             if "__pycache__" in path.parts:
+                continue
+            rel_parts = path.relative_to(source_root).parts
+            if any(rel_parts[:len(prefix)] == prefix for prefix in ignored_prefixes):
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
@@ -283,7 +308,7 @@ def test_class_fields_and_methods_match_class_models() -> None:
         ClassModelInventory.sourceInventory(),
         ClassModelInventory.modelInventory(),
     )
-    setBases(source, PythonRelations(SOURCE_ROOT).inheritance)
+    setBases(source, PythonRelations(SOURCE_ROOT, ignored=ClassModelInventory.loadParignore()).inheritance)
     setBases(modeled, MermaidRelations(MODEL_ROOT / "agent-class-model.mmd").relations)
     mismatches = ClassModelInventory.memberMismatches(source, modeled)
     assert not mismatches, "Class member parity mismatches:\n" + "\n".join(mismatches)
@@ -391,10 +416,6 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         @classmethod
         def setCfgBuilderOptions(cls, cfg_builder, default=False):
             pass
-
-        @classmethod
-        def canExecuteCommands(cls, builder):
-            return True
 
         @classmethod
         def getHarness(cls, config):
@@ -616,11 +637,31 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
 
 @pytest.mark.integration
 def test_class_relations_match_in_both_directions(ownership_evidence):
+    ignored = ClassModelInventory.loadParignore()
     model = MermaidRelations(MODEL_ROOT / "agent-class-model.mmd")
-    python = PythonRelations(SOURCE_ROOT)
+    python = PythonRelations(SOURCE_ROOT, ignored=ignored)
     source, source_issues = python.relations(ownership_evidence)
     issues = [*source_issues, *compareRelations(model, source)]
     assert not issues, "Class relation parity mismatches:\n" + "\n".join(issues)
+
+
+@pytest.mark.unit
+def test_parignore_excludes_configured_directories(tmp_path):
+    source = tmp_path / "pkg"
+    (source / "core").mkdir(parents=True)
+    (source / "clits" / "examples").mkdir(parents=True)
+    (source / "core" / "keep.py").write_text("class Keep:\n    pass\n", encoding="utf-8")
+    (source / "clits" / "examples" / "skip.py").write_text("class SkipMe:\n    pass\n", encoding="utf-8")
+    ignore_file = tmp_path / ".parignore"
+    ignore_file.write_text("# comment\n\nclits/examples/\n", encoding="utf-8")
+
+    ignored = ClassModelInventory.loadParignore(ignore_file)
+    assert ignored == ("clits/examples",)
+    inventory, duplicates = ClassModelInventory.sourceInventory(source, ignored=ignored)
+    assert duplicates == set()
+    assert set(inventory) == {"Keep"}
+    relations = PythonRelations(source, ignored=ignored)
+    assert all(name.endswith(".Keep") for name in relations.symbols.classes)
 
 
 @pytest.fixture

@@ -214,22 +214,49 @@ def test_codex_get_provided_model_list_missing_or_corrupt_returns_empty(tmp_path
 
 
 @pytest.mark.unit
-def test_factory_options_and_command_permission(tmp_path, monkeypatch):
-    assert CodexHarnessFactory.getHarnessOptions() == {"sandbox": "danger-full-access"}
+def test_factory_options_and_abstract_flags(tmp_path, monkeypatch):
     spec, model = provider()
     builder = AgentConfigBuilder().harness.name("codex")
     builder.provider.provider(spec).provider.model(model)
     monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: "/usr/bin/codex"))
     CodexHarnessFactory.setCfgBuilderOptions(builder)
-    assert builder.harness.options() == {"sandbox": "read-only", "search": False}
-    assert not CodexHarnessFactory.canExecuteCommands(builder)
-    builder.harness.options({"sandbox": "workspace-write"})
-    assert CodexHarnessFactory.canExecuteCommands(builder)
-    builder.harness.options({"sandbox": "danger-full-access"})
-    assert CodexHarnessFactory.canExecuteCommands(builder)
+    assert builder.harness.options() == {}
+    CodexHarnessFactory.canCfgBuilderWorks(builder)
+
+    builder.harness.allow_commands(True)
+    CodexHarnessFactory.canCfgBuilderWorks(builder)
+
     builder.harness.options({"sandbox": "read-only"})
-    assert not CodexHarnessFactory.canExecuteCommands(builder)
-    builder.harness.options({"sandbox": "invalid"})
+    with pytest.raises(ValueError, match="allow_commands"):
+        CodexHarnessFactory.canCfgBuilderWorks(builder)
+
+    builder.harness.allow_commands(False).harness.options({"sandbox": "danger-full-access"})
+    with pytest.raises(ValueError, match="allow_commands"):
+        CodexHarnessFactory.canCfgBuilderWorks(builder)
+
+    web_conflict = AgentConfigBuilder().harness.name("codex").provider.provider(spec).provider.model(model)
+    web_conflict.harness.allow_web(True).harness.options({"search": False})
+    with pytest.raises(ValueError, match="allow_web"):
+        CodexHarnessFactory.canCfgBuilderWorks(web_conflict)
+
+    subagent_rejected = AgentConfigBuilder().harness.name("codex").provider.provider(spec).provider.model(model)
+    subagent_rejected.harness.allow_subagents(True)
+    with pytest.raises(ValueError, match="allow_subagents"):
+        CodexHarnessFactory.canCfgBuilderWorks(subagent_rejected)
+
+    projected_builder = AgentConfigBuilder().harness.name("codex").provider.provider(spec).provider.model(model)
+    projected_builder.harness.allow_commands(True).harness.allow_web(True).harness.auto_compact(False)
+    with projected_builder.build() as cfg:
+        harness = CodexHarnessFactory.getHarness(cfg)
+        hctx = CodexContext(None, (), "hi", (), cfg.env.workspace)
+        _, sandbox_mode = harness._config(hctx, tmp_path)
+        toml = (tmp_path / "config.toml").read_text(encoding="utf-8")
+        assert sandbox_mode == "danger-full-access"
+        assert 'sandbox_mode = "danger-full-access"' in toml
+        assert 'web_search = "live"' in toml
+        assert "model_auto_compact_token_limit = 1000000000" in toml
+
+    builder.harness.allow_commands(None).harness.options({"sandbox": "invalid"})
     with pytest.raises(ValueError):
         CodexHarnessFactory.canCfgBuilderWorks(builder)
     with pytest.raises(ValueError):
@@ -830,5 +857,37 @@ def test_codex_record_extracts_turn_completed_usage(tmp_path, usage, expected):
         line = json.dumps({"type": "turn.completed", "usage": usage})
         harness._record(product, line, lambda *args, **kwargs: None)
         assert product.token_usage == expected
+    finally:
+        cfg.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("event_obj", "run_status", "expected"), [
+    ({"type": "error", "message": "context_length_exceeded"}, Status.FAILED, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"type": "turn.failed", "error": {"code": "context_window_exceeded", "message": "too long"}}, Status.SUCCEEDED, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"type": "turn.failed", "error": {"message": "Your input exceeds the maximum context length"}}, Status.SUCCEEDED, Status.FAILED_CONTEXT_OVERFLOW),
+    ({"type": "turn.failed", "error": {"code": "invalid_api_key", "message": "bad key"}}, Status.FAILED, Status.FAILED),
+    ({"type": "error", "message": "network timeout"}, Status.FAILED, Status.FAILED),
+])
+def test_codex_maps_explicit_context_overflow_errors(tmp_path, monkeypatch, event_obj, run_status, expected):
+    monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env: Path("/bin/true")))
+    cfg = AgentConfigBuilder().env.workspace(tmp_path).provider.provider(
+        ProviderSpec("openai", ApiFormat.OPENAI, "https://example.org/v1", "secret")
+    ).provider.model(ModelSpec("openai", ApiFormat.OPENAI, "gpt-5")).harness.name("codex").build()
+    try:
+        harness = CodexHarnessFactory.getHarness(cfg)
+        product = CodexSerializer().serialize(AgentContext(turns=[Prompt("hello")]), tmp_path)
+
+        class FakeExecution:
+            def execute(self, argv, *, stdin=None, env=None, on_stdout=None):
+                if on_stdout is not None:
+                    on_stdout(json.dumps(event_obj))
+                return type("R", (), {"status": run_status})()
+
+            def cancellationRequested(self):
+                return False
+
+        status = harness.run(FakeExecution(), product, lambda *args, **kwargs: None)
+        assert status is expected
     finally:
         cfg.close()

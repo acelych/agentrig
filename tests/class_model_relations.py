@@ -164,13 +164,19 @@ class Shape:
 
 
 class Symbols:
-    def __init__(self, root):
+    def __init__(self, root, ignored=()):
         self.modules = {}
         self.paths = {}
         self.classes = {}
         self.bindings = defaultdict(dict)
         self.duplicates = []
+        ignored_prefixes = tuple(tuple(entry.strip("/").split("/")) for entry in ignored if entry.strip("/"))
         for path in sorted(root.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            rel_parts = path.relative_to(root).parts
+            if any(rel_parts[:len(prefix)] == prefix for prefix in ignored_prefixes):
+                continue
             parts = path.relative_to(root.parent).with_suffix("").parts
             module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
             self.modules[module] = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -297,8 +303,8 @@ def acceptsCalls(required, offered):
 
 
 class PythonRelations:
-    def __init__(self, root):
-        self.symbols = Symbols(root)
+    def __init__(self, root, ignored=()):
+        self.symbols = Symbols(root, ignored=ignored)
         self.inheritance = []
         self.bases = defaultdict(list)
         self.methods = {}

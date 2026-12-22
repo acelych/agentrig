@@ -27,10 +27,11 @@ Agent 负责判断这行代码有没有问题。Python 负责判定文件、行�
 
 1. **两个抽象静态类属性**：`name`（合法标识符）和 `desc`（工具简介与使用场景）。具体子类漏写会在类定义期直接报错。
 2. **`schema(self)`**：返回一份描述预期 JSON 结构的字典。
-3. **初始化、查询和提交钩子**：
+3. **初始化、查询、提交和轮次钩子**：
    - `hookInit(self, ...)`：每个工具实例只调用一次。形参由下游定义，接收 `builder.clits.add()` 中工具类型之后的位置参数和关键字参数。此时可以直接使用 `self.cfg`，无需覆写 `__init__`。
    - `hookQuery(self)`：当模型无参数调用 `AGENTRIG_TOOL <name>` 时触发；默认返回工具名、`desc` 与剔除 `validator` 后的纯 JSON Schema。
-   - `hookReply(self, data)`：只有当模型提交的 JSON 通过全部检查后才会在宿主机子线程里调用；默认返回 `{"accepted": True}` 表示已收到，覆写后的返回值会直接回显给模型。
+    - `hookReply(self, data)`：只有当模型提交的 JSON 通过全部检查后才会在宿主机子线程里调用；默认返回 `{"accepted": True}` 表示已收到，覆写后的返回值会直接回显给模型。
+    - `hookOutRun(self, context, result, next_call) -> Status`：外部周期环绕钩子，默认 `return next_call()`。在所有 CLI 服务启动且取消监视线程就绪后，按工具登记顺序嵌套包裹 `invokeHarness()`（外层先进入、内层先退出）。可在 `try ... finally` 中完成轮前投影、调用 `next_call()` 拿到真实终态 `status`、按需续跑及轮后清理；返回值非 `Status` 时会被归类为 `Status.FAILED`。
 
 ### 怎么写 `schema()`？
 
@@ -179,6 +180,8 @@ else:
 ```
 
 这里展示两种消费方式。`inbox` 是应用交给工具的队列，可由常驻服务接收多个 Agent 的发现；`getClitsIter()` 是本轮的观察窗口。示例只从窗口打印进度。**不要两边都发评论**，否则同一条发现会发两次。生产中可以用提交版本、文件、行号和规则编号做去重键。
+
+官方还提供了一个可选的无损历史记忆示例：`from agentrig.clits.examples.memrecall import MemoryRecallTool`。它使用 `hookOutRun` 在同一个 `try ... finally` 内临时投影回忆区、遇到 `Status.FAILED_CONTEXT_OVERFLOW` 时按 `Prompt` 完整回合边界归档弹出并续跑、成功态按溢出阈值归档，并通过 `AGENTRIG_TOOL memrecall` 按中英文词项召回外置 `.jsonl` 历史；详见 [MemoryRecall README](../../agentrig/clits/examples/memrecall/README.md)。
 
 ### 不调用模型，先验证拒收路径
 

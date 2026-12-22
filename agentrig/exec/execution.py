@@ -4,10 +4,13 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import platform
 import selectors
 import shutil
 import signal
+import ssl
 import subprocess
+import sysconfig
 from threading import Event, Lock, RLock, Thread
 from time import monotonic
 
@@ -72,15 +75,58 @@ class Execution:
         if backend is None:
             raise RuntimeError("Sandbox backend not found: bwrap")
         mounts = ((workspace, True), *paths)
-        command = [backend, "--die-with-parent", "--unshare-user", "--unshare-pid",
-                   "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL"]
-        for path, writable in sorted(mounts, key=lambda item: len(item[0].parts)):
+        merged: dict[Path, bool] = {}
+        executables: list[Path] = []
+        for index, (path, writable) in enumerate(mounts):
             if path == Path("/") or path == Path("/proc") or path == Path("/dev") or Path("/proc") in path.parents or Path("/dev") in path.parents:
                 raise PermissionError(f"Forbidden sandbox path: {path}")
             if not path.exists():
                 raise FileNotFoundError(path)
             if not (path.is_file() or path.is_dir()):
                 raise ValueError(f"Sandbox path must be a file or directory: {path}")
+            merged[path] = writable or merged.get(path, False)
+            if index != 0 and path.is_file() and os.access(path, os.X_OK):
+                executables.append(path)
+        if argv:
+            entry = Path(argv[0])
+            if entry.is_file():
+                executables.insert(0, entry)
+        if executables:
+            candidates: list[Path] = []
+            for executable in executables:
+                candidates.append(executable)
+                candidates.append(executable.resolve())
+            multiarch = sysconfig.get_config_var("MULTIARCH")
+            if isinstance(multiarch, str) and multiarch:
+                candidates.extend(Path(root) / multiarch for root in ("/lib", "/usr/lib"))
+            loader = {"x86_64": "ld-linux-x86-64.so.2", "aarch64": "ld-linux-aarch64.so.1",
+                      "armv7l": "ld-linux-armhf.so.3", "i686": "ld-linux.so.2",
+                      "ppc64le": "ld64.so.2", "s390x": "ld64.so.2",
+                      "riscv64": "ld-linux-riscv64-lp64d.so.1"}.get(platform.machine())
+            if loader:
+                candidates.extend(Path(root) / loader for root in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"))
+                if isinstance(multiarch, str) and multiarch:
+                    candidates.append(Path("/lib") / multiarch / loader)
+            cert_paths = ssl.get_default_verify_paths()
+            candidates.extend(Path(value) for value in (cert_paths.openssl_cafile, cert_paths.openssl_capath,
+                              "/etc/ssl/certs", "/etc/ssl/cert.pem",
+                              "/etc/pki/tls/certs/ca-bundle.crt",
+                              "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                              "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf") if value)
+            forbidden = (Path("/"), Path("/proc"), Path("/dev"), Path.home())
+            for candidate in candidates:
+                if not candidate.exists():
+                    continue
+                for path in (candidate, candidate.resolve()):
+                    if path in forbidden or path.is_relative_to("/proc") or path.is_relative_to("/dev"):
+                        continue
+                    if not (path.is_file() or path.is_dir()):
+                        continue
+                    if path not in merged and not any(parent in merged for parent in path.parents):
+                        merged[path] = False
+        command = [backend, "--die-with-parent", "--unshare-user", "--unshare-pid",
+                   "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL"]
+        for path, writable in sorted(merged.items(), key=lambda item: len(item[0].parts)):
             command.extend(["--bind" if writable else "--ro-bind", str(path), str(path)])
         command.extend(["--proc", "/proc", "--dev", "/dev", "--chdir", str(workspace), "--"])
         return [*command, *argv]

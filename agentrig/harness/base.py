@@ -6,10 +6,7 @@ from abc import ABC, abstractmethod
 from copy import deepcopy
 from collections.abc import Callable, Mapping
 from enum import Enum
-import platform
 from pathlib import Path
-import ssl
-import sysconfig
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -45,15 +42,6 @@ class HarnessFactory(ABC):
         return ()
 
     @classmethod
-    def getHarnessOptions(cls) -> Mapping[str, object] | None:
-        return None
-
-    @classmethod
-    def canExecuteCommands(cls, builder: AgentConfigBuilder) -> bool:
-        """Check whether the current product options grant command execution."""
-        return False
-
-    @classmethod
     def getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[tuple[Path, bool], ...]:
         """Declare existing sandbox paths and their write permissions."""
         return ()
@@ -62,42 +50,6 @@ class HarnessFactory(ABC):
     def getOwnedPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[Path, ...]:
         """Declare exclusive writable cache directories for the builder to create."""
         return ()
-
-    @classmethod
-    def getPosixRuntimePaths(cls, executable: Path) -> tuple[Path, ...]:
-        executable = Path(executable)
-        candidates = [executable]
-        if executable.exists():
-            target = executable.resolve()
-            candidates.append(target)
-        multiarch = sysconfig.get_config_var("MULTIARCH")
-        if isinstance(multiarch, str) and multiarch:
-            candidates.extend(Path(root) / multiarch for root in ("/lib", "/usr/lib"))
-        loader = {"x86_64": "ld-linux-x86-64.so.2", "aarch64": "ld-linux-aarch64.so.1",
-                  "armv7l": "ld-linux-armhf.so.3", "i686": "ld-linux.so.2",
-                  "ppc64le": "ld64.so.2", "s390x": "ld64.so.2",
-                  "riscv64": "ld-linux-riscv64-lp64d.so.1"}.get(platform.machine())
-        if loader:
-            candidates.extend(Path(root) / loader for root in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"))
-            if isinstance(multiarch, str) and multiarch:
-                candidates.append(Path("/lib") / multiarch / loader)
-        cert_paths = ssl.get_default_verify_paths()
-        candidates.extend(Path(value) for value in (cert_paths.openssl_cafile, cert_paths.openssl_capath,
-                          "/etc/ssl/certs", "/etc/ssl/cert.pem",
-                          "/etc/pki/tls/certs/ca-bundle.crt",
-                          "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-                          "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf") if value)
-        paths = []
-        forbidden = (Path("/"), Path("/proc"), Path("/dev"), Path.home())
-        for candidate in candidates:
-            if not candidate.exists():
-                continue
-            for path in (candidate, candidate.resolve()):
-                if path in forbidden or path.is_relative_to("/proc") or path.is_relative_to("/dev"):
-                    continue
-                if path not in paths:
-                    paths.append(path)
-        return tuple(paths)
 
     @classmethod
     @abstractmethod
@@ -147,7 +99,8 @@ class Harness(ABC):
                     Status.SUCCEEDED, Status.FAILED, Status.CANCELLED,
                     Status.TIMEOUT, Status.UNSUPPORTED, Status.REJECTED,
                     Status.UNSUPPORTED_IMAGE, Status.UNSUPPORTED_PDF,
-                    Status.FAILED_EARLY_EXIT, Status.FAILED_USAGE, Status.CANCELLED_INTERRUPT,
+                    Status.FAILED_EARLY_EXIT, Status.FAILED_USAGE,
+                    Status.FAILED_CONTEXT_OVERFLOW, Status.CANCELLED_INTERRUPT,
                 }
                 running_children: set[str] = set()
                 seen_calls: dict[tuple[str | None, str], SubagentToolCall | None] = {}

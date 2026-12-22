@@ -55,6 +55,7 @@ classDiagram
             FAILED_CLEANUP = 101
             FAILED_EARLY_EXIT = 102
             FAILED_USAGE = 103
+            FAILED_CONTEXT_OVERFLOW = 104
             CANCELLED = 200
             CANCELLED_INTERRUPT = 201
             TIMEOUT = 300
@@ -159,6 +160,10 @@ classDiagram
         class HarnessConfig {
             +name : String
             +options : Mapping~String,Object~
+            +auto_compact : Optional~bool~
+            +allow_commands : Optional~bool~
+            +allow_web : Optional~bool~
+            +allow_subagents : Optional~bool~
         }
         class CliToolConfig {
             +CliToolConfig(tools=None, socket_dir=None, env_vals=None, paths=())
@@ -356,7 +361,7 @@ classDiagram
             +clear() AgentConfigBuilder
             +tools() Mapping
             +validate()
-            +build() CliToolConfig
+            +build(*, mode=host, env_vals=None, home_cache=None) CliToolConfig
         }
         class EnvConfigBuilder {
             +root : AgentConfigBuilder
@@ -373,14 +378,22 @@ classDiagram
             +env_vals(value)
             +mode(value)
             +validate()
-            +build() EnvConfig
+            +build(*, extra_paths=(), owned_paths=(), extra_env=None) EnvConfig
         }
         class HarnessConfigBuilder {
             +root : AgentConfigBuilder
             -_name : String
             -_options : Dict~String,Object~
+            -_auto_compact : Optional~bool~
+            -_allow_commands : Optional~bool~
+            -_allow_web : Optional~bool~
+            -_allow_subagents : Optional~bool~
             +name(value=_UNSET, *, default=False)
             +options(value)
+            +auto_compact(value=_UNSET)
+            +allow_commands(value=_UNSET)
+            +allow_web(value=_UNSET)
+            +allow_subagents(value=_UNSET)
             +default(target) AgentConfigBuilder
             +resolveFactory(target=None) Type~HarnessFactory~
             +validate()
@@ -394,9 +407,6 @@ classDiagram
             +canCfgBuilderWorks(builder)$*
             +setCfgBuilderOptions(cfg_builder : AgentConfigBuilder, default=False)$*
             +getProvidedModelList() Tuple~ModelSpec~$
-            +getHarnessOptions() Optional~Mapping~$
-            +canExecuteCommands(builder) bool$
-            +getPosixRuntimePaths(executable) Tuple~Path~$
             +getRequiredPaths(env_vals, home_cache) Tuple&lt;Tuple~Path,bool~&gt;$
             +getOwnedPaths(env_vals, home_cache) Tuple~Path~$
             +getHarness(config) Harness$*
@@ -564,13 +574,16 @@ classDiagram
             -_cancel_requested : Event
             +CliTool(cfg, *args, **kwargs)
             +__init_subclass__(**kwargs)$
-            +hookInit(*args, **kwargs)
             +schema() Mapping*
-            +hookQuery() Object
-            +hookReply(data) Object
             +fetch(result : AgentResult) CliToolResult$
             +start(socket_path : Path) CliToolResult
             +stop(cancel=False) CliToolResult
+            +hookInit(*args, **kwargs)
+            +hookQuery() Object
+            +hookReply(data) Object
+            +hookOutConfigure(builder : AgentConfigBuilder, *args, **kwargs)$
+            +hookOutValidate(builder : AgentConfigBuilder, *args, **kwargs)$
+            +hookOutRun(context : AgentContext, result : AgentResult, next_call) Status
         }
     }
     Agent *-- AgentConfig : cfg
@@ -592,6 +605,9 @@ classDiagram
     CliTool ..> Json : 解析 IPC 帧／校验提交与回调值
     CliTool o-- "0..1" CliToolResult : 当前轮记录
     CliToolResult --> Status : status
+    CliTool ..> AgentConfigBuilder : hookOutConfigure／hookOutValidate
+    CliTool ..> AgentContext : hookOutRun
+    CliTool ..> AgentResult : hookOutRun
     AgentConfig *-- EnvConfig : env
     AgentConfig *-- HarnessConfig : harness
     AgentConfig *-- ProviderConfig : provider
@@ -610,11 +626,9 @@ classDiagram
     HarnessConfigBuilder --> "1" AgentConfigBuilder : root
     ProviderConfigBuilder --> "1" AgentConfigBuilder : root
     CliToolConfigBuilder --> "1" AgentConfigBuilder : root
-    EnvConfigBuilder ..> HarnessFactory : 查询必需与独占路径
     HarnessConfigBuilder ..> AgentConfigBuilder : 默认装配返回根构建器
     HarnessConfigBuilder ..> HarnessFactory : 解析与校验产品工厂
     HarnessConfigBuilder ..> Json : 校验选项快照
-    CliToolConfigBuilder ..> HarnessFactory : 校验产品可执行命令
     CliToolConfigBuilder ..> CliToolConfig : build 候选
     CliToolConfigBuilder ..> CliTool : 仅登记类型与业务参数
     ProviderConfigBuilder *-- "0..1" ProviderSpec : provider

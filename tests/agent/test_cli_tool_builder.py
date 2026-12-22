@@ -116,3 +116,26 @@ def test_clits_stays_in_memory_across_blueprint_and_home_file_roundtrips(tmp_pat
         "report": (ReportTool, (inbox,), {}),
         "review": (ReviewTool, (), {"project": "AgentRig"}),
     }
+
+
+@pytest.mark.integration
+def test_clits_build_accepts_explicit_inputs_without_sibling_coupling(tmp_path):
+    import sys
+    from pathlib import Path
+
+    builder = AgentConfigBuilder().clits.add(ReportTool)
+    cache = tmp_path / "cache"
+    clits_cfg = builder.clits.build(mode="sandbox", env_vals={"PATH": "/usr/bin"}, home_cache=cache)
+    socket_dir = clits_cfg.socket_dir
+    try:
+        assert socket_dir is not None
+        assert socket_dir.parent == cache / "clits"
+        assert socket_dir.is_dir()
+        path_map = dict(clits_cfg.paths)
+        assert path_map[socket_dir] is True
+        assert path_map[Path("/bin/sh")] is False
+        assert path_map[Path(sys.executable)] is False
+        assert "/etc/resolv.conf" not in {str(p) for p in path_map}
+    finally:
+        clits_cfg.close()
+    assert not socket_dir.exists()

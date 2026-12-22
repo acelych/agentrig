@@ -744,7 +744,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
         found = cls.executable(env_vals)
         if found is None:
             raise FileNotFoundError("OpenCode executable is unavailable")
-        paths = [(path, False) for path in cls.getPosixRuntimePaths(found)]
+        paths = [(found, False), (found.resolve(), False)]
         if env_vals.get("OPENCODE_CONFIG"):
             path = Path(env_vals["OPENCODE_CONFIG"])
             if not path.is_file():

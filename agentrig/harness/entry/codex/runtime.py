@@ -402,7 +402,8 @@ class CodexHarnessFactory(HarnessFactory):
         executable = cls.executable(env_vals)
         if executable is None:
             raise FileNotFoundError("Codex executable is unavailable")
-        return tuple((path, False) for path in cls.getPosixRuntimePaths(Path(executable)))
+        executable = Path(executable)
+        return tuple(dict.fromkeys(((executable, False), (executable.resolve(), False))))
 
     @staticmethod
     def executable(env_vals):

@@ -83,7 +83,7 @@ def test_factory_default_preserves_explicit_provider_and_model():
 def test_native_declares_only_existing_read_only_paths(tmp_path):
     factory = NativeHarnessFactory
     required = factory.getRequiredPaths({}, tmp_path)
-    assert set(factory.getPosixRuntimePaths(Path(sys.executable))) <= {path for path, _ in required}
+    assert Path(sys.executable) in {path for path, _ in required}
     assert all(path.exists() and writable is False for path, writable in required)
     assert any(path.name == "transport.py" for path, _ in required)
     assert len(required) == len(set(required))

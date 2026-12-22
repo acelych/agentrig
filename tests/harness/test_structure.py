@@ -33,6 +33,7 @@ def test_abstract_contracts_and_factory_defaults():
     assert HarnessFactory.__abstractmethods__ == {"canCfgBuilderWorks", "setCfgBuilderOptions", "getHarness"}
     assert isabstract(HarnessSerializer)
     assert HarnessSerializer.__abstractmethods__ == {"serialize", "deserialize"}
+    assert not hasattr(HarnessFactory, "getPosixRuntimePaths")
     assert HarnessFactory.getProvidedModelList() == ()
     assert HarnessFactory.getRequiredPaths({}, Path("/cache")) == ()
     assert HarnessFactory.getOwnedPaths({}, Path("/cache")) == ()
@@ -40,40 +41,65 @@ def test_abstract_contracts_and_factory_defaults():
 
 
 @pytest.mark.unit
-def test_shared_posix_paths_resolve_links_and_include_system_dependencies(tmp_path):
+def test_execution_build_command_mounts_posix_runtime_deps_and_ignores_host_tls(tmp_path, monkeypatch):
+    import shutil
+    from agentrig.exec import Execution
+    from agentrig.utils.config import AgentConfig, EnvConfig, HarnessConfig, ProviderConfig
+    from agentrig.utils.configbuilder import AgentConfigBuilder
+
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/bwrap")
     target_dir = tmp_path / "product"
     target_dir.mkdir()
     target = target_dir / "binary"
-    target.touch()
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    target.chmod(0o755)
     link = tmp_path / "link"
     link.symlink_to(target)
-    paths = HarnessFactory.getPosixRuntimePaths(link)
-    assert all(isinstance(path, Path) for path in paths)
-    assert {link, target} <= set(paths)
-    assert target_dir not in paths
-    assert len(paths) == len(set(paths))
-    assert Path("/") not in paths
-    for name in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf"):
-        if Path(name).exists():
-            assert Path(name) in paths
-    system_ca = Path("/etc/ssl/certs")
-    if system_ca.exists():
-        assert system_ca in paths
-
-
-@pytest.mark.unit
-def test_shared_posix_paths_ignore_host_tls_environment(tmp_path, monkeypatch):
-    executable = tmp_path / "binary"
-    executable.touch()
     contexts = tmp_path / "contexts"
     contexts.mkdir()
     certificate = contexts / "secret.pem"
     certificate.write_text("secret", encoding="utf-8")
     monkeypatch.setenv("SSL_CERT_DIR", str(contexts))
     monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
-    paths = HarnessFactory.getPosixRuntimePaths(executable)
-    assert contexts not in paths
-    assert certificate not in paths
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = EnvConfig(
+        workspace=workspace,
+        paths=((link, False),),
+        mode="sandbox",
+        home=tmp_path / "home",
+        home_contexts=tmp_path / "home" / "contexts",
+        home_cache=tmp_path / "home" / "cache",
+    )
+    cfg = AgentConfig(
+        harness=HarnessConfig("native"),
+        provider=ProviderConfig(),
+        env=env,
+        builder=AgentConfigBuilder(),
+    )
+    execution = Execution(cfg)
+    try:
+        command = execution.buildCommand([str(link)], workspace, env.paths)
+        ro_binds = [Path(command[i + 1]) for i, tok in enumerate(command) if tok == "--ro-bind"]
+        rw_binds = [Path(command[i + 1]) for i, tok in enumerate(command) if tok == "--bind"]
+        assert {link, target} <= set(ro_binds)
+        assert target_dir not in ro_binds
+        assert contexts not in ro_binds
+        assert certificate not in ro_binds
+        assert len(ro_binds) == len(set(ro_binds))
+        assert Path("/") not in ro_binds
+        assert workspace in rw_binds
+        assert workspace not in ro_binds
+        for name in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf"):
+            if Path(name).exists():
+                assert Path(name) in ro_binds
+        system_ca = Path("/etc/ssl/certs")
+        if system_ca.exists():
+            assert system_ca in ro_binds
+    finally:
+        execution.close()
+        cfg.close()
 
 
 @pytest.mark.unit

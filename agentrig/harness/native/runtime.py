@@ -95,7 +95,7 @@ class NativeHarnessFactory(HarnessFactory):
     @classmethod
     def getRequiredPaths(cls, env_vals, home_cache):
         executable = Path(sys.executable)
-        candidates = [Path(__file__).with_name("transport.py")]
+        candidates = [executable, Path(__file__).with_name("transport.py")]
         for name in ("stdlib", "platstdlib", "purelib", "platlib"):
             value = sysconfig.get_path(name)
             if value:
@@ -104,7 +104,7 @@ class NativeHarnessFactory(HarnessFactory):
             value = sysconfig.get_config_var(name)
             if isinstance(value, str) and value:
                 candidates.append(Path(value))
-        result = dict.fromkeys(cls.getPosixRuntimePaths(executable))
+        result = {}
         for path in candidates:
             if path.exists():
                 for actual in (path, path.resolve()):

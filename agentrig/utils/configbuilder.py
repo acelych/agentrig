@@ -120,25 +120,37 @@ class EnvConfigBuilder:
         if contexts != home / "contexts" or cache != home / "cache":
             raise ValueError("EnvConfig home directories must be children of home")
 
-    def build(self) -> EnvConfig:
+    def build(
+        self,
+        *,
+        extra_paths: Sequence[tuple[Path, bool]] = (),
+        owned_paths: Sequence[Path] = (),
+        extra_env: Mapping[str, str] | None = None,
+    ) -> EnvConfig:
         self.validate()
         workspace, paths, env_vals, mode = self.workspace(), self.paths(), self.env_vals(), self.mode()
+        if extra_env is not None:
+            if not isinstance(extra_env, Mapping):
+                raise ValueError("Environment must be a mapping")
+            for key, item in extra_env.items():
+                if not isinstance(key, str) or not key or "=" in key or "\0" in key:
+                    raise ValueError("Environment names must be nonempty and contain no '=' or NUL")
+                if not isinstance(item, str) or "\0" in item:
+                    raise ValueError("Environment values must be strings without NUL")
+                env_vals[key] = item
         home, contexts, cache = map(Path, (self.HOME, self.HOME_CONTEXTS, self.HOME_CACHE))
         cache_root, socket_root = cache.absolute(), cache.absolute() / "clits"
         owned = ()
         if mode == "sandbox":
-            factory = self.root.harness.resolveFactory()
-            required = factory.getRequiredPaths(env_vals.copy(), cache)
-            owned = factory.getOwnedPaths(env_vals.copy(), cache)
-            if not isinstance(required, (tuple, list)) or any(
+            if not isinstance(extra_paths, (tuple, list)) or any(
                 not isinstance(entry, (tuple, list)) or len(entry) != 2
                 or not isinstance(entry[0], Path) or type(entry[1]) is not bool
-                for entry in required
+                for entry in extra_paths
             ):
-                raise ValueError("HarnessFactory required paths must contain (Path, bool) pairs")
-            if not isinstance(owned, (tuple, list)) or any(not isinstance(path, Path) for path in owned):
-                raise ValueError("HarnessFactory owned paths must contain Path values")
-            owned = tuple(dict.fromkeys(owned))
+                raise ValueError("Sandbox extra paths must contain (Path, bool) pairs")
+            if not isinstance(owned_paths, (tuple, list)) or any(not isinstance(path, Path) for path in owned_paths):
+                raise ValueError("Sandbox owned paths must contain Path values")
+            owned = tuple(dict.fromkeys(owned_paths))
             for directory in owned:
                 if (not directory.is_absolute() or ".." in directory.parts or directory == cache_root
                         or not directory.is_relative_to(cache_root)
@@ -149,7 +161,7 @@ class EnvConfigBuilder:
                     raise ValueError(f"Owned cache path must be a new exclusive child of HOME_CACHE: {directory}")
             permissions, grants = {}, {}
             resolved_cache, resolved_sockets = cache_root.resolve(), socket_root.resolve()
-            mounts = ((workspace, True), *paths, *required) if workspace is not None else (*paths, *required)
+            mounts = ((workspace, True), *paths) if workspace is not None else tuple(paths)
             for index, (path, writable) in enumerate(mounts):
                 actual = path.resolve()
                 if resolved_cache.is_relative_to(actual):
@@ -161,9 +173,19 @@ class EnvConfigBuilder:
                     raise ValueError(f"Conflicting path permissions: {path}")
                 if workspace is None or index != 0:
                     grants[path] = writable
-            for path, _ in required:
+            for path, writable in extra_paths:
+                actual = path.resolve()
+                if resolved_cache.is_relative_to(actual):
+                    raise ValueError(f"Sandbox paths must not grant the entire HOME_CACHE: {path}")
+                if resolved_sockets.is_relative_to(actual):
+                    raise ValueError(f"Sandbox extra paths must not grant HOME_CACHE/clits: {path}")
+                if any(directory.is_relative_to(actual) or actual.is_relative_to(directory) for directory in owned):
+                    raise ValueError(f"Conflicting path ownership: {path}")
+                if permissions.setdefault(actual, writable) != writable:
+                    raise ValueError(f"Conflicting path permissions: {path}")
                 if not (path.is_file() or path.is_dir()):
-                    raise ValueError(f"HarnessFactory required path must be an existing file or directory: {path}")
+                    raise ValueError(f"Sandbox extra path must be an existing file or directory: {path}")
+                grants[path] = writable
             grants.update(dict.fromkeys(owned, True))
             paths = tuple(grants.items())
         created = []
@@ -678,22 +700,34 @@ class CliToolConfigBuilder:
         for tool_type, args, kwargs in self._tools.values():
             tool_type.hookOutValidate(self.root, *args, **kwargs)
 
-    def build(self) -> CliToolConfig:
+    def build(
+        self,
+        *,
+        mode: str = "host",
+        env_vals: Mapping[str, str] | None = None,
+        home_cache: Path | None = None,
+    ) -> CliToolConfig:
+        if not isinstance(mode, str) or mode not in {"host", "sandbox"}:
+            raise ValueError("EnvConfig mode must be host or sandbox")
+        if env_vals is not None and not isinstance(env_vals, Mapping):
+            raise ValueError("Environment must be a mapping")
+        cache = EnvConfigBuilder.HOME_CACHE if home_cache is None else Path(home_cache)
         self.validate()
         declarations = self.tools()
         if not declarations:
             return CliToolConfig()
-        socket_dir = EnvConfigBuilder.HOME_CACHE.absolute() / "clits" / secrets.token_hex(4)
+        socket_dir = cache.absolute() / "clits" / secrets.token_hex(4)
         limit = 107 if sys.platform.startswith("linux") else 103
         for name in declarations:
             address = socket_dir / f"{name}.sock"
             if len(os.fsencode(address)) > limit:
                 raise ValueError(f"CLI tool socket path is too long ({limit} bytes maximum): {address}")
         clients = Path(__file__).resolve().parents[1] / "clits"
-        env = dict(os.environ) if self.root.env.mode() == "host" else {}
-        env.update(self.root.env.env_vals())
+        env = dict(os.environ) if mode == "host" else {}
+        if env_vals:
+            env.update(env_vals)
         search_path = env.get("PATH", "")
-        env_vals = {
+        env_vals_out = {
             "PATH": os.pathsep.join((str(clients), search_path)) if search_path else str(clients),
             "AGENTRIG_TOOL": str(clients / "AGENTRIG_TOOL"),
             "AGENTRIG_TOOL_SOCKET_DIR": str(socket_dir),
@@ -701,7 +735,7 @@ class CliToolConfigBuilder:
             "AGENTRIG_TOOL_CLIENT": str(clients / "client.py"),
         }
         paths = []
-        if self.root.env.mode() == "sandbox":
+        if mode == "sandbox":
             python = Path(sys.executable)
             runtime = [clients, Path("/bin/sh"), python, *(
                 Path(v) for v in (sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib"),
@@ -709,11 +743,10 @@ class CliToolConfigBuilder:
                 if isinstance(v, str) and v and Path(v).is_dir()
             )]
             paths.extend((p, False) for entry in runtime for p in (entry, entry.resolve()))
-            paths.extend((p, False) for p in self.root.harness.resolveFactory().getPosixRuntimePaths(python))
             paths.append((socket_dir, True))
         socket_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         socket_dir.mkdir(mode=0o700, exist_ok=False)
-        return CliToolConfig(declarations, socket_dir, env_vals, tuple(dict.fromkeys(paths)))
+        return CliToolConfig(declarations, socket_dir, env_vals_out, tuple(dict.fromkeys(paths)))
 
 
 class AgentConfigBuilder:
@@ -742,26 +775,31 @@ class AgentConfigBuilder:
         factory = self.harness.resolveFactory()
         harness = self.harness.build()
         provider = self.provider.build()
-        clits = self.clits.build()
+        mode = self.env.mode()
+        env_vals = self.env.env_vals()
+        home_cache = Path(EnvConfigBuilder.HOME_CACHE)
+        clits = self.clits.build(mode=mode, env_vals=env_vals, home_cache=home_cache)
         env = None
         try:
-            env = self.env.build()
-            if clits.tools:
-                env.updateEnv(clits.env_vals)
-                if env.mode == "sandbox":
-                    permissions = {env.workspace.resolve(): True} if env.workspace is not None else {}
-                    permissions.update({path.resolve(): writable for path, writable in env.paths})
-                    grants = dict(env.paths)
-                    cache_root = env.home_cache.absolute().resolve()
-                    for path, writable in clits.paths:
-                        actual = path.resolve()
-                        if (cache_root.is_relative_to(actual)
-                                or any(owned.resolve().is_relative_to(actual) or actual.is_relative_to(owned.resolve())
-                                       for owned in env.owned_paths)
-                                or permissions.setdefault(actual, writable) != writable):
-                            raise ValueError(f"Conflicting sandbox path authorization: {path}")
-                        grants[path] = writable
-                    env.paths = tuple(grants.items())
+            extra_paths = ()
+            owned_paths = ()
+            if mode == "sandbox":
+                required = factory.getRequiredPaths(env_vals.copy(), home_cache)
+                owned_paths = factory.getOwnedPaths(env_vals.copy(), home_cache)
+                if not isinstance(required, (tuple, list)) or any(
+                    not isinstance(entry, (tuple, list)) or len(entry) != 2
+                    or not isinstance(entry[0], Path) or type(entry[1]) is not bool
+                    for entry in required
+                ):
+                    raise ValueError("HarnessFactory required paths must contain (Path, bool) pairs")
+                if not isinstance(owned_paths, (tuple, list)) or any(not isinstance(path, Path) for path in owned_paths):
+                    raise ValueError("HarnessFactory owned paths must contain Path values")
+                extra_paths = (*required, *clits.paths)
+            env = self.env.build(
+                extra_paths=extra_paths,
+                owned_paths=owned_paths,
+                extra_env=clits.env_vals if clits.tools else None,
+            )
             factory.canCfgBuilderWorks(self)
             return AgentConfig(harness=harness, provider=provider, env=env, builder=self, clits=clits)
         except BaseException:

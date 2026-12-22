@@ -361,7 +361,7 @@ classDiagram
             +clear() AgentConfigBuilder
             +tools() Mapping
             +validate()
-            +build() CliToolConfig
+            +build(*, mode=host, env_vals=None, home_cache=None) CliToolConfig
         }
         class EnvConfigBuilder {
             +root : AgentConfigBuilder
@@ -378,7 +378,7 @@ classDiagram
             +env_vals(value)
             +mode(value)
             +validate()
-            +build() EnvConfig
+            +build(*, extra_paths=(), owned_paths=(), extra_env=None) EnvConfig
         }
         class HarnessConfigBuilder {
             +root : AgentConfigBuilder
@@ -407,7 +407,6 @@ classDiagram
             +canCfgBuilderWorks(builder)$*
             +setCfgBuilderOptions(cfg_builder : AgentConfigBuilder, default=False)$*
             +getProvidedModelList() Tuple~ModelSpec~$
-            +getPosixRuntimePaths(executable) Tuple~Path~$
             +getRequiredPaths(env_vals, home_cache) Tuple&lt;Tuple~Path,bool~&gt;$
             +getOwnedPaths(env_vals, home_cache) Tuple~Path~$
             +getHarness(config) Harness$*
@@ -627,11 +626,9 @@ classDiagram
     HarnessConfigBuilder --> "1" AgentConfigBuilder : root
     ProviderConfigBuilder --> "1" AgentConfigBuilder : root
     CliToolConfigBuilder --> "1" AgentConfigBuilder : root
-    EnvConfigBuilder ..> HarnessFactory : 查询必需与独占路径
     HarnessConfigBuilder ..> AgentConfigBuilder : 默认装配返回根构建器
     HarnessConfigBuilder ..> HarnessFactory : 解析与校验产品工厂
     HarnessConfigBuilder ..> Json : 校验选项快照
-    CliToolConfigBuilder ..> HarnessFactory : 查询 POSIX 运行时路径
     CliToolConfigBuilder ..> CliToolConfig : build 候选
     CliToolConfigBuilder ..> CliTool : 仅登记类型与业务参数
     ProviderConfigBuilder *-- "0..1" ProviderSpec : provider

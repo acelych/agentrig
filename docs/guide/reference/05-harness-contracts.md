@@ -34,14 +34,12 @@
   - `getHarness(cls, config: AgentConfig) -> Harness`：根据已冻结的 `AgentConfig` 创建对应的 `Harness`。
 - **可选覆写的类方法**
   - `getProvidedModelList(cls) -> tuple[ModelSpec, ...]`：默认返回 `()`。
-  - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[tuple[Path, bool], ...]`：沙箱已有路径和写权限，默认返回 `()`。
+  - `getRequiredPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[tuple[Path, bool], ...]`：沙箱已有路径和写权限，默认返回 `()`。仅需声明入口可执行文件及产品自身资源；POSIX 系统级只读依赖（共享库、动态链接器、CA 证书与 DNS 配置）由 `Execution.buildCommand()` 内部自动挂载。
   - `getOwnedPaths(cls, env_vals: Mapping[str, str], home_cache: Path) -> tuple[Path, ...]`：沙箱专属目录，隐含可写，默认返回 `()`。
-- **内置共享工具类方法**
-  - `getPosixRuntimePaths(cls, executable: Path) -> tuple[Path, ...]`：为外部二进制自动收集只读依赖路径，包括目标可执行文件及其真实路径、multiarch 共享库目录、ELF 动态链接器、默认 SSL/TLS CA 证书及 DNS 配置文件（`/etc/resolv.conf`、`/etc/hosts`、`/etc/nsswitch.conf`、`/etc/gai.conf`），自动过滤 `/`、`/proc`、`/dev` 与 `Path.home()`。
 
 #### 为什么这样设计
 
-工厂保持无状态且只通过 `agentrig.harness.__all__` 显式发现，避免了隐式全局注册表带来的加载顺序和隐蔽副作用。共享的 `getPosixRuntimePaths()` 让每个新产品不必重复排查 Linux 沙箱依赖，同时统一守住不暴露宿主家目录的底线。
+工厂保持无状态且只通过 `agentrig.harness.__all__` 显式发现，避免了隐式全局注册表带来的加载顺序和隐蔽副作用。将 POSIX 运行时只读依赖收口到 `Execution.buildCommand()` 内部自动挂载，使每个新产品只需声明自身入口文件，同时统一守住不暴露宿主家目录的底线。
 
 #### 职责归属
 
@@ -119,7 +117,7 @@
   - 校验当前 `sys.executable` 可执行且 `transport.py` 可读；
   - `harness.options` 只允许两个键：`requestTimeout`（有限正数，默认 `60` 秒，作用于单次 HTTP 请求）和 `allowedTools`（字符串列表，默认 `[]`，只接受 `NativeHarness.KNOWN_TOOLS` 中的成员）。
 - **`getProvidedModelList()`**：返回 `()`。
-- **`getRequiredPaths(env_vals, home_cache)`**：组合 `getPosixRuntimePaths(sys.executable)` 与当前 Python 标准库、库目录及 `transport.py` 的只读路径；不请求任何可写或 `owned` 目录。
+- **`getRequiredPaths(env_vals, home_cache)`**：声明 `sys.executable`（及其解软链真实路径）、当前 Python 标准库、库目录及 `transport.py` 的只读路径；不请求任何可写或 `owned` 目录。POSIX 动态链接库与系统配置由 `Execution.buildCommand()` 自动挂载。
 - **`getHarness(config)`**：返回 `NativeHarness(config, NativeSerializer())`。
 
 ### 8. `NativeHarness`

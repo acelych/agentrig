@@ -194,6 +194,8 @@ def test_child_builds_are_independent_of_product_and_network(factory, monkeypatc
     spec = ProviderSpec.fromJson(provider_document()[0])
     builder.provider.provider(spec).provider.model(model())
     monkeypatch.setattr(factory, "canCfgBuilderWorks", classmethod(lambda *_: pytest.fail("unexpected product check")))
+    monkeypatch.setattr(factory, "getRequiredPaths", classmethod(lambda *_: pytest.fail("unexpected factory query")))
+    monkeypatch.setattr(factory, "getOwnedPaths", classmethod(lambda *_: pytest.fail("unexpected factory query")))
     monkeypatch.setattr("agentrig.utils.configbuilder.urlopen", lambda *_a, **_k: pytest.fail("network"))
     product = builder.harness.build()
     selection = builder.provider.build()
@@ -204,10 +206,29 @@ def test_child_builds_are_independent_of_product_and_network(factory, monkeypatc
     env = builder.env.build()
     try:
         workspace = env.workspace
-        assert workspace.is_dir() and (tmp_path / "product", False) in env.paths
+        assert workspace.is_dir() and env.paths == ()
     finally:
         env.close()
     assert not workspace.exists()
+
+    # Direct env.build accepts extra_paths (including a single socket_dir), owned_paths, and extra_env.
+    home = tmp_path / "home"
+    monkeypatch.setattr(EnvConfigBuilder, "HOME", home)
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CONTEXTS", home / "contexts")
+    monkeypatch.setattr(EnvConfigBuilder, "HOME_CACHE", home / "cache")
+    socket_root = home / "cache" / "clits"
+    socket_dir = socket_root / "abcd1234"
+    socket_dir.mkdir(parents=True)
+    with pytest.raises(ValueError, match="HOME_CACHE/clits"):
+        builder.env.build(extra_paths=((socket_root, True),))
+    with pytest.raises(ValueError, match="HOME_CACHE"):
+        builder.env.build(extra_paths=((home / "cache", False),))
+    env2 = builder.env.build(extra_paths=((socket_dir, True),), extra_env={"EXTRA_KEY": "ok"})
+    try:
+        assert (socket_dir, True) in env2.paths
+        assert env2.getEnv()["EXTRA_KEY"] == "ok"
+    finally:
+        env2.close()
 
 
 @pytest.mark.unit

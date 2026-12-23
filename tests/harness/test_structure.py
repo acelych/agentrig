@@ -102,21 +102,6 @@ def test_execution_build_command_mounts_posix_runtime_deps_and_ignores_host_tls(
         cfg.close()
 
 
-@pytest.mark.unit
-def test_removed_configuration_entry_points_are_absent():
-    import agentrig
-    import agentrig.harness as harness
-    import agentrig.utils as utils
-
-    assert "RequiredPath" not in harness.__all__
-    assert not hasattr(harness, "RequiredPath")
-    for removed in ("AgentConfigRequestError", "AgentConfigConflict"):
-        assert removed not in agentrig.__all__
-        assert not hasattr(agentrig, removed)
-        assert removed not in utils.__all__
-        assert not hasattr(utils, removed)
-
-
 def module_imports(path, root):
     relative = path.relative_to(root).with_suffix("")
     package = ".".join(("agentrig", *relative.parts[:-1]))

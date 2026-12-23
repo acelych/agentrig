@@ -1,7 +1,7 @@
 """Runtime configuration values and owned execution resources."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 import math
@@ -18,6 +18,27 @@ import warnings
 class ApiFormat(str, Enum):
     OPENAI = "openai"
     OPENAI_COMPATIBLE = "openai-compatible"
+
+    def isContextOverflow(self, code: object = None, message: object = None) -> bool:
+        if self in (ApiFormat.OPENAI, ApiFormat.OPENAI_COMPATIBLE):
+            codes = ("context_length_exceeded", "context_window_exceeded")
+            markers = (
+                "context_length_exceeded",
+                "context_window_exceeded",
+                "maximum context length",
+                "context length exceeded",
+                "context window exceeded",
+                "exceeds the context window",
+                "exceeds the maximum context",
+            )
+        else:
+            return False
+        if isinstance(code, str) and code.strip().lower() in codes:
+            return True
+        if isinstance(message, str):
+            lowered = message.lower()
+            return any(marker in lowered for marker in markers)
+        return False
 
 
 @dataclass(frozen=True)

@@ -162,3 +162,43 @@ def test_real_worker_forwards_provider_custom_headers(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_real_worker_passes_through_http_413_context_overflow(tmp_path):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({
+                "error": {
+                    "code": "context_length_exceeded",
+                    "message": "Request payload exceeds the maximum context length",
+                }
+            }).encode()
+            self.send_response(413)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    spec = ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE,
+        f"http://127.0.0.1:{server.server_port}/v1", "secret")
+    model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m")
+    cfg = nativeConfig(tmp_path, spec, model)
+    harness = NativeHarnessFactory.getHarness(cfg)
+    execution = Execution(cfg)
+    try:
+        status = harness(execution, AgentContext(turns=[Prompt("work")]), AgentResult())
+        assert status is Status.FAILED_CONTEXT_OVERFLOW
+    finally:
+        harness.close()
+        execution.close()
+        cfg.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()

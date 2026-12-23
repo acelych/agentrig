@@ -9,7 +9,7 @@ from uuid import uuid5, NAMESPACE_URL
 
 from ...serializer import HarnessContext, HarnessSerializer
 from ....utils.context import (
-    AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, File, PersistContext,
+    AgentContext, Answer, BashToolCall, Compaction, CustomToolCall, File,
     Prompt, Reasoning, ReasoningState, ToolCall,
 )
 from ....utils.misc import Status
@@ -59,64 +59,37 @@ class CodexSerializer(HarnessSerializer):
         for entry in persist.instructions:
             pieces.append(self._textMaterial(entry, workspace) if isinstance(entry, Path) else entry)
         for skill in self._resolveSkills(persist.skills, workspace):
-            body = skill.get("content")
-            if body is None:
-                body = self._textMaterial(Path(skill["path"]), workspace)
-            pieces.append(f"Skill {skill['name']}\n{skill['cue']}\n{body}")
+            pieces.append(f"Skill {skill['name']}\n{skill['cue']}\n{skill['content']}")
         return "\n\n".join(piece for piece in pieces if piece)
 
-    def _content(self, content, workspace, skills, *, current=False):
-        text = []
-        files = []
-        saw_text = False
+    def promptParts(self, content, workspace, skills):
+        parts = []
         for item in (content if isinstance(content, list) else [content]):
             if isinstance(item, str):
-                text.append(item)
-                saw_text = True
+                parts.append(("text", item))
             elif isinstance(item, File):
                 data, media = item.read()
                 if media.startswith("image/"):
-                    if current:
-                        if saw_text:
-                            raise NotImplementedError("Codex requires images before prompt text")
-                        files.append(item)
-                    else:
-                        text.append(json.dumps({"type": "input_image", "image_url": f"data:{media};base64,{data}"}))
+                    parts.append(("image", item, media, data))
                 elif media == "application/pdf":
                     raise NotImplementedError(Status.UNSUPPORTED_PDF)
                 else:
-                    text.append(data)
-                saw_text = True
+                    parts.append(("text", data))
             elif isinstance(item, set):
                 for skill in self._resolveSkills(skills, workspace, item):
-                    body = skill.get("content")
-                    text.append(body if body is not None else self._textMaterial(Path(skill["path"]), workspace))
-                    saw_text = True
+                    parts.append(("text", skill["content"]))
             else:
                 raise NotImplementedError("Codex cannot represent prompt content")
-        return "\n".join(text), tuple(files)
+        return parts
 
     def _responseItem(self, turn, workspace, skills, ordinal):
         stamp = {"timestamp": "1970-01-01T00:00:00Z", "ordinal": ordinal}
         if isinstance(turn, Prompt):
-            parts = []
-            for item in (turn.content if isinstance(turn.content, list) else [turn.content]):
-                if isinstance(item, str):
-                    parts.append({"type": "input_text", "text": item})
-                elif isinstance(item, File):
-                    data, media = item.read()
-                    if media.startswith("image/"):
-                        parts.append({"type": "input_image", "image_url": f"data:{media};base64,{data}"})
-                    elif media == "application/pdf":
-                        raise NotImplementedError(Status.UNSUPPORTED_PDF)
-                    else:
-                        parts.append({"type": "input_text", "text": data})
-                elif isinstance(item, set):
-                    for skill in self._resolveSkills(skills, workspace, item):
-                        body = skill.get("content")
-                        parts.append({"type": "input_text", "text": body if body is not None else self._textMaterial(Path(skill["path"]), workspace)})
-                else:
-                    raise NotImplementedError("Codex cannot represent prompt content")
+            parts = [
+                {"type": "input_image", "image_url": f"data:{part[2]};base64,{part[3]}"}
+                if part[0] == "image" else {"type": "input_text", "text": part[1]}
+                for part in self.promptParts(turn.content, workspace, skills)
+            ]
             return stamp | {"type": "response_item", "payload": {
                 "type": "message", "id": turn.id, "role": "user", "content": parts,
             }}
@@ -135,10 +108,7 @@ class CodexSerializer(HarnessSerializer):
                 raise NotImplementedError("Codex cannot replay this bash call losslessly")
             call = {"type": "function_call", "id": turn.id, "call_id": turn.call_id, "name": "exec_command",
                     "arguments": json.dumps({"cmd": turn.command}, ensure_ascii=False)}
-            if turn.status is Status.SUCCEEDED:
-                output = {"type": "function_call_output", "call_id": turn.call_id,
-                          "output": turn.stdout, "exit_code": turn.exit_code}
-            elif turn.status is Status.FAILED:
+            if turn.status in (Status.SUCCEEDED, Status.FAILED):
                 output = {"type": "function_call_output", "call_id": turn.call_id,
                           "output": turn.stdout, "exit_code": turn.exit_code}
             else:
@@ -147,8 +117,6 @@ class CodexSerializer(HarnessSerializer):
                     stamp | {"ordinal": ordinal + 1, "type": "response_item", "payload": output})
         if isinstance(turn, CustomToolCall):
             raise NotImplementedError("Codex cannot replay a custom tool losslessly")
-        if isinstance(turn, Compaction) or isinstance(turn, ToolCall):
-            raise NotImplementedError("Codex cannot replay this turn")
         raise NotImplementedError("Codex cannot replay this turn")
 
     def _threadId(self, context):
@@ -167,7 +135,16 @@ class CodexSerializer(HarnessSerializer):
         if not context.turns or not isinstance(context.turns[-1], Prompt):
             raise ValueError("Codex requires the current Prompt to be the last turn")
         prompt = context.turns[-1]
-        prompt_text, files = self._content(prompt.content, workspace, context.persist.skills, current=True)
+        text, files, saw_text = [], [], False
+        for part in self.promptParts(prompt.content, workspace, context.persist.skills):
+            if part[0] == "image":
+                if saw_text:
+                    raise NotImplementedError("Codex requires images before prompt text")
+                files.append(part[1])
+            else:
+                text.append(part[1])
+                saw_text = True
+        prompt_text, files = "\n".join(text), tuple(files)
         if not prompt_text and not files:
             raise ValueError("Codex prompt cannot be empty")
         rollout = []
@@ -215,13 +192,6 @@ class CodexSerializer(HarnessSerializer):
                                  command, output, "", exit_code=code,
                                  error=None if status == "completed" and code == 0
                                  else output or f"command exited with code {code}")
-        if kind == "custom_tool_call":
-            name = event.get("name")
-            request = event.get("request", event.get("input"))
-            response = event.get("response", event.get("output"))
-            if not isinstance(name, str) or not isinstance(request, Mapping) or not isinstance(response, Mapping):
-                raise ValueError("Codex custom tool record is not lossless")
-            return CustomToolCall(identifier, Status.SUCCEEDED, "codex", name, request, response)
         raise ValueError("Unknown completed Codex item")
 
     def deserialize(self, actx, hctx):

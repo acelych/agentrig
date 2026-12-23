@@ -1,6 +1,6 @@
 # Agent 执行包：Agent、Harness 与 Execution
 
-本文与[类模型](mmds/agent-class-model.mmd)定义本轮目标契约。[设计哲学](PHILOSOPHY.md)说明设计依据，[使用指南](guide/README.md)面向调用方。与开发快照的差异见[迭代交接](INSIGHTS.md)，旧接口对照见 [v0.2.1 历史契约](AGENT-v0.2.1.md)。
+本文与[类模型](mmds/agent-class-model.mmd)定义本轮目标契约。[设计哲学](PHILOSOPHY.md)说明设计依据，[使用指南](guide/README.md)面向调用方。
 
 ## 1. 目标和边界
 

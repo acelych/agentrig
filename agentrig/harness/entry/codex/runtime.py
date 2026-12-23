@@ -154,9 +154,7 @@ class CodexHarness(Harness):
             header_env, sandbox_mode = self._config(hctx, run_dir)
             if hctx.system is not None:
                 instruction_file = run_dir / "model-instructions.md"
-                instruction_file.write_text(hctx.system, encoding="utf-8")
-                with instruction_file.open("a", encoding="utf-8") as stream:
-                    stream.write("\n")
+                instruction_file.write_text(hctx.system + "\n", encoding="utf-8")
             env = dict(environment)
             env.update({"CODEX_HOME": str(run_dir), "AGENTRIG_CODEX_API_KEY": self.cfg.provider.spec.api_key, **header_env})
             temp_dir = run_dir / "tmp"
@@ -192,29 +190,14 @@ class CodexHarness(Harness):
             if run.status is Status.CANCELLED or execution.cancellationRequested():
                 return Status.CANCELLED
 
+            api_format = self.cfg.provider.model.api_format
+
             def isContextOverflow(payload) -> bool:
                 if isinstance(payload, Mapping):
-                    code = payload.get("code")
-                    if isinstance(code, str) and code.strip().lower() in {
-                        "context_length_exceeded", "context_window_exceeded",
-                    }:
+                    if api_format.isContextOverflow(code=payload.get("code")):
                         return True
-                    for key in ("message", "error"):
-                        if key in payload and isContextOverflow(payload[key]):
-                            return True
-                    return False
-                if isinstance(payload, str):
-                    lowered = payload.lower()
-                    return any(marker in lowered for marker in (
-                        "context_length_exceeded",
-                        "context_window_exceeded",
-                        "maximum context length",
-                        "context length exceeded",
-                        "context window exceeded",
-                        "exceeds the context window",
-                        "exceeds the maximum context",
-                    ))
-                return False
+                    return any(key in payload and isContextOverflow(payload[key]) for key in ("message", "error"))
+                return api_format.isContextOverflow(message=payload)
 
             error_events = [event for event in hctx.events if event.get("type") in {"error", "turn.failed"}]
             if run.status is not Status.SUCCEEDED:

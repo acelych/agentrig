@@ -27,20 +27,10 @@ class OpenCodeHarness(Harness):
     def run(self, execution, hctx, emit) -> Status:
         media_types = {"image/png": "image", "image/jpeg": "image", "image/webp": "image", "application/pdf": "pdf"}
         unsupported = {"image": Status.UNSUPPORTED_IMAGE, "pdf": Status.UNSUPPORTED_PDF}
-
-        def isOverflowMessage(value) -> bool:
-            if not isinstance(value, str):
-                return False
-            lowered = value.lower()
-            return any(marker in lowered for marker in (
-                "context_length_exceeded",
-                "context_window_exceeded",
-                "maximum context length",
-                "context length exceeded",
-                "context window exceeded",
-                "exceeds the context window",
-                "exceeds the maximum context",
-            ))
+        api_format = (
+            self.cfg.provider.model.api_format
+            if self.cfg.provider.model is not None else ApiFormat.OPENAI_COMPATIBLE
+        )
 
         def isContextOverflowError(error) -> bool:
             if not isinstance(error, dict):
@@ -63,15 +53,9 @@ class OpenCodeHarness(Harness):
             else:
                 parsed = None
             err_obj = parsed.get("error") if isinstance(parsed, dict) else None
-            if isinstance(err_obj, dict):
-                code = err_obj.get("code")
-                if isinstance(code, str) and code.strip().lower() in (
-                    "context_length_exceeded", "context_window_exceeded",
-                ):
-                    return True
-                if isOverflowMessage(err_obj.get("message")):
-                    return True
-            return isOverflowMessage(data.get("message"))
+            if isinstance(err_obj, dict) and api_format.isContextOverflow(err_obj.get("code"), err_obj.get("message")):
+                return True
+            return api_format.isContextOverflow(message=data.get("message"))
 
         def finalStatus(messages, modalities):
             assistants = [item["info"] for item in messages if isinstance(item, dict)
@@ -303,16 +287,11 @@ class OpenCodeHarness(Harness):
                 if listing.status is not Status.SUCCEEDED:
                     return listing.status
                 try:
-                    for record in re.split(r"(?m)(?<=^})\r?\n(?=\S)", listing.stdout.strip()):
-                        if not record:
-                            continue
-                        identity, _, metadata = record.partition("\n")
-                        item = Json.loads(metadata)
-                        key = (item["providerID"], item["id"])
+                    for provider, name, item in OpenCodeHarnessFactory.parseModelListing(listing.stdout):
                         inputs = item["capabilities"]["input"]
-                        if identity.rstrip("\r") != "/".join(key) or key in catalog or not isinstance(inputs, dict):
+                        if not isinstance(inputs, dict):
                             return Status.FAILED
-                        catalog[key] = inputs
+                        catalog[(provider, name)] = inputs
                 except (KeyError, TypeError, ValueError):
                     return Status.FAILED
                 return None
@@ -692,18 +671,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
             raise ValueError(f"OpenCode configuration: provided fields {sorted(provided)}; missing or invalid fields {sorted(set(invalid))}")
 
     @classmethod
-    def getProvidedModelList(cls):
-        executable = cls.executable(os.environ)
-        if executable is None:
-            raise RuntimeError("OpenCode model discovery failed")
-        try:
-            process = subprocess.run([str(executable), "models", "--verbose"], capture_output=True,
-                                     text=True, timeout=30, check=False, env=dict(os.environ))
-        except (OSError, subprocess.SubprocessError):
-            raise RuntimeError("OpenCode model discovery failed") from None
-        if process.returncode: raise RuntimeError("OpenCode model discovery failed")
-        text = process.stdout
-        models = []
+    def parseModelListing(cls, text: str):
+        entries = []
         seen = set()
         index = 0
         while index < len(text):
@@ -725,6 +694,22 @@ class OpenCodeHarnessFactory(HarnessFactory):
                 raise ValueError("Invalid OpenCode model listing metadata") from None
             if not isinstance(value, dict) or value.get("providerID") != provider or value.get("id") != name:
                 raise ValueError("Invalid OpenCode model metadata")
+            entries.append((provider, name, value))
+        return tuple(entries)
+
+    @classmethod
+    def getProvidedModelList(cls):
+        executable = cls.executable(os.environ)
+        if executable is None:
+            raise RuntimeError("OpenCode model discovery failed")
+        try:
+            process = subprocess.run([str(executable), "models", "--verbose"], capture_output=True,
+                                     text=True, timeout=30, check=False, env=dict(os.environ))
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("OpenCode model discovery failed") from None
+        if process.returncode: raise RuntimeError("OpenCode model discovery failed")
+        models = []
+        for provider, name, value in cls.parseModelListing(process.stdout):
             api = value.get("api")
             if not isinstance(api, dict) or not isinstance(npm := api.get("npm"), str) or not npm:
                 raise ValueError("Invalid OpenCode model metadata")

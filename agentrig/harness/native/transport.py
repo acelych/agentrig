@@ -54,7 +54,7 @@ if __name__ == "__main__":
             body["reasoning_effort"] = reasoningEffort
         headers = {
             "Accept": "application/json",
-            "User-Agent": "agentrig/0.1.0",
+            "User-Agent": "agentrig/0.2.3",
             **extraHeaders,
             "Content-Type": "application/json",
         }
@@ -78,7 +78,7 @@ if __name__ == "__main__":
     except HTTPError as error:
         body = None
         with error:
-            if error.code in (400, 415, 422):
+            if error.code in (400, 413, 415, 422):
                 try:
                     content = error.read(65537)
                     if len(content) <= 65536:
@@ -87,12 +87,9 @@ if __name__ == "__main__":
                     pass
         result = {"ok": False, "error": f"HTTP request failed with status {error.code}",
                   "http_status": error.code, "body": body}
-    except URLError as error:
-        reason = error.reason
+    except (URLError, OSError) as error:
+        reason = error.reason if isinstance(error, URLError) else error
         message = "HTTP request timed out" if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower() else f"Network request failed: {type(reason).__name__}"
-        result = {"ok": False, "error": message}
-    except OSError as error:
-        message = "HTTP request timed out" if isinstance(error, TimeoutError) or "timed out" in str(error).lower() else f"Network request failed: {type(error).__name__}"
         result = {"ok": False, "error": message}
     except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError):
         result = {"ok": False, "error": "Invalid transport request"}

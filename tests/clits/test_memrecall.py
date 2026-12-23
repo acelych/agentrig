@@ -1,7 +1,6 @@
 """End-to-end and boundary tests for the official MemoryRecall CLI example."""
 
 import json
-from pathlib import Path
 
 import pytest
 

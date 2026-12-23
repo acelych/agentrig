@@ -118,6 +118,7 @@ classDiagram
             <<enumeration>>
             OPENAI
             OPENAI_COMPATIBLE
+            +isContextOverflow(code=None, message=None) bool
         }
         class EnvConfig {
             +EnvConfig(workspace=None, paths=(), env_vals=None, mode=host, *, owned_paths=(), home, home_contexts, home_cache)
@@ -447,6 +448,7 @@ classDiagram
             +VERSION_PATTERN : Pattern$
             +executable(env_vals) Optional~Path~$
             +resolvePermissions(value, allow_ask=False, default_deny=False) Object$
+            +parseModelListing(text : String) Tuple$
         }
         class OpenCodeSerializer {
             +standardToolState(turn, now) Tuple$
@@ -497,7 +499,7 @@ classDiagram
         class CodexSerializer {
             -_textMaterial(value, workspace) String
             -_system(persist, workspace) Optional~String~
-            -_content(content, workspace, skills, current=False) Tuple~String,Tuple~File~~
+            +promptParts(content, workspace, skills) List~Tuple~
             -_resolveSkills(skills, workspace, names=None) List~Mapping~
             -_responseItem(turn, workspace, skills, ordinal : int) Mapping | Tuple~Mapping~
             -_threadId(context) String
@@ -605,7 +607,6 @@ classDiagram
     CliTool ..> Json : 解析 IPC 帧／校验提交与回调值
     CliTool o-- "0..1" CliToolResult : 当前轮记录
     CliToolResult --> Status : status
-    CliTool ..> AgentConfigBuilder : hookOutConfigure／hookOutValidate
     CliTool ..> AgentContext : hookOutRun
     CliTool ..> AgentResult : hookOutRun
     AgentConfig *-- EnvConfig : env
@@ -714,27 +715,18 @@ classDiagram
     %% relation: CodexContext --|> HarnessContext
     OpenCodeHarnessFactory --|> HarnessFactory
     OpenCodeHarnessFactory ..> Json : 默认导入显式启用 JSONC
-    OpenCodeHarnessFactory ..> OpenCodeHarness : creates
     OpenCodeHarnessFactory ..> OpenCodeSerializer : creates
-    OpenCodeSerializer ..> OpenCodeContext : creates
     OpenCodeSerializer ..> Json : 解析事件与工具参数
     OpenCodeSerializer ..> ToolDesc : 序列化工具声明
-    OpenCodeHarness ..> OpenCodeContext : executes
     OpenCodeHarness ..> OpenCodeHarnessFactory : 复用产品辅助能力
     NativeHarnessFactory --|> HarnessFactory
-    NativeHarnessFactory ..> NativeHarness : creates
     NativeHarnessFactory ..> NativeSerializer : creates
-    NativeSerializer ..> NativeContext : creates
     NativeSerializer ..> ToolDesc : 编解码工具声明
     NativeSerializer ..> Json : 严格解析原生协议文本
-    NativeHarness ..> NativeContext : executes
     CodexHarnessFactory --|> HarnessFactory
     CodexHarnessFactory ..> Json : 解析模型缓存
-    CodexHarnessFactory ..> CodexHarness : creates
     CodexHarnessFactory ..> CodexSerializer : creates
-    CodexSerializer ..> CodexContext : creates
     CodexSerializer ..> File : prompt attachments
-    CodexHarness ..> CodexContext : executes and parses JSONL
     CodexHarness ..> CodexHarnessFactory : validates thread IDs
     Execution --> AgentConfig : cfg
     Execution ..> ExecutionResult : «create»

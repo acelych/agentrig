@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentrig import Agent, File, AgentContext, Answer, BashToolCall, CliTool, Compaction, CustomToolCall, PersistContext, Prompt, Reasoning, ReasoningState
+from agentrig import Agent, File, AgentContext, Answer, BashToolCall, CliTool, Compaction, CustomToolCall, PersistContext, Prompt, Reasoning
 from agentrig.harness.entry.codex import CodexContext, CodexHarnessFactory, CodexSerializer
 from agentrig.utils.config import AgentConfig, ApiFormat, EnvConfig, HarnessConfig, ModelSpec, ProviderConfig, ProviderSpec
 from agentrig.utils.configbuilder import AgentConfigBuilder, EnvConfigBuilder
@@ -35,28 +35,6 @@ def config(tmp_path, *, sandbox="read-only", owned=None, spec=None, model=None, 
 def provider():
     model = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", ("low",), "low")
     return ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "http://127.0.0.1:1", "secret", (model,), {"X-Test": "ok"}), model
-
-
-class ResponsesProbeHandler(http.server.BaseHTTPRequestHandler):
-    requests = []
-
-    def do_POST(self):
-        size = int(self.headers.get("Content-Length", "0"))
-        self.__class__.requests.append((self.path, json.loads(self.rfile.read(size))))
-        item = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "loopback answer"}]}
-        events = [
-            {"type": "response.output_item.done", "item": item},
-            {"type": "response.completed", "response": {"id": "resp-loopback"}},
-        ]
-        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *_args):
-        return
 
 
 class ResponsesChainHandler(http.server.BaseHTTPRequestHandler):
@@ -302,49 +280,6 @@ def test_stateless_multi_round_projection_is_stable_across_fork_and_load(tmp_pat
     assert not any(hasattr(value, "session_id") or hasattr(value, "usage") for value in projections)
 
 
-@pytest.mark.integration
-def test_real_codex_cli_responses_loopback(tmp_path):
-    executable = shutil.which("codex")
-    if executable is None:
-        pytest.skip("codex CLI is not installed")
-    ResponsesProbeHandler.requests = []
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesProbeHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        codex_home = tmp_path / "codex-home"
-        codex_home.mkdir()
-        (codex_home / "config.toml").write_text(
-            "model = \"loopback-model\"\n"
-            "model_provider = \"loopback\"\n"
-            "approval_policy = \"never\"\n"
-            "sandbox_mode = \"read-only\"\n"
-            "[model_providers.loopback]\n"
-            "name = \"loopback\"\n"
-            f"base_url = \"http://127.0.0.1:{server.server_port}\"\n"
-            "env_key = \"LOOPBACK_KEY\"\n"
-            "wire_api = \"responses\"\n",
-            encoding="utf-8",
-        )
-        environment = os.environ | {"CODEX_HOME": str(codex_home), "LOOPBACK_KEY": "local-only"}
-        result = subprocess.run(
-            [executable, "exec", "--ephemeral", "--json", "--skip-git-repo-check", "hello"],
-            cwd=tmp_path, env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
-        )
-        assert result.returncode == 0
-        records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-        assert records[0]["type"] == "thread.started"
-        assert any(record.get("item", {}).get("type") == "agent_message" for record in records if record["type"] == "item.completed")
-        assert records[-1]["type"] == "turn.completed"
-        assert ResponsesProbeHandler.requests and ResponsesProbeHandler.requests[0][0] == "/responses"
-        assert ResponsesProbeHandler.requests[0][1]["stream"] is True
-    finally:
-        shutil.rmtree(codex_home, ignore_errors=True)
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
 @pytest.mark.unit
 def test_serializer_rejects_unsupported_history_and_pdf(tmp_path):
     pdf = tmp_path / "x.pdf"
@@ -574,8 +509,11 @@ def test_fake_model_cli_integration(tmp_path, monkeypatch):
 def test_public_agent_codex_loopback_projects_provider_and_persist(tmp_path, monkeypatch):
     if shutil.which("codex") is None:
         pytest.skip("codex CLI is not installed")
-    ResponsesProbeHandler.requests = []
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesProbeHandler)
+    ResponsesChainHandler.requests = []
+    ResponsesChainHandler.force_tool = False
+    ResponsesChainHandler.answer = "loopback answer"
+    ResponsesChainHandler.workdir = None
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesChainHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -596,8 +534,8 @@ def test_public_agent_codex_loopback_projects_provider_and_persist(tmp_path, mon
         assert result.status is Status.SUCCEEDED
         assert any(isinstance(turn, Answer) and turn.content == "loopback answer" for turn in context.turns)
         assert context.persist.system == "loopback system"
-        assert ResponsesProbeHandler.requests
-        body = ResponsesProbeHandler.requests[0][1]
+        assert ResponsesChainHandler.requests
+        body = ResponsesChainHandler.requests[0][2]
         assert body["model"] == model.name
         assert body.get("reasoning", {}).get("effort") == model.effort
         assert any("extra instruction" in str(message) for message in body.get("input", []))
@@ -630,6 +568,8 @@ def test_real_public_agent_codex_full_responses_chain(tmp_path, monkeypatch):
         pytest.skip("codex CLI is not installed")
     ResponsesChainHandler.requests = []
     ResponsesChainHandler.force_tool = True
+    ResponsesChainHandler.command = "printf chain-command; exit 1"
+    ResponsesChainHandler.answer = "chain answer"
     ResponsesChainHandler.workdir = str(tmp_path)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResponsesChainHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

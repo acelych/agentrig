@@ -1,7 +1,6 @@
 import pytest
 
 from agentrig import AgentConfigBuilder, CliTool
-from agentrig.harness import HarnessFactory, NativeHarnessFactory, OpenCodeHarnessFactory
 
 
 pytestmark = pytest.mark.unit

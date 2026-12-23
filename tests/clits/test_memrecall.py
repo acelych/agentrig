@@ -132,10 +132,16 @@ def test_path_modes_and_schema(cli_cfg, tmp_path):
         "additionalProperties": False,
     }
 
-    valid_ratio = MemoryRecallTool(cli_cfg, tmp_path / "ratio.jsonl", overflow_ratio=1)
-    assert valid_ratio.overflow_ratio == 1.0
+    assert reused.working_ratio == 0.30
+    assert reused.recall_ratio == 0.30
+
+    valid_ratio = MemoryRecallTool(cli_cfg, tmp_path / "ratio.jsonl", working_ratio=0.4, recall_ratio=0.6)
+    assert valid_ratio.working_ratio == 0.4
+    assert valid_ratio.recall_ratio == 0.6
     with pytest.raises(ValueError):
-        MemoryRecallTool(cli_cfg, tmp_path / "bool-ratio.jsonl", overflow_ratio=True)
+        MemoryRecallTool(cli_cfg, tmp_path / "bool-ratio.jsonl", working_ratio=True)
+    with pytest.raises(ValueError):
+        MemoryRecallTool(cli_cfg, tmp_path / "sum-ratio.jsonl", working_ratio=0.6, recall_ratio=0.5)
 
     target = tmp_path / "real-history.jsonl"
     target.write_text("", encoding="utf-8")
@@ -148,7 +154,7 @@ def test_path_modes_and_schema(cli_cfg, tmp_path):
 def test_archive_is_token_triggered_and_keeps_complete_tool_round(cli_cfg, tmp_path):
     cli_cfg.provider.model = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", context_window=100)
     history = tmp_path / "history.jsonl"
-    tool = MemoryRecallTool(cli_cfg, history, overflow_ratio=0.75, keep_recent_rounds=1)
+    tool = MemoryRecallTool(cli_cfg, history, working_ratio=0.30, keep_recent_rounds=1)
     first_prompt = Prompt("old prompt")
     first_bash = BashToolCall("bash-1", Status.SUCCEEDED, "printf old", "old output", "", exit_code=0)
     first_answer = Answer("old answer")
@@ -171,7 +177,7 @@ def test_archive_is_token_triggered_and_keeps_complete_tool_round(cli_cfg, tmp_p
     assert context.turns == [second_prompt, second_answer]
 
 
-def test_fallback_none_is_fail_closed_and_recall_fifo_supports_english_and_chinese(cli_cfg, tmp_path):
+def test_default_1m_window_and_recall_budget_supports_english_and_chinese(cli_cfg, tmp_path):
     history = tmp_path / "history.jsonl"
     history.write_text(
         "\n".join(json.dumps(makeRecord(seq, text), ensure_ascii=False)
@@ -179,17 +185,16 @@ def test_fallback_none_is_fail_closed_and_recall_fifo_supports_english_and_chine
         + "\n",
         encoding="utf-8",
     )
-    tool = MemoryRecallTool(cli_cfg, history, keep_recent_rounds=1, recall_capacity=2)
+    # No context_window on ModelSpec -> defaults to 1M (working budget = 300k tokens).
+    tool = MemoryRecallTool(cli_cfg, history, keep_recent_rounds=1)
+    assert tool._contextWindow() == 1_000_000
     context = AgentContext(turns=[Prompt("one"), Answer("one"), Prompt("two"), Answer("two")])
     tool.hookOutRun(context, RoundResult(999), lambda: Status.SUCCEEDED)
     assert len(context.turns) == 4
 
-    fallback = MemoryRecallTool(cli_cfg, history, keep_recent_rounds=1, max_working_rounds=1)
-    fallback_context = AgentContext(
-        turns=[Prompt("old round"), Answer("old"), Prompt("new round"), Answer("new")]
-    )
-    fallback.hookOutRun(fallback_context, RoundResult(None), lambda: Status.SUCCEEDED)
-    assert [turn.content for turn in fallback_context.turns] == ["new round", "new"]
+    # Exceeding 30% of default 1M window triggers archiving even without ModelSpec.context_window.
+    tool.hookOutRun(context, RoundResult(400_000), lambda: Status.SUCCEEDED)
+    assert [turn.content for turn in context.turns] == ["two", "two"]
 
     english = tool.hookReply({"query": "sandbox permission", "top_k": 1})
     chinese = tool.hookReply({"query": "构建失败", "top_k": 1})
@@ -208,15 +213,21 @@ def test_fallback_none_is_fail_closed_and_recall_fifo_supports_english_and_chine
     assert context.persist.instructions == ["caller instruction"]
 
 
-def test_recall_fifo_refreshes_tail_and_evicts_oldest(cli_cfg, tmp_path):
+def test_recall_fifo_evicts_oldest_by_recall_ratio_budget(cli_cfg, tmp_path):
+    # Each 40-char ASCII record is ~10 tokens; context_window=100 * recall_ratio=0.25 = 25 tokens -> fits 2 records.
+    cli_cfg.provider.model = ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", context_window=100)
     history = tmp_path / "fifo.jsonl"
     history.write_text(
         "\n".join(json.dumps(makeRecord(seq, text), ensure_ascii=False)
-                  for seq, text in ((1, "alpha memory"), (2, "beta memory"), (3, "gamma memory")))
+                  for seq, text in (
+                      (1, "alpha memory " + "a" * 27),
+                      (2, "beta memory  " + "b" * 27),
+                      (3, "gamma memory " + "c" * 27),
+                  ))
         + "\n",
         encoding="utf-8",
     )
-    tool = MemoryRecallTool(cli_cfg, history, recall_capacity=2)
+    tool = MemoryRecallTool(cli_cfg, history, recall_ratio=0.25)
 
     for query in ("alpha", "beta", "gamma"):
         tool.hookReply({"query": query, "top_k": 1})
@@ -278,7 +289,7 @@ def test_agent_memrecall_round_trip_archives_recalls_and_projects_across_four_ro
     builder.provider.provider(ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "key"))
     builder.provider.model(ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", context_window=100))
     builder.clits.add(
-        MemoryRecallTool, history, overflow_ratio=0.75, keep_recent_rounds=1,
+        MemoryRecallTool, history, working_ratio=0.30, recall_ratio=0.30, keep_recent_rounds=1,
     )
     context = AgentContext()
     context.persist.instructions.append("caller instruction")
@@ -324,7 +335,7 @@ def test_memrecall_preserves_compaction_reference_integrity(tmp_path):
     builder.provider.provider(ProviderSpec("local", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "key"))
     builder.provider.model(ModelSpec("local", ApiFormat.OPENAI_COMPATIBLE, "model", context_window=100))
     with builder.build() as cfg:
-        tool = MemoryRecallTool(cfg, history, overflow_ratio=0.75, keep_recent_rounds=2)
+        tool = MemoryRecallTool(cfg, history, working_ratio=0.30, keep_recent_rounds=2)
 
     p1 = Prompt("r1")
     a1 = Answer("a1")
@@ -351,7 +362,7 @@ def test_memrecall_preserves_compaction_reference_integrity(tmp_path):
     # When Compaction references round 1 directly, archiving cannot cut round 1 without breaking validate().
     history2 = tmp_path / "compaction2.jsonl"
     with builder.build() as cfg:
-        tool2 = MemoryRecallTool(cfg, history2, overflow_ratio=0.75, keep_recent_rounds=2)
+        tool2 = MemoryRecallTool(cfg, history2, working_ratio=0.30, keep_recent_rounds=2)
     c2 = Compaction("summary", a1.id)
     context2 = AgentContext(turns=[p1, a1, p2, c2, a2, p3, a3])
     tool2.hookOutRun(context2, result, lambda: Status.SUCCEEDED)
@@ -473,10 +484,10 @@ def test_memrecall_overflow_recovery_at_head_mid_round_and_exhausted(
     assert not history3.exists()
     assert ctx3.persist.instructions == ["keep-me"]
 
-    # 4. Failed round does not trigger normal archiving even if token_usage exceeds overflow_ratio.
+    # 4. Failed round does not trigger normal archiving even if token_usage exceeds working_ratio.
     history4 = tmp_path / "no-archive-on-fail.jsonl"
     with builder1.build() as cfg4:
-        tool4 = MemoryRecallTool(cfg4, history4, overflow_ratio=0.5, keep_recent_rounds=1)
+        tool4 = MemoryRecallTool(cfg4, history4, working_ratio=0.5, keep_recent_rounds=1)
     ctx4 = AgentContext(turns=[Prompt("r1"), Answer("a1"), Prompt("r2"), Answer("a2")])
     assert tool4.hookOutRun(ctx4, RoundResult(95), lambda: Status.FAILED) is Status.FAILED
     assert not history4.exists()

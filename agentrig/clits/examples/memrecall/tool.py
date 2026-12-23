@@ -27,13 +27,13 @@ class MemoryRecallTool(CliTool):
     """Archive complete context rounds and retrieve them through the CLI tool."""
 
     name = "memrecall"
-    desc = "从外置历史会话检索相关记忆并加入回忆区"
+    desc = "Search archived external conversation history and load matching memories into the recall area"
+    DEFAULT_CONTEXT_WINDOW = 1_000_000
 
     path: Path
-    overflow_ratio: float
+    working_ratio: float
+    recall_ratio: float
     keep_recent_rounds: int
-    max_working_rounds: int | None
-    recall_capacity: int
     default_top_k: int
     _lock: RLock
     _recall: list[dict]
@@ -58,25 +58,23 @@ class MemoryRecallTool(CliTool):
         self,
         path: str | Path,
         *,
-        overflow_ratio: float = 0.75,
-        keep_recent_rounds: int = 4,
-        max_working_rounds: int | None = None,
-        recall_capacity: int = 6,
+        working_ratio: float = 0.30,
+        recall_ratio: float = 0.30,
+        keep_recent_rounds: int = 1,
         default_top_k: int = 3,
     ) -> None:
         if not isinstance(path, (str, Path)) or (isinstance(path, str) and not path):
             raise ValueError("path must be a nonempty string or Path")
-        if (type(overflow_ratio) not in (int, float)
-                or not math.isfinite(overflow_ratio) or not 0 < overflow_ratio <= 1):
-            raise ValueError("overflow_ratio must be a finite number in (0, 1]")
+        if (type(working_ratio) not in (int, float)
+                or not math.isfinite(working_ratio) or not 0 < working_ratio < 1):
+            raise ValueError("working_ratio must be a finite number in (0, 1)")
+        if (type(recall_ratio) not in (int, float)
+                or not math.isfinite(recall_ratio) or not 0 < recall_ratio < 1):
+            raise ValueError("recall_ratio must be a finite number in (0, 1)")
+        if working_ratio + recall_ratio > 1:
+            raise ValueError("working_ratio + recall_ratio must not exceed 1")
         if type(keep_recent_rounds) is not int or keep_recent_rounds < 1:
             raise ValueError("keep_recent_rounds must be a positive integer")
-        if max_working_rounds is not None and (
-            type(max_working_rounds) is not int or max_working_rounds < keep_recent_rounds
-        ):
-            raise ValueError("max_working_rounds must be None or at least keep_recent_rounds")
-        if type(recall_capacity) is not int or recall_capacity < 1:
-            raise ValueError("recall_capacity must be a positive integer")
         if type(default_top_k) is not int or default_top_k < 1:
             raise ValueError("default_top_k must be a positive integer")
 
@@ -105,10 +103,9 @@ class MemoryRecallTool(CliTool):
         if selected.is_symlink():
             raise ValueError("memory path must not be a symbolic link")
         self.path = selected
-        self.overflow_ratio = float(overflow_ratio)
+        self.working_ratio = float(working_ratio)
+        self.recall_ratio = float(recall_ratio)
         self.keep_recent_rounds = keep_recent_rounds
-        self.max_working_rounds = max_working_rounds
-        self.recall_capacity = recall_capacity
         self.default_top_k = default_top_k
         self._lock = RLock()
         self._recall = []
@@ -202,9 +199,24 @@ class MemoryRecallTool(CliTool):
 
     def _archiveIfNeeded(self, context: AgentContext, result) -> None:
         groups = self._roundGroups(context.turns)
-        if not self._shouldArchive(result, len(groups)) or len(groups) <= self.keep_recent_rounds:
+        if len(groups) <= self.keep_recent_rounds:
             return
-        cut = self._safeCut(groups, len(groups) - self.keep_recent_rounds)
+        working_budget = self._contextWindow() * self.working_ratio
+        group_tokens = [self._estimateGroupTokens(group) for group in groups]
+        working_est = sum(group_tokens)
+        recall_est = sum(self._estimateTokens(record.get("text", "")) for record in self._recall)
+        usage = result.token_usage
+        if type(usage) is int and usage > 0 and (working_est + recall_est) > 0:
+            scale = usage / (working_est + recall_est)
+        else:
+            scale = 1.0
+        calibrated = [tokens * scale for tokens in group_tokens]
+        remaining = sum(calibrated)
+        cut = 0
+        while len(groups) - cut > self.keep_recent_rounds and remaining > working_budget:
+            remaining -= calibrated[cut]
+            cut += 1
+        cut = self._safeCut(groups, cut)
         if cut == 0:
             return
         self._commitArchive(context, groups[:cut])
@@ -308,7 +320,11 @@ class MemoryRecallTool(CliTool):
         seq = record["seq"]
         self._recall[:] = [item for item in self._recall if item["seq"] != seq]
         self._recall.append(Json.copy(record))
-        del self._recall[:-self.recall_capacity]
+        recall_budget = self._contextWindow() * self.recall_ratio
+        total = sum(self._estimateTokens(item.get("text", "")) for item in self._recall)
+        while len(self._recall) > 1 and total > recall_budget:
+            removed = self._recall.pop(0)
+            total -= self._estimateTokens(removed.get("text", ""))
 
     def _removeInstruction(self, context: AgentContext, instruction: str) -> None:
         for index, entry in enumerate(context.persist.instructions):
@@ -328,18 +344,22 @@ class MemoryRecallTool(CliTool):
             groups.append(current)
         return groups
 
-    def _shouldArchive(self, result, round_count: int) -> bool:
-        usage = result.token_usage
+    def _contextWindow(self) -> int:
         model = self.cfg.provider.model
-        if (
-            type(usage) is int
-            and usage >= 0
-            and model is not None
-            and type(model.context_window) is int
-            and model.context_window > 0
-        ):
-            return usage / model.context_window >= self.overflow_ratio
-        return self.max_working_rounds is not None and round_count > self.max_working_rounds
+        if model is not None and type(model.context_window) is int and model.context_window > 0:
+            return model.context_window
+        return self.DEFAULT_CONTEXT_WINDOW
+
+    def _estimateTokens(self, text: str) -> int:
+        if not text:
+            return 0
+        cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+        other = len(text) - cjk
+        return max(1, math.ceil(cjk * 1.5 + other / 4))
+
+    def _estimateGroupTokens(self, group: list) -> int:
+        text = self._textValue([turn.toJson() for turn in group])
+        return self._estimateTokens(text)
 
     def _archiveRecords(self, context: AgentContext, groups: list[list]) -> list[dict]:
         archived_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")

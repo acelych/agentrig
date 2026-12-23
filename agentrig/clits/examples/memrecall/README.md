@@ -4,8 +4,9 @@
 
 它把长会话拆成两个先进先出（FIFO）区域，配合一个本地 `.jsonl` 外置会话历史文件：
 
-- **工作区（Working FIFO）**：保留当前 `AgentContext.turns` 中最近的完整对话回合；当上下文占用达到溢出阈值时，最老的完整回合**无损归档**到 `.jsonl` 文件，不做有损摘要。
-- **回忆区（Recall FIFO）**：保存模型通过命令行工具主动从 `.jsonl` 历史中检索召回的记忆片段，在每轮开始前以只读参考块投影给模型，超出容量时按 FIFO 挤出最老的回忆。
+- **工作区（Working FIFO）**：保留当前 `AgentContext.turns` 中最近的完整对话回合；当工作区占用超过 `context_window * working_ratio`（默认 30%）时，最老的完整回合按回合边界逐轮**无损归档**到 `.jsonl` 文件，不做有损摘要。
+- **回忆区（Recall FIFO）**：保存模型通过命令行工具主动从 `.jsonl` 历史中检索召回的记忆片段，在每轮开始前以只读参考块投影给模型，超出 `context_window * recall_ratio`（默认 30%）预算时按 FIFO 挤出最老的回忆。
+- **默认上下文窗口**：自动读取 `ModelSpec.context_window`；若 `ModelSpec` 未指定上下文窗口，则默认按 **1M（`1_000_000`）tokens** 计算预算。
 
 ---
 
@@ -42,10 +43,9 @@ with Agent(builder) as agent:
 builder.clits.add(
     MemoryRecallTool,
     path,                          # Path | str：.jsonl 文件路径或存放目录
-    overflow_ratio=0.75,           # float：result.token_usage / model.context_window 触发归档的阈值
-    keep_recent_rounds=4,          # int：溢出归档时工作区至少保留的最近完整回合数
-    max_working_rounds=None,       # int | None：当无法获知 token_usage 或 context_window 时的兜底回合上限
-    recall_capacity=6,             # int：回忆区 FIFO 最多保留的召回条目数
+    working_ratio=0.30,            # float：工作区占上下文窗口的比例上限（默认 30%）
+    recall_ratio=0.30,             # float：记忆区（回忆区）占上下文窗口的比例上限（默认 30%）
+    keep_recent_rounds=1,          # int：常规归档时工作区至少保留的最近完整回合数
     default_top_k=3,               # int：模型未指定 top_k 时的默认返回条数
 )
 ```
@@ -53,10 +53,9 @@ builder.clits.add(
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `path` | 必填 | 外置历史 `.jsonl` 文件路径，或用于新建 `.jsonl` 的目录路径。 |
-| `overflow_ratio` | `0.75` | 当 `result.token_usage` 与 `ModelSpec.context_window` 均可用，且 `token_usage / context_window >= overflow_ratio` 时触发工作区溢出归档。 |
-| `keep_recent_rounds` | `4` | 每次溢出归档后，工作区至少保留的最近完整回合数（按 `Prompt` 边界整轮切分，绝不腰斩工具调用链）。 |
-| `max_working_rounds` | `None` | 兜底策略：若网关未返回 `token_usage` 或模型无 `context_window`，且设置了此值，则当工作区完整回合数超过该值时触发归档；为 `None` 时不做盲目裁剪（Fail-Closed）。 |
-| `recall_capacity` | `6` | 回忆区 FIFO 容量上限，超过时淘汰最老的召回条目；同一条历史记录再次被召回时刷新到队尾，不重复占位。 |
+| `working_ratio` | `0.30` | 工作区占 `ModelSpec.context_window`（未指定时默认 `1_000_000`）的目标比例上限；超出时按 `Prompt` 边界从最老回合逐轮无损归档，直到回到预算以内。 |
+| `recall_ratio` | `0.30` | 记忆区（回忆区）占 `ModelSpec.context_window`（未指定时默认 `1_000_000`）的预算比例上限；超出时按 FIFO 淘汰最老的召回条目，同一条再次召回时刷新到队尾。要求 `working_ratio + recall_ratio <= 1`。 |
+| `keep_recent_rounds` | `1` | 每次常规归档后，工作区至少保留的最近完整回合数（按 `Prompt` 边界整轮切分，绝不腰斩工具调用链）。 |
 | `default_top_k` | `3` | 模型调用检索工具未传 `top_k` 时默认返回的命中条数。 |
 
 ---
@@ -101,7 +100,7 @@ AGENTRIG_TOOL memrecall '{"query": "bwrap sandbox permission error", "top_k": 3}
    - 若溢出发生在开头（末尾仍是原始 `Prompt`），直接带原 `Prompt` 续跑；若发生在单轮中途（末尾非 `Prompt`），追加 `Prompt("System: Continue with previous context.")` 后再调用 `next_call()`；
    - 若无法继续弹出则停止续跑并诚实返回 `Status.FAILED_CONTEXT_OVERFLOW`。
 4. **收尾（成功态归档与 `finally`）**：
-   - 仅当最终 `status is Status.SUCCEEDED` 时，根据 `result.token_usage` 与 `ModelSpec.context_window`（或 `max_working_rounds` 兜底）执行常规归档；
+   - 仅当最终 `status is Status.SUCCEEDED` 时，按 `working_ratio`（结合 `ModelSpec.context_window` 或默认 1M，并用 `result.token_usage` 校准）执行常规归档；
    - 在 `finally` 中按局部变量引用精准移除轮前注入的临时回忆指令，保持调用方 `context.persist` 干净。
 
 ---

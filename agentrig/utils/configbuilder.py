@@ -295,7 +295,7 @@ class ProviderConfigBuilder:
                 url, data=json.dumps(payload).encode("utf-8"),
                 headers={
                     "Accept": "application/json",
-                    "User-Agent": "agentrig/0.2.3",
+                    "User-Agent": "agentrig/0.3.0",
                     **spec.headers,
                     "Authorization": "Bearer " + spec.api_key,
                     "Content-Type": "application/json",
@@ -319,7 +319,7 @@ class ProviderConfigBuilder:
         def fetchModelsDev():
             request = Request(
                 "https://models.dev/api.json",
-                headers={"Accept": "application/json", "User-Agent": "agentrig/0.2.3"},
+                headers={"Accept": "application/json", "User-Agent": "agentrig/0.3.0"},
             )
             try:
                 with urlopen(request, timeout=10) as response:
@@ -398,7 +398,7 @@ class ProviderConfigBuilder:
             spec.gateway.rstrip("/") + "/models",
             headers={
                 "Accept": "application/json",
-                "User-Agent": "agentrig/0.2.3",
+                "User-Agent": "agentrig/0.3.0",
                 **spec.headers,
                 "Authorization": "Bearer " + spec.api_key,
             },

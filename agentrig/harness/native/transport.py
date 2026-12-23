@@ -54,7 +54,7 @@ if __name__ == "__main__":
             body["reasoning_effort"] = reasoningEffort
         headers = {
             "Accept": "application/json",
-            "User-Agent": "agentrig/0.2.3",
+            "User-Agent": "agentrig/0.3.0",
             **extraHeaders,
             "Content-Type": "application/json",
         }

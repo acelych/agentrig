@@ -38,15 +38,21 @@ class CodexHarness(Harness):
             if not isinstance(item, Mapping):
                 raise ValueError("Codex completed item is malformed")
             item_type = item.get("type")
-            if item_type in {"reasoning", "agent_message", "command_execution"}:
+            if item_type == "tool_call" and set(item) == {"id", "type", "tool"} and kind == "item.completed":
+                # exec brackets zero or more concrete items. Its completion says nothing
+                # about their success, and has no arguments or result of its own.
+                if not all(isinstance(item[key], str) and item[key] for key in ("id", "tool")):
+                    raise ValueError("Malformed Codex tool marker")
+                return
+            if item_type in {"reasoning", "agent_message", "command_execution", "file_change",
+                             "mcp_tool_call", "collab_tool_call", "web_search", "todo_list", "tool_call"}:
                 status = item.get("status")
-                if status is None and kind == "item.failed":
+                if kind == "item.failed":
                     status = "failed"
                 if status not in {None, "completed", "failed"}:
                     raise ValueError("Codex completed item has an invalid status")
                 event = dict(item)
-                if "status" not in event:
-                    event["status"] = status or "completed"
+                event["status"] = status or "completed"
                 hctx.events.append(event)
                 emit(CodexContext(None, (), hctx.prompt, (), hctx.workspace, events=[event]))
             elif item_type == "error":
@@ -71,7 +77,7 @@ class CodexHarness(Harness):
         if kind in {"error", "turn.failed"}:
             hctx.events.append({"type": kind, "message": value.get("message", value.get("error", ""))})
             return
-        if kind in {"turn.started", "item.started"}:
+        if kind in {"turn.started", "item.started", "item.updated"}:
             return
         raise ValueError("Unknown Codex JSONL record")
 

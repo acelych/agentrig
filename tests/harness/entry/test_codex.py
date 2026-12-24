@@ -831,3 +831,45 @@ def test_codex_maps_explicit_context_overflow_errors(tmp_path, monkeypatch, even
         assert status is expected
     finally:
         cfg.close()
+
+
+@pytest.mark.unit
+def test_codex_exec_trace_survives_context_roundtrip(tmp_path):
+    harness = CodexHarnessFactory.getHarness(config(tmp_path))
+    product = CodexContext(None, (), "first", (), tmp_path)
+    context = AgentContext(turns=[Prompt("first")])
+    trace = Path(__file__).with_name("codex_0_179_0.jsonl")
+    for line in trace.read_text(encoding="utf-8").splitlines():
+        harness._record(product, line, lambda fragment: harness.serializer.deserialize(context, fragment))
+    _, read, patch, failed, answer = context.turns
+    assert isinstance(read, BashToolCall) and read.stdout == "old line\n"
+    assert isinstance(patch, CustomToolCall) and patch.name == "file_change"
+    assert patch.request == {} and patch.response["changes"] == [
+        {"path": "/workspace/note.txt", "kind": "add"},
+        {"path": "/workspace/source.txt", "kind": "update"},
+    ]
+    assert isinstance(failed, BashToolCall) and failed.exit_code == 1 and failed.status is Status.FAILED
+    assert isinstance(answer, Answer) and answer.content == "DONE"
+    context = AgentContext.fromJson(context.toJson())
+    context.turns.append(Prompt("next"))
+    rollout = harness.serializer.serialize(context, tmp_path).rollout
+    call, output = (record["payload"] for record in rollout[3:5])
+    assert call["call_id"] == output["call_id"] == patch.call_id
+    assert json.loads(output["output"]) == patch.response
+
+
+@pytest.mark.unit
+def test_codex_progress_and_failed_mcp_result(tmp_path):
+    harness = CodexHarnessFactory.getHarness(config(tmp_path))
+    product = CodexContext(None, (), "first", (), tmp_path)
+    item = {"id": "m", "type": "mcp_tool_call", "server": "local", "tool": "inspect",
+            "arguments": {"path": "a"}, "error": {"message": "missing"}}
+    emitted = []
+    for kind in ("item.started", "item.updated", "item.failed"):
+        harness._record(product, json.dumps({"type": kind, "item": item}), emitted.append)
+    assert len(emitted) == 1
+    _, (turn,) = harness.serializer.deserialize(AgentContext(), product)
+    assert turn.status is Status.FAILED and turn.error == "missing"
+    assert turn.request == {"server": "local", "tool": "inspect", "arguments": {"path": "a"}}
+    with pytest.raises(ValueError):
+        harness.serializer._eventTurn({"id": "bad", "type": "file_change", "status": "completed", "changes": [{}]})

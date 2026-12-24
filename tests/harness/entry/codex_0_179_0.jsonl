@@ -1,0 +1,22 @@
+{"type":"thread.started","thread_id":"01234567-89ab-cdef-0123-456789abcdef"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_0","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'cat source.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'cat source.txt'","aggregated_output":"old line\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_5","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_6","type":"file_change","changes":[{"path":"/workspace/note.txt","kind":"add"},{"path":"/workspace/source.txt","kind":"update"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_6","type":"file_change","changes":[{"path":"/workspace/note.txt","kind":"add"},{"path":"/workspace/source.txt","kind":"update"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_5","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_7","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_8","type":"command_execution","command":"/bin/bash -lc false","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_8","type":"command_execution","command":"/bin/bash -lc false","aggregated_output":"","exit_code":1,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_7","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_9","type":"agent_message","text":"DONE","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":80419,"cached_input_tokens":77373,"cache_write_input_tokens":0,"output_tokens":784,"reasoning_output_tokens":472}}

@@ -220,7 +220,9 @@ Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 
 
 每轮由 `CodexSerializer` 从 `AgentContext` 重新生成最小产品私有输入：系统提示、指令文件和 `_resolveSkills()` 材料合并到临时 `model_instructions_file`，当前轮的 `File` 保持为对象直到 CLI `-i` 边界。声明工具无法无损表示时拒绝。首轮不带 rollout；有历史时生成包含 `session_meta` 与受支持 response item 的 rollout，并使用确定性 UUID-like thread ID。`CodexHarness` 不持有会话状态；它在 `cfg.env.owned_paths` 下创建本轮 `CODEX_HOME`，以 stdin 传入 prompt 并以字面量 `-` 结尾，随后删除临时目录；清理失败即失败。
 
-JSONL 只交付已完成且已核验的 reasoning、agent message 和 command execution。成功必须同时具备完整 agent message 与正常 `turn.completed`；取消、坏协议、运行失败和不支持的图片/PDF 分别保持真实终态。`turn.completed.usage` 中观测到的真实 token 总数（优先 `total_tokens`，否则 `input_tokens + output_tokens`，不重复累加 `cached_input_tokens`）写入 `CodexContext.token_usage`，并由 `Harness.__call__` 自动回填到 `AgentResult.token_usage`；缺失时为 `None`。
+JSONL 按终态条目交付。开始和进度事件不入上下文。Codex 0.179.0 的裸 `tool_call` 只有 ID 和工具名，可包围具体操作，也可单独出现，无法据此推断执行结果。`command_execution` 按命令、合并输出和退出码投影为 `BashToolCall`，命令失败不等于整轮失败。`file_change` 只报告一组路径和变更种类，缺少正文和编辑位置，整组保留为一个 Codex 专属 `CustomToolCall`。搜索、MCP、协作、任务列表及带载荷的工具事件也保留为产品专属记录，request 只取可见入参，response 保留终态条目。重放时生成配对的函数调用和输出，不重新执行工具。
+
+推理和回答分别交付为 `Reasoning` 和 `Answer`。成功必须同时具备完整 agent message 与正常 `turn.completed`；取消、坏协议、运行失败和不支持的图片/PDF 分别保持真实终态。`turn.completed.usage` 中观测到的真实 token 总数（优先 `total_tokens`，否则 `input_tokens + output_tokens`，不重复累加 `cached_input_tokens`）写入 `CodexContext.token_usage`，并由 `Harness.__call__` 自动回填到 `AgentResult.token_usage`；缺失时为 `None`。
 
 ### 6.4 跨产品残留不变量
 

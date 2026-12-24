@@ -103,7 +103,15 @@ class CodexSerializer(HarnessSerializer):
             return stamp | {"type": "response_item", "payload": {
                 "type": "reasoning", "id": turn.id, "summary": [{"type": "summary_text", "text": turn.content}],
             }}
-        if isinstance(turn, BashToolCall):
+        if isinstance(turn, CustomToolCall):
+            if (turn.harness_name != "codex" or turn.response.get("type") != turn.name
+                    or turn.response.get("id") != turn.call_id):
+                raise NotImplementedError("Codex cannot replay a foreign custom tool")
+            call = {"type": "function_call", "id": turn.id, "call_id": turn.call_id,
+                    "name": turn.name, "arguments": json.dumps(turn.request, ensure_ascii=False)}
+            output = {"type": "function_call_output", "call_id": turn.call_id,
+                      "output": json.dumps(turn.response, ensure_ascii=False)}
+        elif isinstance(turn, BashToolCall):
             if turn.input is not None or turn.workdir is not None or turn.stderr:
                 raise NotImplementedError("Codex cannot replay this bash call losslessly")
             call = {"type": "function_call", "id": turn.id, "call_id": turn.call_id, "name": "exec_command",
@@ -113,11 +121,10 @@ class CodexSerializer(HarnessSerializer):
                           "output": turn.stdout, "exit_code": turn.exit_code}
             else:
                 raise NotImplementedError("Codex cannot replay this bash status losslessly")
-            return (stamp | {"type": "response_item", "payload": call},
-                    stamp | {"ordinal": ordinal + 1, "type": "response_item", "payload": output})
-        if isinstance(turn, CustomToolCall):
-            raise NotImplementedError("Codex cannot replay a custom tool losslessly")
-        raise NotImplementedError("Codex cannot replay this turn")
+        else:
+            raise NotImplementedError("Codex cannot replay this turn")
+        return (stamp | {"type": "response_item", "payload": call},
+                stamp | {"ordinal": ordinal + 1, "type": "response_item", "payload": output})
 
     def _threadId(self, context):
         projection = json.dumps(
@@ -192,7 +199,32 @@ class CodexSerializer(HarnessSerializer):
                                  command, output, "", exit_code=code,
                                  error=None if status == "completed" and code == 0
                                  else output or f"command exited with code {code}")
-        raise ValueError("Unknown completed Codex item")
+        # The CLI reports effects, not the patch body, fetched page or subagent transcript.
+        # Preserve the terminal item and project only observed inputs into the request.
+        if kind == "file_change":
+            changes = event.get("changes")
+            if not isinstance(changes, list) or not changes or not all(
+                isinstance(change, Mapping) and isinstance(change.get("path"), str) and change["path"]
+                and change.get("kind") in {"add", "update", "delete"} for change in changes
+            ):
+                raise ValueError("Invalid Codex file changes")
+            request = {}
+        elif kind == "todo_list" and isinstance(event.get("items"), list):
+            request = {}
+        elif kind == "web_search" and isinstance(event.get("query"), str):
+            request = {"query": event["query"]}
+        elif kind in {"tool_call", "mcp_tool_call", "collab_tool_call"} and isinstance(event.get("tool"), str):
+            request = {key: event[key] for key in ("server", "tool", "arguments", "prompt", "receiver_thread_ids")
+                       if key in event}
+        else:
+            raise ValueError("Unknown or incomplete completed Codex item")
+        failed = event["status"] == "failed" or event.get("error") is not None
+        error = event.get("error")
+        if isinstance(error, Mapping):
+            error = error.get("message")
+        return CustomToolCall(identifier, Status.FAILED if failed else Status.SUCCEEDED,
+                              "codex", kind, request, event,
+                              error=error if isinstance(error, str) and error else None)
 
     def deserialize(self, actx, hctx):
         if not isinstance(hctx, CodexContext):

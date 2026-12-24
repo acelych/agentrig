@@ -175,12 +175,13 @@ for turn in result.getTurns():
 
 ### 选择执行后端
 
-AgentRig 通过 Harness 适配不同的 Agent 产品。随库提供两个实现：
+AgentRig 通过 Harness 适配不同的 Agent 产品。选择外部 CLI 时，请将对应程序放入 `PATH`。下表列出 [依赖清单](pyproject.toml) 中经过验证的版本，其他版本尚未确认。
 
 | Harness | 运行环境 |
 | --- | --- |
 | `native` | 在独立的 `python -I` 子进程中运行模型循环，连接兼容 OpenAI API 的服务。使用 `run_command` 需要显式授权。 |
-| `opencode` | 驱动 OpenCode CLI，核对会话导出后交付记录。`PATH` 中需要有 OpenCode 1.19.4 或更高版本。 |
+| `opencode` | 驱动 OpenCode CLI，核对会话导出后交付记录。已验证 OpenCode 1.19.4 至 1.19.5。 |
+| `codex` | 驱动 Codex CLI，读取 JSONL 事件并从上下文重建历史。已验证 Codex 0.179.0。 |
 
 团队已有自己的命令行助手？[接入新 Harness](docs/guide/05-extending-harness.md) 从一个具体的 CLI 协议开始，演示如何传入会话、识别不完整的回答并交付执行记录。
 

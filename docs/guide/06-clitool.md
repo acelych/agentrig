@@ -181,7 +181,7 @@ else:
 
 这里展示两种消费方式。`inbox` 是应用交给工具的队列，可由常驻服务接收多个 Agent 的发现；`getClitsIter()` 是本轮的观察窗口。示例只从窗口打印进度。**不要两边都发评论**，否则同一条发现会发两次。生产中可以用提交版本、文件、行号和规则编号做去重键。
 
-官方还提供了一个可选的无损历史记忆示例：`from agentrig.clits.examples.memrecall import MemoryRecallTool`。它使用 `hookOutRun` 在同一个 `try ... finally` 内临时投影回忆区、遇到 `Status.FAILED_CONTEXT_OVERFLOW` 时按 `Prompt` 完整回合边界归档弹出并续跑、成功态按溢出阈值归档，并通过 `AGENTRIG_TOOL memrecall` 按中英文词项召回外置 `.jsonl` 历史；详见 [MemoryRecall README](../../agentrig/clits/examples/memrecall/README.md)。
+官方可选工具 `from agentrig.clits.examples import MemoryRecallTool` 将完整旧回合归档到本地 SQLite（需要 FTS5）。显式 search 和 browse 默认只读，recall 加入当前 Agent 的内存回忆区。下游开启 allow_governance 后可归纳多条已有记忆或删除记录。旧 JSONL 需要显式迁移。详见 [MemoryRecall 使用与迁移](../../agentrig/clits/examples/memrecall/README.md)。
 
 ### 不调用模型，先验证拒收路径
 

@@ -354,6 +354,11 @@ def test_grep_tool_uses_the_standard_context_type(tmp_path):
     ("edit", {"filePath": "a.txt", "oldString": "old", "newString": "new"},
      {"diff": "@@ -1,1 +1,1 @@\n-old\n+new", "filediff": {"file": "a.txt"}, "truncated": False},
      "Edit applied successfully.", EditToolCall),
+    ("edit", {"filePath": "a.py", "oldString": "def foo():\n    a = 1\n    b = 2\n    return a",
+              "newString": "def foo():\n    a = 10\n    b = 2\n    return a + b"},
+     {"diff": "@@ -1,4 +1,4 @@\n def foo():\n-    a = 1\n+    a = 10\n     b = 2\n-    return a\n+    return a + b",
+      "filediff": {"file": "a.py"}, "truncated": False},
+     "Edit applied successfully.", EditToolCall),
     ("glob", {"pattern": "*.py"}, {"count": 2, "truncated": False}, "a.py\nb.py", GlobToolCall),
     ("bash", {"command": "pwd", "description": "Print working directory"}, {"output": "/tmp\n", "exit": 0, "truncated": False}, "/tmp\n", BashToolCall),
 ])

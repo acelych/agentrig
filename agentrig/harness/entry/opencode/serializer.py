@@ -293,60 +293,51 @@ class OpenCodeSerializer(HarnessSerializer):
         def editLine(diff, before, after):
             if not isinstance(diff, str):
                 return None
-            expected_before = [""] if before == "" else before.splitlines()
-            expected_after = [""] if after == "" else after.splitlines()
             lines = diff.splitlines()
             if "\\ No newline at end of file" in lines:
                 return None
-            changes = []
+            hunks = []
             index = 0
             while index < len(lines):
                 header = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[index])
                 if header is None:
                     index += 1
                     continue
-                old_line = int(header.group(1))
+                hunk_start = int(header.group(1))
                 old_expected = int(header.group(2) or 1)
                 new_expected = int(header.group(4) or 1)
-                old_seen = new_seen = 0
+                old_lines, new_lines = [], []
                 index += 1
-                current = None
                 while index < len(lines) and not lines[index].startswith("@@ "):
                     row = lines[index]
                     if row.startswith(" "):
-                        if current is not None:
-                            changes.append(current)
-                            current = None
-                        old_line += 1
-                        old_seen += 1
-                        new_seen += 1
+                        old_lines.append(row[1:])
+                        new_lines.append(row[1:])
                     elif row.startswith("-"):
-                        if current is None:
-                            current = [old_line, [], []]
-                        current[1].append(row[1:])
-                        old_line += 1
-                        old_seen += 1
+                        old_lines.append(row[1:])
                     elif row.startswith("+"):
-                        if current is None:
-                            current = [old_line, [], []]
-                        current[2].append(row[1:])
-                        new_seen += 1
+                        new_lines.append(row[1:])
                     else:
                         return None
                     index += 1
-                if current is not None:
-                    changes.append(current)
-                if old_seen != old_expected or new_seen != new_expected:
+                if len(old_lines) != old_expected or len(new_lines) != new_expected:
                     return None
-            if len(changes) != 1:
+                hunks.append((hunk_start, old_lines, new_lines))
+            if len(hunks) != 1:
                 return None
-            line, removed, added = changes[0]
-            if removed == expected_before and added == expected_after:
-                return line
-            removed_text, added_text = "\n".join(removed), "\n".join(added)
-            if before and before in removed_text and removed_text.replace(before, after, 1) == added_text:
-                return line
-            return None
+            hunk_start, old_lines, new_lines = hunks[0]
+            old_text, new_text = "\n".join(old_lines), "\n".join(new_lines)
+            if before == "":
+                return hunk_start if old_text == "" and new_text == after else None
+            matches = []
+            pos = old_text.find(before)
+            while pos != -1:
+                if old_text[:pos] + after + old_text[pos + len(before):] == new_text:
+                    matches.append(pos)
+                pos = old_text.find(before, pos + 1)
+            if len(matches) != 1:
+                return None
+            return hunk_start + old_text[:matches[0]].count("\n")
 
         def candidate(value):
             state = value["state"]

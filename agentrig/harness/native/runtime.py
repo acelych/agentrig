@@ -76,6 +76,8 @@ class NativeHarnessFactory(HarnessFactory):
                 invalid.append("harness.allow_commands")
         if builder.harness.auto_compact() is True:
             invalid.append("harness.auto_compact")
+        if builder.harness.auto_prune() is True:
+            invalid.append("harness.auto_prune")
         if builder.harness.allow_web() is True:
             invalid.append("harness.allow_web")
         if builder.harness.allow_subagents() is True:

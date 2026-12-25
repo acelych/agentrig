@@ -163,6 +163,7 @@ classDiagram
             +name : String
             +options : Mapping~String,Object~
             +auto_compact : Optional~bool~
+            +auto_prune : Optional~bool~
             +allow_commands : Optional~bool~
             +allow_web : Optional~bool~
             +allow_subagents : Optional~bool~
@@ -387,12 +388,14 @@ classDiagram
             -_name : String
             -_options : Dict~String,Object~
             -_auto_compact : Optional~bool~
+            -_auto_prune : Optional~bool~
             -_allow_commands : Optional~bool~
             -_allow_web : Optional~bool~
             -_allow_subagents : Optional~bool~
             +name(value=_UNSET, *, default=False)
             +options(value)
             +auto_compact(value=_UNSET)
+            +auto_prune(value=_UNSET)
             +allow_commands(value=_UNSET)
             +allow_web(value=_UNSET)
             +allow_subagents(value=_UNSET)

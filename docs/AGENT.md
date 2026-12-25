@@ -207,7 +207,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 运行中确认含工具调用（`tool`）的消息，其已完成的 `text`、`reasoning` 与 `tool` NDJSON 事件按序实时交付（避免把不带 `summary` 标记的纯文本压缩摘要误交付为 `Answer`）；纯文本消息与收尾阶段仍经 `export` 核验会话、导入前缀、父子消息链接、观测 part 与真实完成态，并对已实时交付的 part 去重（不产生重复 `TurnContext`）。若 `export` 失败（非取消、非超时）、`readExport` 校验失败、流式事件与导出矛盾或协议损坏，则终态为 `FAILED_CONTEXT_VERIFY`（已交付记录保留）。末条必须为无错误普通 assistant 且 `finish=stop`。取消后可有界导出已完成前缀，取消不会因收尾成功变为成功。坏协议或校验失败优先按上述规则归类，良构但不能无损表达的结构判不支持；运行失败优先。子会话仅凭可验证的产品证据索引，不保证实时可见。
 
-`Compaction` 以完成的摘要及其父标记定位替换前缀；映射到公共 turn 边界，保留可恢复的尾部与可选自动续跑提示。摘要不计作普通回答，合成续跑不计作用户输入。投影先确定有效历史，再解析附件与技能；不重新生成旧摘要，不重发失效材料。连续压缩不得复活历史；不能映射消息分组、溢出重投、未知内部消息、已裁剪工具结果等明确拒绝。禁用产品 prune，不禁用自动压缩。
+`Compaction` 以完成的摘要及其父标记定位替换前缀；映射到公共 turn 边界，保留可恢复的尾部与可选自动续跑提示。摘要不计作普通回答，合成续跑不计作用户输入。投影先确定有效历史，再解析附件与技能；不重新生成旧摘要，不重发失效材料。连续压缩不得复活历史；不能映射消息分组、溢出重投、未知内部消息、已裁剪工具结果等明确拒绝。配置阶段拒绝 `auto_prune=True`，运行期同时设置 `OPENCODE_DISABLE_PRUNE=1` 与 `compaction.prune=False` 禁用产品 prune，不禁用自动压缩。
 
 先核对工具名和调用 ID，再判断调用是否结束。身份完整但仍在执行的工具不能补造回执。`completed` 需要 `output`，空字符串是有效输出；`error` 需要错误信息。请求与回执完整时，`OpenCodeSerializer` 无法无损转成标准工具类型就用 `CustomToolCall` 保存，继续读取后续消息。缺少工具名、调用 ID 或必要的回执字段时，主会话为 `FAILED`，已写入的记录保留，损坏的调用和后面的回答均不写入历史。独立子会话须另行核对身份。
 
@@ -217,7 +217,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 ### 6.3 Codex
 
-Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`）和 `search` 布尔值；批准策略始终为 `never`。缺省 `sandbox`／`search` 时在运行期按抽象字段 `allow_commands`／`allow_web` 投影（`allow_commands=True` 投影为 `danger-full-access`，否则 `read-only`；`allow_web=True` 写入 `web_search = "live"`）；`auto_compact=False` 在 `config.toml` 顶层写入 `model_auto_compact_token_limit = 1000000000`；`allow_subagents=True` 在 `canCfgBuilderWorks` 拒绝。显式 `options` 与抽象字段矛盾时一律报 `ValueError`。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。API 密钥与自定义请求头均经单次命令环境变量透传（`env_key` / `env_http_headers`），不以明文落盘。当运行环境为 `sandbox` 模式时，外层 `bwrap` 已提供原路径白名单隔离，内层 `workspace-write` 自动映射为 `danger-full-access` 以避免嵌套沙箱冲突。`CodexHarnessFactory.getProvidedModelList()` 不启动子进程，仅只读解析本机 `$CODEX_HOME`（或 `~/.codex`）下的 `models_cache.json` 与 `config.toml`（跳过符号链接，异常安全降级为 `()`）。
+Codex 通过本机 `codex exec` 接入 Responses 协议。`CodexHarnessFactory` 只接受 `sandbox`（`read-only`、`workspace-write` 或 `danger-full-access`）和 `search` 布尔值；批准策略始终为 `never`。缺省 `sandbox`／`search` 时在运行期按抽象字段 `allow_commands`／`allow_web` 投影（`allow_commands=True` 投影为 `danger-full-access`，否则 `read-only`；`allow_web=True` 写入 `web_search = "live"`）；`auto_compact=False` 在 `config.toml` 顶层写入 `model_auto_compact_token_limit = 1000000000`；`auto_prune=True` 与 `allow_subagents=True` 在 `canCfgBuilderWorks` 拒绝。显式 `options` 与抽象字段矛盾时一律报 `ValueError`。`OPENAI` 与 `OPENAI_COMPATIBLE` 均静态接受并映射为 Codex `responses`，供应商不兼容在运行期失败。API 密钥与自定义请求头均经单次命令环境变量透传（`env_key` / `env_http_headers`），不以明文落盘。当运行环境为 `sandbox` 模式时，外层 `bwrap` 已提供原路径白名单隔离，内层 `workspace-write` 自动映射为 `danger-full-access` 以避免嵌套沙箱冲突。`CodexHarnessFactory.getProvidedModelList()` 不启动子进程，仅只读解析本机 `$CODEX_HOME`（或 `~/.codex`）下的 `models_cache.json` 与 `config.toml`（跳过符号链接，异常安全降级为 `()`）。
 
 每轮由 `CodexSerializer` 从 `AgentContext` 重新生成最小产品私有输入：系统提示、指令文件和 `_resolveSkills()` 材料合并到临时 `model_instructions_file`，当前轮的 `File` 保持为对象直到 CLI `-i` 边界。声明工具无法无损表示时拒绝。首轮不带 rollout；有历史时生成包含 `session_meta` 与受支持 response item 的 rollout，并使用确定性 UUID-like thread ID。`CodexHarness` 不持有会话状态；它在 `cfg.env.owned_paths` 下创建本轮 `CODEX_HOME`，以 stdin 传入 prompt 并以字面量 `-` 结尾，随后删除临时目录；清理失败即失败。
 

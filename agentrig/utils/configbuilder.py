@@ -27,10 +27,11 @@ if TYPE_CHECKING:
     from ..clits import CliTool
 
 _UNSET = object()
-_HARNESS_ABSTRACT_FIELDS = ("auto_compact", "allow_commands", "allow_web", "allow_subagents")
+_HARNESS_ABSTRACT_FIELDS = ("auto_compact", "auto_prune", "allow_commands", "allow_web", "allow_subagents")
 _HOME_CONFIG_KEYS = {
-    "provider_config", "default_harness", "default_model", "default_options",
-    "default_auto_compact", "default_allow_commands", "default_allow_web", "default_allow_subagents",
+    "provider_config", "default_harness", "default_model",
+    "default_auto_compact", "default_auto_prune", "default_allow_commands",
+    "default_allow_web", "default_allow_subagents",
 }
 
 
@@ -553,6 +554,7 @@ class HarnessConfigBuilder:
         self._name = "native" if source is None else source.name()
         self._options = {} if source is None else source.options()
         self._auto_compact = None if source is None else source.auto_compact()
+        self._auto_prune = None if source is None else source.auto_prune()
         self._allow_commands = None if source is None else source.allow_commands()
         self._allow_web = None if source is None else source.allow_web()
         self._allow_subagents = None if source is None else source.allow_subagents()
@@ -562,6 +564,7 @@ class HarnessConfigBuilder:
         Json.validate(self._options)
         for field_name, value in (
             ("auto_compact", self._auto_compact),
+            ("auto_prune", self._auto_prune),
             ("allow_commands", self._allow_commands),
             ("allow_web", self._allow_web),
             ("allow_subagents", self._allow_subagents),
@@ -574,6 +577,7 @@ class HarnessConfigBuilder:
         return HarnessConfig(
             self._name, self._options,
             auto_compact=self._auto_compact,
+            auto_prune=self._auto_prune,
             allow_commands=self._allow_commands,
             allow_web=self._allow_web,
             allow_subagents=self._allow_subagents,
@@ -614,6 +618,14 @@ class HarnessConfigBuilder:
         if value is not None and type(value) is not bool:
             raise ValueError("Harness auto_compact must be a boolean or None")
         self._auto_compact = value
+        return self.root
+
+    def auto_prune(self, value=_UNSET):
+        if value is _UNSET:
+            return self._auto_prune
+        if value is not None and type(value) is not bool:
+            raise ValueError("Harness auto_prune must be a boolean or None")
+        self._auto_prune = value
         return self.root
 
     def allow_commands(self, value=_UNSET):
@@ -832,10 +844,10 @@ class AgentConfigBuilder:
             providers[spec.name] = spec
         builder = cls()
         builder.harness.default(document.get("default_harness"))
-        if (saved_options := document.get("default_options")) is not None:
-            builder.harness.options(saved_options)
         if "default_auto_compact" in document:
             builder.harness.auto_compact(document["default_auto_compact"])
+        if "default_auto_prune" in document:
+            builder.harness.auto_prune(document["default_auto_prune"])
         if "default_allow_commands" in document:
             builder.harness.allow_commands(document["default_allow_commands"])
         if "default_allow_web" in document:
@@ -885,10 +897,10 @@ class AgentConfigBuilder:
                 "provider_config": [entry.toJson() for entry in library.values()],
                 "default_harness": self.harness.name(),
                 "default_model": None if model is None else model.toJson(),
-                "default_options": self.harness.options(),
             }
             for field_name, value in (
                 ("auto_compact", self.harness.auto_compact()),
+                ("auto_prune", self.harness.auto_prune()),
                 ("allow_commands", self.harness.allow_commands()),
                 ("allow_web", self.harness.allow_web()),
                 ("allow_subagents", self.harness.allow_subagents()),
@@ -958,6 +970,7 @@ class AgentConfigBuilder:
                 .env.env_vals(env["env_vals"]).env.mode(env["mode"])
                 .harness.name(harness.name).harness.options(harness_doc["options"])
                 .harness.auto_compact(harness.auto_compact)
+                .harness.auto_prune(harness.auto_prune)
                 .harness.allow_commands(harness.allow_commands)
                 .harness.allow_web(harness.allow_web)
                 .harness.allow_subagents(harness.allow_subagents)
@@ -968,6 +981,7 @@ class AgentConfigBuilder:
         harness = HarnessConfig(
             self.harness.name(), self.harness.options(),
             auto_compact=self.harness.auto_compact(),
+            auto_prune=self.harness.auto_prune(),
             allow_commands=self.harness.allow_commands(),
             allow_web=self.harness.allow_web(),
             allow_subagents=self.harness.allow_subagents(),
@@ -975,6 +989,7 @@ class AgentConfigBuilder:
         harness_doc = {"name": harness.name, "options": self.harness.options()}
         for field_name, value in (
             ("auto_compact", harness.auto_compact),
+            ("auto_prune", harness.auto_prune),
             ("allow_commands", harness.allow_commands),
             ("allow_web", harness.allow_web),
             ("allow_subagents", harness.allow_subagents),

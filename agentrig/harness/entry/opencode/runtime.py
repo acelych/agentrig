@@ -212,8 +212,10 @@ class OpenCodeHarness(Harness):
             permissions.pop("question", None)
             permissions["question"] = "deny"
             overlay["permission"] = permissions
+            compaction = overlay.setdefault("compaction", {})
+            compaction["prune"] = False if self.cfg.harness.auto_prune is None else self.cfg.harness.auto_prune
             if self.cfg.harness.auto_compact is not None:
-                overlay["compaction"] = {"auto": self.cfg.harness.auto_compact}
+                compaction["auto"] = self.cfg.harness.auto_compact
             overlay.setdefault("agent", {}).setdefault(agent, {})["permission"] = deepcopy(permissions)
             if options.get("promptMode") == "replace" and hctx.system is not None:
                 overlay.setdefault("agent", {}).setdefault(agent, {}).update(
@@ -502,6 +504,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
 
     @classmethod
     def setCfgBuilderOptions(cls, cfg_builder, default: bool = False) -> None:
+        if cfg_builder.harness.auto_prune() is None:
+            cfg_builder.harness.auto_prune(False)
         options = {} if "npmOffline" in cfg_builder.harness.options() else {"npmOffline": True}
         if not default:
             if options:
@@ -644,6 +648,8 @@ class OpenCodeHarnessFactory(HarnessFactory):
             invalid.append("harness.options.agent")
         if "promptMode" in options and options["promptMode"] not in ("append", "replace"):
             invalid.append("harness.options.promptMode")
+        if builder.harness.auto_prune() is True:
+            invalid.append("harness.auto_prune")
         if "permissions" in options:
             try:
                 resolved_permissions = cls.resolvePermissions(options["permissions"])

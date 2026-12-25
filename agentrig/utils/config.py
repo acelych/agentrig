@@ -214,12 +214,13 @@ class ProviderConfig:
 
 class HarnessConfig:
     def __init__(self, name, options=None, *,
-                 auto_compact=None, allow_commands=None,
+                 auto_compact=None, auto_prune=None, allow_commands=None,
                  allow_web=None, allow_subagents=None):
         if not isinstance(name, str) or not name or name.strip() != name:
             raise ValueError("Harness name must be nonempty text")
         for field_name, field_value in (
             ("auto_compact", auto_compact),
+            ("auto_prune", auto_prune),
             ("allow_commands", allow_commands),
             ("allow_web", allow_web),
             ("allow_subagents", allow_subagents),
@@ -244,6 +245,7 @@ class HarnessConfig:
         self.name = name
         self.options = freeze(value)
         self.auto_compact = auto_compact
+        self.auto_prune = auto_prune
         self.allow_commands = allow_commands
         self.allow_web = allow_web
         self.allow_subagents = allow_subagents
@@ -440,6 +442,7 @@ class AgentConfig:
         self.harness = HarnessConfig(
             harness.name, harness.options,
             auto_compact=harness.auto_compact,
+            auto_prune=harness.auto_prune,
             allow_commands=harness.allow_commands,
             allow_web=harness.allow_web,
             allow_subagents=harness.allow_subagents,

@@ -304,6 +304,8 @@ class CodexHarnessFactory(HarnessFactory):
         allow_web = builder.harness.allow_web()
         if allow_web is not None and "search" in options and options["search"] is not allow_web:
             raise ValueError(f"Codex harness.allow_web={allow_web} conflicts with options.search={options['search']}")
+        if builder.harness.auto_prune() is True:
+            raise ValueError("Codex does not support harness.auto_prune=True")
         if builder.harness.allow_subagents() is True:
             raise ValueError("Codex does not support harness.allow_subagents=True")
         spec, model = builder.provider.provider(), builder.provider.model()

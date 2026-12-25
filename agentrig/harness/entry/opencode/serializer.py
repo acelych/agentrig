@@ -733,8 +733,103 @@ class OpenCodeSerializer(HarnessSerializer):
             raise TypeError("Expected OpenCodeContext")
         if not isinstance(actx, AgentContext):
             raise TypeError("Expected AgentContext")
-        if not source.export_ready:
-            return None, None
+        def partToTurn(part):
+            kind = part.get("type")
+            if kind in ("text", "reasoning"):
+                timing = part.get("time", {})
+                if not isinstance(timing, dict):
+                    raise ValueError("Invalid OpenCode part time")
+                if not isinstance(part.get("text"), str):
+                    raise ValueError("Invalid OpenCode text part")
+                if "end" not in timing:
+                    raise EOFError("OpenCode text part is unfinished")
+                if type(timing["end"]) is not int:
+                    raise ValueError("Invalid OpenCode part end time")
+                if part.get("synthetic") or part.get("ignored"):
+                    raise NotImplementedError("Unsupported OpenCode assistant text")
+                return (Answer(part["text"]) if kind == "text"
+                        else Reasoning(ReasoningState.FULL, part["text"]))
+            if not isinstance(kind, str):
+                raise ValueError("Invalid OpenCode part")
+            if kind == "tool":
+                if (not isinstance(part.get("tool"), str) or not part["tool"]
+                        or not isinstance(part.get("callID"), str) or not part["callID"]):
+                    raise ValueError("Invalid OpenCode tool identity")
+                state = part.get("state")
+                if not isinstance(state, dict) or not isinstance(state.get("time", {}), dict):
+                    raise ValueError("Invalid OpenCode export tool state")
+                if "compacted" in state.get("time", {}):
+                    raise NotImplementedError("OpenCode pruned tool results cannot be replayed")
+                wire_status = state.get("status")
+                if wire_status in ("pending", "running"):
+                    raise EOFError("OpenCode tool part is unfinished")
+                if not isinstance(state.get("input"), dict):
+                    raise ValueError("Invalid OpenCode tool part")
+                status = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
+                if status is None:
+                    raise ValueError("Invalid OpenCode tool state")
+                if status is Status.SUCCEEDED and not isinstance(state.get("output"), str):
+                    raise ValueError("Invalid OpenCode tool output")
+                error = state.get("error") if status is Status.FAILED else None
+                if status is Status.FAILED and (not isinstance(error, str) or not error):
+                    raise ValueError("Invalid OpenCode tool error")
+                if state.get("attachments", []) != []:
+                    attachments = state["attachments"]
+                    if not isinstance(attachments, list):
+                        raise ValueError("Invalid OpenCode tool attachments")
+                    request, metadata = state["input"], state.get("metadata")
+                    if (part["tool"] != "read" or status is not Status.SUCCEEDED or len(attachments) != 1
+                            or set(part) - {"id", "sessionID", "messageID", "type", "tool", "callID", "state"}
+                            or set(state) - {"status", "input", "output", "title", "metadata", "time", "attachments"}
+                            or set(request) - {"filePath", "offset", "limit"}
+                            or not isinstance(request.get("filePath"), str) or not request["filePath"]
+                            or not isinstance(metadata, dict) or metadata.get("truncated") is not False
+                            or metadata.get("loaded", []) or set(metadata) - {"truncated", "preview", "loaded"}
+                            or metadata.get("preview", state["output"]) != state["output"]):
+                        raise NotImplementedError("Cannot associate OpenCode tool attachments with a read source")
+                    attachment = attachments[0]
+                    if (not isinstance(attachment, dict) or attachment.get("type") != "file"
+                            or not isinstance(attachment.get("mime"), str) or not isinstance(attachment.get("url"), str)
+                            or any(attachment.get(key, part[key]) != part[key] for key in ("messageID", "sessionID"))):
+                        raise ValueError("Invalid OpenCode read attachment")
+                    url, mime = attachment["url"], attachment["mime"]
+                    if (set(attachment) - {"id", "messageID", "sessionID", "type", "mime", "url"}
+                            or mime not in ("image/png", "image/jpeg", "image/webp", "application/pdf")
+                            or not url.startswith(f"data:{mime};base64,")):
+                        raise NotImplementedError("Unsupported OpenCode read attachment")
+                    base64.b64decode(url.split(",", 1)[1], validate=True)
+                    path = Path(request["filePath"])
+                    resolved = (source.workspace / path).resolve()
+                    if not resolved.is_relative_to(source.workspace.resolve()):
+                        raise NotImplementedError("OpenCode read attachment is outside the workspace")
+                    file = File(resolved)
+                    encoded, mime = file.read()
+                    if f"data:{mime};base64,{encoded}" != url:
+                        raise NotImplementedError("OpenCode read attachment disagrees with the source file")
+                    turn = ReadToolCall(part["callID"], status, path, [state["output"], file], False,
+                                        request.get("offset"), request.get("limit"), error)
+                else:
+                    if part["tool"] == "read" and state.get("output") in (
+                        "Image read successfully", "PDF read successfully",
+                    ):
+                        raise NotImplementedError("OpenCode read omitted its attachment")
+                    turn = self.standardToolCall(part, status, error)
+                if turn is None:
+                    response = {"state": deepcopy(state)}
+                    if "metadata" in part:
+                        response["metadata"] = deepcopy(part["metadata"])
+                    extra = {key: value for key, value in part.items()
+                             if key not in {"id", "sessionID", "messageID", "type",
+                                            "tool", "callID", "state", "metadata"}}
+                    if extra:
+                        response["extra"] = deepcopy(extra)
+                    turn = CustomToolCall(part["callID"], status, "opencode",
+                                          part["tool"], state["input"], response, error)
+                return turn
+            if kind in ("step-start", "step-finish", "snapshot", "patch"):
+                return None
+            raise NotImplementedError("Unsupported OpenCode part")
+
         start = len(actx.turns)
         turn_positions = {turn.id: index for index, turn in enumerate(actx.turns)}
 
@@ -745,6 +840,21 @@ class OpenCodeSerializer(HarnessSerializer):
                 raise ValueError("OpenCode compaction must replace an earlier turn")
             turn_positions[turn.id] = len(actx.turns)
             actx.turns.append(turn)
+
+        if not source.export_ready:
+            if source.message is not None or not source.observed_parts:
+                return None, None
+            for (msg_id, _), part in source.observed_parts.items():
+                if not isinstance(part, dict):
+                    continue
+                try:
+                    turn = partToTurn(part)
+                except (EOFError, NotImplementedError, ValueError, TypeError):
+                    continue
+                if turn is not None:
+                    appendTurn(turn)
+                    source.message_turn_ids.setdefault(msg_id, []).append(turn.id)
+            return None, actx.turns[start:] or None
 
         def messageId(message):
             info = message.get("info") if isinstance(message, dict) else None
@@ -790,96 +900,7 @@ class OpenCodeSerializer(HarnessSerializer):
         def ordinary(message):
             for part in message["parts"]:
                 checkPart(message, part)
-                kind = part.get("type")
-                if kind in ("text", "reasoning"):
-                    timing = part.get("time", {})
-                    if not isinstance(timing, dict):
-                        raise ValueError("Invalid OpenCode part time")
-                    if not isinstance(part.get("text"), str):
-                        raise ValueError("Invalid OpenCode text part")
-                    if "end" not in timing:
-                        raise EOFError("OpenCode text part is unfinished")
-                    if type(timing["end"]) is not int:
-                        raise ValueError("Invalid OpenCode part end time")
-                if not isinstance(kind, str):
-                    raise ValueError("Invalid OpenCode part")
-                if kind in ("text", "reasoning"):
-                    if part.get("synthetic") or part.get("ignored"):
-                        raise NotImplementedError("Unsupported OpenCode assistant text")
-                    turn = (Answer(part["text"]) if kind == "text"
-                            else Reasoning(ReasoningState.FULL, part["text"]))
-                elif kind == "tool":
-                    state = part["state"]
-                    wire_status = state.get("status")
-                    if wire_status in ("pending", "running"):
-                        raise EOFError("OpenCode tool part is unfinished")
-                    if not isinstance(state.get("input"), dict):
-                        raise ValueError("Invalid OpenCode tool part")
-                    status = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
-                    if status is None:
-                        raise ValueError("Invalid OpenCode tool state")
-                    if status is Status.SUCCEEDED and not isinstance(state.get("output"), str):
-                        raise ValueError("Invalid OpenCode tool output")
-                    error = state.get("error") if status is Status.FAILED else None
-                    if status is Status.FAILED and (not isinstance(error, str) or not error):
-                        raise ValueError("Invalid OpenCode tool error")
-                    if state.get("attachments", []) != []:
-                        attachments = state["attachments"]
-                        if not isinstance(attachments, list):
-                            raise ValueError("Invalid OpenCode tool attachments")
-                        request, metadata = state["input"], state.get("metadata")
-                        if (part["tool"] != "read" or status is not Status.SUCCEEDED or len(attachments) != 1
-                                or set(part) - {"id", "sessionID", "messageID", "type", "tool", "callID", "state"}
-                                or set(state) - {"status", "input", "output", "title", "metadata", "time", "attachments"}
-                                or set(request) - {"filePath", "offset", "limit"}
-                                or not isinstance(request.get("filePath"), str) or not request["filePath"]
-                                or not isinstance(metadata, dict) or metadata.get("truncated") is not False
-                                or metadata.get("loaded", []) or set(metadata) - {"truncated", "preview", "loaded"}
-                                or metadata.get("preview", state["output"]) != state["output"]):
-                            raise NotImplementedError("Cannot associate OpenCode tool attachments with a read source")
-                        attachment = attachments[0]
-                        if (not isinstance(attachment, dict) or attachment.get("type") != "file"
-                                or not isinstance(attachment.get("mime"), str) or not isinstance(attachment.get("url"), str)
-                                or any(attachment.get(key, part[key]) != part[key] for key in ("messageID", "sessionID"))):
-                            raise ValueError("Invalid OpenCode read attachment")
-                        url, mime = attachment["url"], attachment["mime"]
-                        if (set(attachment) - {"id", "messageID", "sessionID", "type", "mime", "url"}
-                                or mime not in ("image/png", "image/jpeg", "image/webp", "application/pdf")
-                                or not url.startswith(f"data:{mime};base64,")):
-                            raise NotImplementedError("Unsupported OpenCode read attachment")
-                        base64.b64decode(url.split(",", 1)[1], validate=True)
-                        path = Path(request["filePath"])
-                        resolved = (source.workspace / path).resolve()
-                        if not resolved.is_relative_to(source.workspace.resolve()):
-                            raise NotImplementedError("OpenCode read attachment is outside the workspace")
-                        file = File(resolved)
-                        encoded, mime = file.read()
-                        if f"data:{mime};base64,{encoded}" != url:
-                            raise NotImplementedError("OpenCode read attachment disagrees with the source file")
-                        turn = ReadToolCall(part["callID"], status, path, [state["output"], file], False,
-                                            request.get("offset"), request.get("limit"), error)
-                    else:
-                        if part["tool"] == "read" and state.get("output") in (
-                            "Image read successfully", "PDF read successfully",
-                        ):
-                            raise NotImplementedError("OpenCode read omitted its attachment")
-                        turn = self.standardToolCall(part, status, error)
-                    if turn is None:
-                        response = {"state": deepcopy(state)}
-                        if "metadata" in part:
-                            response["metadata"] = deepcopy(part["metadata"])
-                        extra = {key: value for key, value in part.items()
-                                 if key not in {"id", "sessionID", "messageID", "type",
-                                                "tool", "callID", "state", "metadata"}}
-                        if extra:
-                            response["extra"] = deepcopy(extra)
-                        turn = CustomToolCall(part["callID"], status, "opencode",
-                                              part["tool"], state["input"], response, error)
-                elif kind in ("step-start", "step-finish", "snapshot", "patch"):
-                    turn = None
-                else:
-                    raise NotImplementedError("Unsupported OpenCode part")
-                yield turn
+                yield part, partToTurn(part)
 
         def continuation(message):
             if message["info"]["role"] != "user":
@@ -906,11 +927,16 @@ class OpenCodeSerializer(HarnessSerializer):
                 if position < 0 or position < last_position:
                     raise ValueError("OpenCode imported turn is missing or out of order in the target")
                 last_position = position
-        if source.prompt_id is not None and (
-            not actx.turns or not isinstance(actx.turns[-1], Prompt)
-            or actx.turns[-1].id != source.prompt_id or last_position >= start - 1
-        ):
-            raise ValueError("OpenCode requires the original current prompt in the target")
+        emitted_parts = source.document.get("emitted_parts")
+        if not isinstance(emitted_parts, dict):
+            emitted_parts = {}
+        if source.prompt_id is not None:
+            prompt_pos = turn_positions.get(source.prompt_id, -1)
+            emitted_id_set = set(emitted_parts.values())
+            if (prompt_pos < 0 or not isinstance(actx.turns[prompt_pos], Prompt)
+                    or last_position >= prompt_pos
+                    or any(turn.id not in emitted_id_set for turn in actx.turns[prompt_pos + 1:])):
+                raise ValueError("OpenCode requires the original current prompt in the target")
         messages = [*prefix, *source.document["messages"]]
         positions = {}
         for offset, item in enumerate(messages):
@@ -1091,10 +1117,17 @@ class OpenCodeSerializer(HarnessSerializer):
                 raise ValueError("OpenCode summary has no adjacent compaction marker")
             if expected_parent is None or info.get("parentID") != expected_parent:
                 raise ValueError("OpenCode assistant has an invalid user parent")
-            for turn in ordinary(message):
-                if turn is not None:
-                    appendTurn(turn)
-                    mapped.setdefault(identifier, []).append(turn.id)
+            for part, turn in ordinary(message):
+                if turn is None:
+                    continue
+                emitted_id = emitted_parts.get((identifier, part["id"]))
+                if emitted_id is not None:
+                    if emitted_id not in turn_positions:
+                        raise ValueError("OpenCode live-emitted turn is missing from the target")
+                    mapped.setdefault(identifier, []).append(emitted_id)
+                    continue
+                appendTurn(turn)
+                mapped.setdefault(identifier, []).append(turn.id)
             checkBoundary((index, len(parts)))
             return index + 1, expected_parent, previous_compaction_end
 

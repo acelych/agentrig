@@ -730,7 +730,7 @@ class CliToolConfigBuilder:
             if len(os.fsencode(address)) > limit:
                 raise ValueError(f"CLI tool socket path is too long ({limit} bytes maximum): {address}")
         clients = Path(__file__).resolve().parents[1] / "clits"
-        env = dict(os.environ) if mode == "host" else {}
+        env = dict(os.environ)
         if env_vals:
             env.update(env_vals)
         search_path = env.get("PATH", "")
@@ -791,8 +791,9 @@ class AgentConfigBuilder:
             extra_paths = ()
             owned_paths = ()
             if mode == "sandbox":
-                required = factory.getRequiredPaths(env_vals.copy(), home_cache)
-                owned_paths = factory.getOwnedPaths(env_vals.copy(), home_cache)
+                effective_env = {**os.environ, **env_vals}
+                required = factory.getRequiredPaths(effective_env.copy(), home_cache)
+                owned_paths = factory.getOwnedPaths(effective_env.copy(), home_cache)
                 if not isinstance(required, (tuple, list)) or any(
                     not isinstance(entry, (tuple, list)) or len(entry) != 2
                     or not isinstance(entry[0], Path) or type(entry[1]) is not bool

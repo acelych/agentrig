@@ -1144,7 +1144,9 @@ def test_sandbox_home_defaults_and_explicit_overrides(tmp_path):
     assert execution.existing_dirs == set(keys) and all(Path(env[key]).parent == run_dir for key in keys)
     assert all(env[key] != value for key, value in overrides.items() if key in env)
     assert env["npm_config_offline"] == "false"
-    assert dict(config.env.getEnv()) == overrides
+    actual_env = config.env.getEnv()
+    for key, value in overrides.items():
+        assert actual_env[key] == value
 
 
 @pytest.mark.integration
@@ -1236,9 +1238,9 @@ def test_events_reject_foreign_session_and_keep_prior_parts(tmp_path):
 @pytest.mark.parametrize("export_options,expected", [
     ({}, Status.SUCCEEDED),
     ({"export_only": True}, Status.SUCCEEDED),
-    ({"export_text": "changed"}, Status.FAILED),
-    ({"omission": "part"}, Status.FAILED),
-    ({"omission": "message"}, Status.FAILED),
+    ({"export_text": "changed"}, Status.FAILED_CONTEXT_VERIFY),
+    ({"omission": "part"}, Status.FAILED_CONTEXT_VERIFY),
+    ({"omission": "message"}, Status.FAILED_CONTEXT_VERIFY),
 ])
 def test_export_reconciles_streamed_parts(tmp_path, export_options, expected):
     config = agentConfig(tmp_path)
@@ -1284,15 +1286,15 @@ def test_late_observation_mismatch_preserves_only_verified_prefix(tmp_path, chan
 
 @pytest.mark.integration
 @pytest.mark.parametrize("parts,extra_messages,run_status,expected", [
-    ([{"type": "text", "text": "missing identity"}], [], Status.SUCCEEDED, Status.FAILED),
-    ([{"id": "bad", "type": "text", "text": 42, "time": {"end": 2}}], [], Status.SUCCEEDED, Status.FAILED),
-    ([{"id": "bad", "type": "text", "text": "bad", "time": None}], [], Status.SUCCEEDED, Status.FAILED),
-    ([{"id": "bad", "type": "tool", "state": []}], [], Status.SUCCEEDED, Status.FAILED),
-    ([], [{"info": {}, "parts": []}], Status.SUCCEEDED, Status.FAILED),
+    ([{"type": "text", "text": "missing identity"}], [], Status.SUCCEEDED, Status.FAILED_CONTEXT_VERIFY),
+    ([{"id": "bad", "type": "text", "text": 42, "time": {"end": 2}}], [], Status.SUCCEEDED, Status.FAILED_CONTEXT_VERIFY),
+    ([{"id": "bad", "type": "text", "text": "bad", "time": None}], [], Status.SUCCEEDED, Status.FAILED_CONTEXT_VERIFY),
+    ([{"id": "bad", "type": "tool", "state": []}], [], Status.SUCCEEDED, Status.FAILED_CONTEXT_VERIFY),
+    ([], [{"info": {}, "parts": []}], Status.SUCCEEDED, Status.FAILED_CONTEXT_VERIFY),
     ([{"id": "unknown", "type": "unknown"}], [], Status.SUCCEEDED, Status.UNSUPPORTED),
     ([{"id": "unknown", "type": "unknown"}], [], Status.FAILED, Status.FAILED),
     ([{"id": "partial", "type": "text", "text": "incomplete"}], [], Status.SUCCEEDED, Status.FAILED),
-    ([{"id": "partial", "type": "tool", "state": {"status": "pending"}}], [], Status.SUCCEEDED, Status.FAILED),
+    ([{"id": "partial", "type": "tool", "state": {"status": "pending"}}], [], Status.SUCCEEDED, Status.FAILED_CONTEXT_VERIFY),
 ])
 def test_bad_export_after_answer_delivers_verified_prefix(tmp_path, parts, extra_messages, run_status, expected):
     class BadExport(ScriptedExecution):
@@ -1359,7 +1361,7 @@ def test_export_preserves_unknown_tool_and_stops_at_incomplete_record(tmp_path, 
     prompt = Prompt("go")
     context = AgentContext(turns=[prompt])
     result = AgentResult()
-    expected = Status.SUCCEEDED if missing_field is None else Status.FAILED
+    expected = Status.SUCCEEDED if missing_field is None else Status.FAILED_CONTEXT_VERIFY
     execution = ToolExport()
     assert runScript(harness, context, execution, result) is expected
 
@@ -1422,7 +1424,7 @@ def test_duplicate_ids_stop_writeback(tmp_path, monkeypatch, duplicate):
         monkeypatch.setattr("agentrig.utils.context.uuid4", lambda: SimpleNamespace(hex=prompt.id))
     result = AgentResult()
     execution = DuplicateExport(export_only=True)
-    assert runScript(harness, context, execution, result) is Status.FAILED
+    assert runScript(harness, context, execution, result) is Status.FAILED_CONTEXT_VERIFY
     assert context.turns[:len(history)] == history
     delivered = result.getTurns()
     if duplicate in ("message", "part"):
@@ -1596,7 +1598,7 @@ def test_export_rejects_new_assistant_linked_to_old_prompt(tmp_path):
 
 
 @pytest.mark.integration
-def test_second_cancel_interrupts_export_without_delivering_cached_parts(tmp_path):
+def test_second_cancel_interrupts_export_preserving_live_parts(tmp_path):
     class InterruptedExport(ScriptedExecution):
         def execute(self, argv, **kwargs):
             if argv[1] == "export":
@@ -1608,7 +1610,7 @@ def test_second_cancel_interrupts_export_without_delivering_cached_parts(tmp_pat
     execution = InterruptedExport(run_status=Status.CANCELLED, export_status=Status.CANCELLED)
     result = AgentResult()
     assert runScript(harness, context, execution, result) is Status.CANCELLED
-    assert result.getTurns() == []
+    assert [turn.content for turn in result.getTurns()[:2]] == ["go", "answer"]
     assert [argv[1] for argv, _ in execution.calls] == ["--version", "import", "run", "export"]
     assert execution.cancelled_at_export and execution.calls[-1][1]["cleanup"] is True
 
@@ -1668,12 +1670,12 @@ def test_cancelled_probe_stops_before_import_and_cleans(tmp_path):
 @pytest.mark.parametrize(
     "run_status, export_status, expected", [
         (Status.SUCCEEDED, Status.CANCELLED, Status.CANCELLED),
-        (Status.SUCCEEDED, Status.FAILED, Status.FAILED),
+        (Status.SUCCEEDED, Status.FAILED, Status.FAILED_CONTEXT_VERIFY),
         (Status.FAILED, Status.CANCELLED, Status.FAILED),
         (Status.FAILED, Status.SUCCEEDED, Status.FAILED),
     ],
 )
-def test_completed_run_events_require_successful_export(
+def test_completed_run_events_verify_against_export(
     tmp_path, run_status, export_status, expected,
 ):
     config = agentConfig(tmp_path)
@@ -1701,8 +1703,8 @@ def test_tool_state_and_session_finish_determine_outcome(tmp_path, finish, tool_
 
 @pytest.mark.integration
 @pytest.mark.parametrize("tool_state,missing_field,expected", [
-    ({"status": "pending", "input": {}, "raw": ""}, "tool", Status.FAILED),
-    ({"status": "running", "input": {}, "time": {"start": 3}}, "callID", Status.FAILED),
+    ({"status": "pending", "input": {}, "raw": ""}, "tool", Status.FAILED_CONTEXT_VERIFY),
+    ({"status": "running", "input": {}, "time": {"start": 3}}, "callID", Status.FAILED_CONTEXT_VERIFY),
     ({"status": "running", "input": {}, "time": {"start": 3}}, None, Status.CANCELLED),
 ])
 def test_cancelled_export_distinguishes_bad_tool_identity_from_unfinished_tool(tmp_path, tool_state, missing_field, expected):
@@ -1760,7 +1762,7 @@ def test_cancelled_run_with_independently_malformed_part_fails(tmp_path):
     config = agentConfig(tmp_path)
     harness = OpenCodeHarnessFactory.getHarness(config)
     context = AgentContext(turns=[Prompt("go")])
-    assert runScript(harness, context, CancelledWithBadPart()) is Status.FAILED
+    assert runScript(harness, context, CancelledWithBadPart()) is Status.FAILED_CONTEXT_VERIFY
 
 
 @pytest.mark.integration
@@ -1871,3 +1873,38 @@ def test_opencode_maps_explicit_context_overflow_errors(tmp_path, error_obj, exp
     result = AgentResult()
     assert runScript(harness, context, execution, result) is expected
     assert expected.base() is Status.FAILED
+
+
+@pytest.mark.integration
+def test_opencode_live_delivers_tool_call_during_run_without_duplicates(tmp_path):
+    harness = OpenCodeHarnessFactory.getHarness(agentConfig(tmp_path))
+    prompt = Prompt("run a check")
+    context, result = AgentContext(turns=[prompt]), AgentResult()
+    execution = ScriptedExecution()
+    original_execute = execution.execute
+    observed_during_run = []
+    tool_part = {
+        "id": "prt_tool", "messageID": "msg_reply", "type": "tool", "tool": "bash", "callID": "call_live_1",
+        "state": {"status": "completed", "input": {"command": "echo hi"}, "output": "hi\n",
+                  "title": "echo hi", "metadata": {"output": "hi\n", "exit": 0, "truncated": False},
+                  "time": {"start": 1, "end": 2}},
+    }
+
+    def execute(argv, **kwargs):
+        if argv[1] == "run":
+            part = {**tool_part, "sessionID": execution.session}
+            kwargs["on_stdout"](json.dumps({"type": "tool_use", "sessionID": execution.session, "part": part}) + "\n")
+            observed_during_run.append((any(c[0][1] == "export" for c in execution.calls), list(result.getTurns())))
+            outcome = original_execute(argv, **kwargs)
+            execution.extra_parts = [part]
+            return outcome
+        return original_execute(argv, **kwargs)
+
+    execution.execute = execute
+    assert runScript(harness, context, execution, result) is Status.SUCCEEDED
+    export_called_yet, live_turns = observed_during_run[0]
+    assert export_called_yet is False
+    assert len(live_turns) == 2 and isinstance(live_turns[1], BashToolCall) and live_turns[1].call_id == "call_live_1"
+    final_turns = result.getTurns()
+    assert len(final_turns) == 3 and final_turns[1] is live_turns[1] and isinstance(final_turns[2], Answer)
+    assert context.turns == final_turns

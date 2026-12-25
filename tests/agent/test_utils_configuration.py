@@ -183,7 +183,7 @@ def test_runtime_environment_snapshot_and_sandbox(monkeypatch, tmp_path):
     with pytest.raises(TypeError):
         snapshot["x"] = "y"
     sandbox = EnvConfig(mode="sandbox", **directories)
-    assert "AGENT_TEST_HOST" not in sandbox.getEnv()
+    assert sandbox.getEnv()["AGENT_TEST_HOST"] == "host"
     host.close()
     sandbox.close()
 

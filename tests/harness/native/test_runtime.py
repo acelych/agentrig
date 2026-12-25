@@ -420,3 +420,35 @@ def test_native_maps_explicit_context_overflow_errors(tmp_path, http_status, bod
     execution = ScriptedExecution([ExecutionResult(Status.SUCCEEDED, 0, stdout=payload)])
     status, _ = execution.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
     assert status is expected
+
+
+def test_native_surfaces_sanitized_tool_infrastructure_failure(tmp_path):
+    model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high")
+    spec = ProviderSpec(
+        "p", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "sk-super-secret",
+        headers={"X-Custom-Auth": "Bearer hdr-secret-token"},
+    )
+    builder = AgentConfigBuilder().env.workspace(tmp_path)
+    builder.harness.options({"allowedTools": ["run_command"]})
+    builder.provider.provider(spec).provider.model(model)
+    product = NativeHarnessFactory.getHarness(builder.build())
+
+    execution = ScriptedExecution([
+        completion("running", [call()]),
+        ExecutionResult(
+            Status.FAILED, 127, stdout="", stderr="",
+            error="sandbox launch failed\nkey=sk-super-secret\thdr=Bearer hdr-secret-token\x07",
+        ),
+    ])
+    status, result = execution.run(product, AgentContext(turns=[Prompt("work")]))
+    assert status is Status.FAILED
+    tool = next(turn for turn in result.getTurns() if isinstance(turn, BashToolCall))
+    assert tool.status is Status.FAILED
+    assert tool.error is not None
+    assert "stage=tool_execution" in tool.error
+    assert "returncode=127" in tool.error
+    assert "sandbox launch failed" in tool.error
+    assert "sk-super-secret" not in tool.error
+    assert "hdr-secret-token" not in tool.error
+    assert "\n" not in tool.error and "\t" not in tool.error and "\x07" not in tool.error
+    assert "[REDACTED]" in tool.error

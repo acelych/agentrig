@@ -194,7 +194,7 @@ def test_sandbox_validation_defers_version_probe(monkeypatch):
     )
     builder = AgentConfigBuilder().env.mode("sandbox").env.env_vals({"PATH": "/sandbox/bin"})
     OpenCodeHarnessFactory.canCfgBuilderWorks(builder.harness.name("opencode"))
-    assert seen == [{"PATH": "/sandbox/bin"}]
+    assert len(seen) == 1 and seen[0]["PATH"] == "/sandbox/bin"
     builder.harness.options({"npmOffline": "false"})
     with pytest.raises(ValueError):
         OpenCodeHarnessFactory.canCfgBuilderWorks(builder)

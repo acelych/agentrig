@@ -143,8 +143,7 @@ class CodexHarness(Harness):
         return status
 
     def _run(self, execution, hctx: CodexContext, emit, run_holder) -> Status:
-        environment = dict(os.environ) if self.cfg.env.mode == "host" else {}
-        environment.update(self.cfg.env.getEnv())
+        environment = dict(self.cfg.env.getEnv())
         executable = CodexHarnessFactory.executable(environment)
         if executable is None:
             return Status.FAILED
@@ -314,7 +313,7 @@ class CodexHarnessFactory(HarnessFactory):
             raise ValueError("Codex provider and model do not match")
         if model.effort is not None and (not isinstance(model.effort, str) or not model.effort.strip()):
             raise ValueError("Codex configuration has invalid model.effort")
-        environment = dict(os.environ) if builder.env.mode() == "host" else {}
+        environment = dict(os.environ)
         environment.update(builder.env.env_vals())
         if cls.executable(environment) is None:
             raise ValueError("Codex executable is unavailable")

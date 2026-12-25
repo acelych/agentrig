@@ -128,10 +128,7 @@ with Agent(builder) as agent:
 
 ### `host` 与 `sandbox` 的初始环境
 
-不同隔离模式的初始环境起点不同：
-
-- **`host` 模式**：从当前进程 `os.environ` 的一份拷贝起步，再叠加 `env_vals`。任何修改都不会改动宿主机的 `os.environ`。
-- **`sandbox` 模式**：从空字典 `{}` 起步，应用显式声明的 `env_vals`。产品和 CLI 工具还会为自己的运行添加必要变量，例如工具连接目录。
+`sandbox` 聚焦文件系统隔离。`host` 和 `sandbox` 均从当前进程 `os.environ` 的一份拷贝起步，再叠加 `env_vals`、产品与 CLI 工具的必要变量。任何修改都不会改动宿主机的 `os.environ`。在 `sandbox` 模式下，`Execution.buildCommand()` 还会将 `PATH` 中已存在的目录（及其解析后的真实路径，跳过 `/`、`/proc`、`/dev`、`Path.home()` 及已被父目录覆盖或已声明可写的路径）自动以只读方式挂载。
 
 ### OpenCode 到哪里找配置？
 

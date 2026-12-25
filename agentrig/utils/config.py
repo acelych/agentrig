@@ -325,7 +325,7 @@ class EnvConfig:
         if not isinstance(mode, str) or mode not in {"host", "sandbox"}:
             raise ValueError("EnvConfig mode must be host or sandbox")
         self._env_lock = Lock()
-        self._env_vals = dict(os.environ) if mode == "host" else {}
+        self._env_vals = dict(os.environ)
         if env_vals is not None:
             self.updateEnv(env_vals)
         # Allocate the workspace only after validation and other fallible preparation.

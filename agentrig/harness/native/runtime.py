@@ -157,6 +157,19 @@ class NativeHarness(Harness):
             allowed = (self.RUN_COMMAND,) if self.cfg.harness.allow_commands is True else ()
         tools = self.definitions(allowed)
 
+        def sanitizeError(text: str) -> str:
+            cleaned = text
+            secrets = [provider.api_key] if provider.api_key else []
+            if provider.headers:
+                secrets.extend(value for value in provider.headers.values() if isinstance(value, str) and value)
+            for secret in sorted(set(secrets), key=len, reverse=True):
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+            cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+            cleaned = " ".join(cleaned.split())
+            if len(cleaned) > 240:
+                cleaned = cleaned[:237] + "..."
+            return cleaned
+
         while True:
             payload = {"url": provider.gateway.rstrip("/") + "/chat/completions",
                        "apiKey": provider.api_key, "model": model.name,
@@ -282,7 +295,13 @@ class NativeHarness(Harness):
                         elif status.base() is Status.TIMEOUT:
                             fatal_status, error = status, "command timed out"
                         elif status.base() is Status.FAILED and command.error is not None:
-                            fatal_status, error = status, "command infrastructure failed"
+                            details = ["stage=tool_execution"]
+                            if command.returncode is not None:
+                                details.append(f"returncode={command.returncode}")
+                            reason = sanitizeError(str(command.error))
+                            if reason:
+                                details.append(f"reason={reason}")
+                            fatal_status, error = status, "command infrastructure failed (" + "; ".join(details) + ")"
                 if status is not Status.SUCCEEDED:
                     response.update(status=status.name.lower(), error=error)
                 message = {"role": "tool", "tool_call_id": call["id"],

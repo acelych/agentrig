@@ -87,6 +87,32 @@ class Execution:
             merged[path] = writable or merged.get(path, False)
             if index != 0 and path.is_file() and os.access(path, os.X_OK):
                 executables.append(path)
+        forbidden = (Path("/"), Path("/proc"), Path("/dev"), Path.home())
+
+        def addReadOnly(candidate: Path, *, dir_only: bool = False) -> None:
+            if not candidate.exists():
+                return
+            for path in (candidate, candidate.resolve()):
+                if path in forbidden or path.is_relative_to("/proc") or path.is_relative_to("/dev"):
+                    continue
+                if dir_only and not path.is_dir():
+                    continue
+                if not dir_only and not (path.is_file() or path.is_dir()):
+                    continue
+                if path in merged or any(parent in merged for parent in path.parents):
+                    continue
+                if any((w or existing.is_symlink()) and existing.is_relative_to(path)
+                       for existing, w in merged.items()):
+                    continue
+                for existing in [k for k, w in merged.items() if k != path and not w and k.is_relative_to(path)]:
+                    del merged[existing]
+                merged[path] = False
+
+        path_value = self.cfg.env.getEnv().get("PATH", "")
+        if isinstance(path_value, str) and path_value:
+            for raw in path_value.split(os.pathsep):
+                if raw:
+                    addReadOnly(Path(raw), dir_only=True)
         if argv:
             entry = Path(argv[0])
             if entry.is_file():
@@ -113,17 +139,8 @@ class Execution:
                               "/etc/pki/tls/certs/ca-bundle.crt",
                               "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
                               "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf") if value)
-            forbidden = (Path("/"), Path("/proc"), Path("/dev"), Path.home())
             for candidate in candidates:
-                if not candidate.exists():
-                    continue
-                for path in (candidate, candidate.resolve()):
-                    if path in forbidden or path.is_relative_to("/proc") or path.is_relative_to("/dev"):
-                        continue
-                    if not (path.is_file() or path.is_dir()):
-                        continue
-                    if path not in merged and not any(parent in merged for parent in path.parents):
-                        merged[path] = False
+                addReadOnly(candidate)
         command = [backend, "--die-with-parent", "--unshare-user", "--unshare-pid",
                    "--unshare-ipc", "--unshare-uts", "--cap-drop", "ALL"]
         for path, writable in sorted(merged.items(), key=lambda item: len(item[0].parts)):

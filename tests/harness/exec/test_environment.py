@@ -48,10 +48,38 @@ def test_sandbox_command_uses_only_original_mounts(tmp_path, monkeypatch, config
     execution = Execution(config(tmp_path, mode="sandbox", paths=((resource, False),), env_vals={"HOME": "/provided"}))
     command = execution.buildCommand(["program"], execution.cfg.env.workspace, execution.cfg.env.paths)
     assert ["--bind", str(tmp_path), str(tmp_path)] == command[command.index("--bind"):][:3]
-    assert ["--ro-bind", str(resource), str(resource)] == command[command.index("--ro-bind"):][:3]
+    ro_mounts = [
+        (command[i], command[i + 1], command[i + 2])
+        for i in range(len(command) - 2) if command[i] == "--ro-bind"
+    ]
+    assert ("--ro-bind", str(resource), str(resource)) in ro_mounts
+    assert all(src == dst for _, src, dst in ro_mounts)
     assert "--tmpfs" not in command and "/tmp" not in command
-    assert dict(execution.cfg.env.getEnv()) == {"HOME": "/provided"}
+    assert execution.cfg.env.getEnv()["HOME"] == "/provided"
     execution.close()
+
+
+@pytest.mark.unit
+def test_sandbox_mounts_path_directories_readonly_without_downgrading_writable(tmp_path, monkeypatch, config):
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/bwrap")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    bin_dir = tmp_path / "custom-bin"
+    bin_dir.mkdir()
+    writable_bin = tmp_path / "writable-bin"
+    writable_bin.mkdir()
+    missing_dir = tmp_path / "does-not-exist"
+    monkeypatch.setenv("PATH", os.pathsep.join((str(bin_dir), str(writable_bin), str(missing_dir), str(Path.home()))))
+    execution = Execution(config(ws, mode="sandbox", paths=((writable_bin, True),)))
+    try:
+        command = execution.buildCommand(["echo", "ok"], execution.cfg.env.workspace, execution.cfg.env.paths)
+        pairs = [(command[i], command[i + 1]) for i in range(len(command) - 1) if command[i] in ("--ro-bind", "--bind")]
+        assert ("--ro-bind", str(bin_dir)) in pairs
+        assert ("--bind", str(writable_bin)) in pairs
+        assert ("--ro-bind", str(writable_bin)) not in pairs
+        assert all(path != str(missing_dir) and path != str(Path.home()) for _, path in pairs)
+    finally:
+        execution.close()
 
 
 @pytest.mark.unit

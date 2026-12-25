@@ -97,6 +97,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 | `FAILED_CLEANUP = 101` | 仅 `CliToolResult` 使用：服务本身未失败，但清理失败。`base()` 返回 `FAILED`。 |
 | `FAILED_EARLY_EXIT = 102` | 工作线程收到 `SystemExit()`、`SystemExit(None)` 或 `SystemExit(0)`，但没有正常交回执行结果 |
 | `FAILED_USAGE = 103` | 已确认是参数用法错误，例如 `argparse` 因参数非法退出（通常为 2） |
+| `FAILED_CONTEXT_VERIFY = 105` | 流式或导出上下文校验失败（例如 `export` 失败、与已观测流式片段矛盾或无法通过结构核验）；已交付记录保留。`base()` 返回 `FAILED`。 |
 | `CANCELLED = 200` | 被取消（200 段） |
 | `CANCELLED_INTERRUPT = 201` | 工作线程收到 `KeyboardInterrupt`，或产品确认因中断退出（常见约定为 130） |
 | `TIMEOUT = 300` | 明确超时（300 段） |
@@ -107,7 +108,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 **退出原因由知道它的一方解释。** 产品按自身协议把已确认的原因转成 `Status`。工作线程中未被产品处理的 `SystemExit` 由 Agent 在收尾时归类：无参、`None` 或整数 0 表示提前退出，其余原因不明的值（包括 1、字符串）归 `FAILED`。不跨线程重抛。不能仅凭数字 2 或 130 猜原因，也不能把退出码强转成 `Status`。外部命令的原始退出码仍归 `ExecutionResult.returncode`。
 
-主会话的终态为 `SUCCEEDED`、`FAILED`、`CANCELLED`、`TIMEOUT`、`UNSUPPORTED`、`REJECTED`，以及仅用于会话的 `FAILED_EARLY_EXIT`、`FAILED_USAGE`、`CANCELLED_INTERRUPT`。子代理单次调用的终态取自 `SubagentToolCall.status`，限于前六项。按大类处理用 `result.status.base()`；不能确定细分时直接使用相应大类。
+主会话的终态为 `SUCCEEDED`、`FAILED`、`CANCELLED`、`TIMEOUT`、`UNSUPPORTED`、`REJECTED`，以及仅用于会话的 `FAILED_EARLY_EXIT`、`FAILED_USAGE`、`FAILED_CONTEXT_OVERFLOW`、`FAILED_CONTEXT_VERIFY`、`CANCELLED_INTERRUPT`。子代理单次调用的终态取自 `SubagentToolCall.status`，限于前六项。按大类处理用 `result.status.base()`；不能确定细分时直接使用相应大类。
 
 ### 3.2 Harness 通信契约
 
@@ -192,7 +193,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 仅 `sandbox` 调用工厂的 `getRequiredPaths()` 取得已有路径与写权限、`getOwnedPaths()` 取得专属可写目录；POSIX 可执行文件的运行时只读依赖（如动态链接器、共享库、CA 证书与 DNS 配置）由 `Execution.buildCommand()` 在组装 `bwrap` 命令时内部自动挂载，不再通过 `HarnessFactory` 暴露，也不混入 `EnvConfig.paths`。`EnvConfigBuilder.build(*, extra_paths=(), owned_paths=(), extra_env=None)` 校验并分配产品专属目录、统一核验路径权限与归属冲突（禁止授权整个 `HOME_CACHE` 或 `HOME_CACHE/clits` 根目录，但允许 `extra_paths` 传入单个实例的 `socket_dir`），构造失败逆序回滚；`CliToolConfigBuilder.build(*, mode="host", env_vals=None, home_cache=None)` 独占创建工具 Socket 目录。`EnvConfig` 只管理生效环境、路径白名单、`workspace`／`owns_workspace` 与产品 `owned_paths`；`AgentConfig.close()` 先调用 `clits.close()` 以 `rmdir` 回收空 Socket 目录（非空保留重试），再调用 `env.close()` 逆序清理 `owned_paths` 和自有临时工作区。直接构建环境、工具配置或总配置的调用方负责关闭返回值。
 
-`Execution` 常驻但不另存配置副本；每条命令按 `cfg.env` 读取工作区、路径和动态环境并叠加本次覆盖。sandbox 仅原路径白名单，不隐式授权整个 HOME 或 cache，不可用时明确失败。`Agent` 无总超时、无预算门禁和默认重试；单命令可有正有限 timeout。取消置位并终止进程组，关闭等待在途操作结束。仅明确的有界收尾命令可用 `cleanup=True`，不能清除已有取消信号，新取消或关闭可打断收尾。实现按独立短锁维护取消代数，不在锁内启动、终止或等待进程。见[执行与隔离](guide/03-isolation.md)。
+`Execution` 常驻但不另存配置副本；每条命令按 `cfg.env` 读取工作区、路径和动态环境并叠加本次覆盖。`host` 与 `sandbox` 均从当前进程 `os.environ` 拷贝起步再叠加显式配置；`sandbox` 聚焦文件系统隔离，仅原路径白名单并自动只读挂载 `PATH` 中已存在的非禁目录，不隐式授权整个 HOME 或 cache，不可用时明确失败。`Agent` 无总超时、无预算门禁和默认重试；单命令可有正有限 timeout。取消置位并终止进程组，关闭等待在途操作结束。仅明确的有界收尾命令可用 `cleanup=True`，不能清除已有取消信号，新取消或关闭可打断收尾。实现按独立短锁维护取消代数，不在锁内启动、终止或等待进程。见[执行与隔离](guide/03-isolation.md)。
 
 ## 6. 产品边界
 
@@ -204,7 +205,7 @@ Native 按序发送文字、图片和 PDF；OpenCode 当前轮支持前置附件
 
 `import → run --format json --thinking --auto → export`。默认导入转换 `ask` 为 `allow`，保留明确拒绝并禁用 question，直接传入 `ask` 时校验拒绝。无产品导入或权限配置时默认拒绝。保持权限规则顺序及会话拒绝边界。运行临时文件仅在本轮 cache 内生成，退出清理。环境与工厂契约见[产品手册](guide/reference/05-harness-contracts.md)。
 
-NDJSON 是观测证据，不足以区分摘要与回答。核验 export 的会话、导入前缀、父子消息链接、观测 part 和真实完成态后再交付。末条必须为无错误普通 assistant 且 `finish=stop`。取消后可有界导出已完成前缀，取消不会因收尾成功变为成功。坏协议判失败，良构但不能无损表达的结构判不支持；运行失败优先。子会话仅凭可验证的产品证据索引，不保证实时可见。
+运行中确认含工具调用（`tool`）的消息，其已完成的 `text`、`reasoning` 与 `tool` NDJSON 事件按序实时交付（避免把不带 `summary` 标记的纯文本压缩摘要误交付为 `Answer`）；纯文本消息与收尾阶段仍经 `export` 核验会话、导入前缀、父子消息链接、观测 part 与真实完成态，并对已实时交付的 part 去重（不产生重复 `TurnContext`）。若 `export` 失败（非取消、非超时）、`readExport` 校验失败、流式事件与导出矛盾或协议损坏，则终态为 `FAILED_CONTEXT_VERIFY`（已交付记录保留）。末条必须为无错误普通 assistant 且 `finish=stop`。取消后可有界导出已完成前缀，取消不会因收尾成功变为成功。坏协议或校验失败优先按上述规则归类，良构但不能无损表达的结构判不支持；运行失败优先。子会话仅凭可验证的产品证据索引，不保证实时可见。
 
 `Compaction` 以完成的摘要及其父标记定位替换前缀；映射到公共 turn 边界，保留可恢复的尾部与可选自动续跑提示。摘要不计作普通回答，合成续跑不计作用户输入。投影先确定有效历史，再解析附件与技能；不重新生成旧摘要，不重发失效材料。连续压缩不得复活历史；不能映射消息分组、溢出重投、未知内部消息、已裁剪工具结果等明确拒绝。禁用产品 prune，不禁用自动压缩。
 

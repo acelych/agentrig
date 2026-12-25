@@ -362,6 +362,18 @@ class OpenCodeHarness(Harness):
             if model is not None and model.effort:
                 command.extend(["--variant", model.effort])
             malformed_event = False
+            live_emitted = {}
+            confirmed_messages = set()
+
+            def emitPart(key, part):
+                fragment = OpenCodeContext(
+                    {"info": {"id": hctx.session_id}}, None, None, hctx.workspace, message_turn_ids={},
+                )
+                fragment.observed_parts[key] = part
+                emit(fragment)
+                emitted_ids = fragment.message_turn_ids.get(key[0])
+                if emitted_ids:
+                    live_emitted[key] = emitted_ids[0]
 
             def receive(line):
                 nonlocal malformed_event
@@ -370,12 +382,21 @@ class OpenCodeHarness(Harness):
                     hctx.readEvent(line)
                 except (ValueError, TypeError):
                     malformed_event = True
+                    return
+                for key, part in hctx.observed_parts.items():
+                    if isinstance(part, dict) and part.get("type") == "tool":
+                        confirmed_messages.add(key[0])
+                for key, part in hctx.observed_parts.items():
+                    if key in live_emitted or key[0] not in confirmed_messages:
+                        continue
+                    emitPart(key, part)
 
             for part in current_files:
                 command.extend(["-f", part["path"]])
             stdin = hctx.message[-1]["text"] if current_files else hctx.message or ""
             run = execution.execute(command, stdin=stdin, env=env, on_stdout=receive)
             cancelled = run.status is Status.CANCELLED or execution.cancellationRequested()
+            verify_failed = malformed_event
             failed = malformed_event or hctx.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
             cleanup = {"cleanup": True} if cancelled else {}
             exported = execution.execute([program, "export", hctx.session_id], timeout=30, env=env, **cleanup)
@@ -383,17 +404,22 @@ class OpenCodeHarness(Harness):
             if exported.status is not Status.SUCCEEDED:
                 if cancelled and not failed:
                     return Status.CANCELLED
-                return Status.TIMEOUT if not failed and exported.status is Status.TIMEOUT else Status.FAILED
+                if not failed and exported.status is Status.TIMEOUT:
+                    return Status.TIMEOUT
+                if failed and not malformed_event and exported.status is Status.CANCELLED:
+                    return Status.FAILED
+                return Status.FAILED_CONTEXT_VERIFY
             try:
                 hctx.readExport(Json.loads(exported.stdout))
             except (ValueError, TypeError):
-                return Status.FAILED
+                return Status.FAILED_CONTEXT_VERIFY
 
             # The imported messages are reference evidence, outside the supplied span.
             prefix_size = len(hctx.message_turn_ids)
             messages = hctx.document["messages"][prefix_size:]
             hctx.document = {"info": hctx.document["info"], "messages": messages,
-                             "prefix": hctx.document["messages"][:prefix_size]}
+                             "prefix": hctx.document["messages"][:prefix_size],
+                             **({"emitted_parts": live_emitted} if live_emitted else {})}
             read_status = None
             for item in messages:
                 if not isinstance(item, dict) or not isinstance(info := item.get("info"), dict):
@@ -445,7 +471,8 @@ class OpenCodeHarness(Harness):
             try:
                 emit(hctx)
             except (ValueError, TypeError):
-                terminal = Status.FAILED
+                verify_failed = True
+                terminal = Status.FAILED_CONTEXT_VERIFY
             except EOFError:
                 terminal = Status.CANCELLED if cancelled else Status.FAILED
             except NotImplementedError as error:
@@ -454,6 +481,8 @@ class OpenCodeHarness(Harness):
                 elif not explicit_rejection:
                     terminal = error.args[0] if error.args and isinstance(error.args[0], Status) else Status.UNSUPPORTED
             recoverChildren(messages, cleanup)
+            if verify_failed and not explicit_overflow and not explicit_rejection:
+                return Status.FAILED_CONTEXT_VERIFY
             if failed:
                 return Status.FAILED
             if terminal is not None and terminal.base() in (Status.FAILED, Status.UNSUPPORTED):
@@ -648,7 +677,7 @@ class OpenCodeHarnessFactory(HarnessFactory):
         if model is not None and model.effort is not None and provider is not None and model.effort not in {
                 "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
             invalid.append("model.effort")
-        environment = dict(os.environ) if builder.env.mode() == "host" else {}
+        environment = dict(os.environ)
         environment.update(builder.env.env_vals())
         executable = cls.executable(environment)
         if executable is None: invalid.append("opencode executable")

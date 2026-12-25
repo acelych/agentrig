@@ -184,8 +184,9 @@ class NativeHarness(Harness):
                 payload["reasoning_effort"] = model.effort
             process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],
                                         stdin=json.dumps(payload, ensure_ascii=False))
-            if process.status is not Status.SUCCEEDED:
-                return process.status
+            if process.status != Status.SUCCEEDED:
+                detail = process.error or process.stderr.strip() or "transport worker failed"
+                return process.status(f"stage=transport; returncode={process.returncode}; {detail}")
             try:
                 if not isinstance(process.stdout, str):
                     raise ValueError("invalid worker response")
@@ -197,16 +198,19 @@ class NativeHarness(Harness):
                     if (not isinstance(response.get("error"), str) or not response["error"]
                             or http_status not in (400, 413, 415, 422)
                             or not isinstance(response.get("body"), str)):
-                        return Status.FAILED
+                        return Status.FAILED(
+                            f"stage=http; http_status={http_status}; {response.get('error') or 'request failed'}"
+                        )
                     body = Json.loads(response["body"])
                     error = body.get("error") if isinstance(body, dict) else None
                     if not isinstance(error, dict):
-                        return Status.FAILED
+                        return Status.FAILED(f"stage=http; http_status={http_status}; {response['error']}")
                     code, reason = error.get("code"), error.get("message")
+                    detail = f"stage=http; http_status={http_status}; code={code}; {reason or response['error']}"
                     if http_status in (400, 413) and model.api_format.isContextOverflow(code, reason):
-                        return Status.FAILED_CONTEXT_OVERFLOW
+                        return Status.FAILED_CONTEXT_OVERFLOW(detail)
                     if http_status not in (400, 415, 422):
-                        return Status.FAILED
+                        return Status.FAILED(detail)
                     rejected = {}
                     if code in ("unsupported_image", "image_not_supported"):
                         rejected["image_url"] = Status.UNSUPPORTED_IMAGE
@@ -224,8 +228,8 @@ class NativeHarness(Harness):
                             if message.get("role") == "user" and isinstance(content, list):
                                 for part in content:
                                     if part["type"] in rejected:
-                                        return rejected[part["type"]]
-                    return Status.FAILED
+                                        return rejected[part["type"]](detail)
+                    return Status.FAILED(detail)
                 body = response.get("body")
                 if isinstance(body, str):
                     body = Json.loads(body)
@@ -246,15 +250,15 @@ class NativeHarness(Harness):
                             comp_t = usage.get("completion_tokens")
                             if type(prompt_t) is int and prompt_t >= 0 and type(comp_t) is int and comp_t >= 0:
                                 hctx.token_usage = prompt_t + comp_t
-            except (ValueError, RuntimeError):
-                return Status.FAILED
+            except (ValueError, RuntimeError) as exc:
+                return Status.FAILED(f"stage=transport_parse; {type(exc).__name__}: {exc}")
             try:
                 reply = self.serializer.parseCompletion(body)
-            except ValueError:
+            except ValueError as exc:
                 message = self.serializer.partialAssistantMessage(body)
                 if message is not None:
                     emit(NativeContext([message]))
-                return Status.FAILED
+                return Status.FAILED(f"stage=parse_completion; {exc}")
             calls = reply["tool_calls"]
             assistant = {"role": "assistant", "content": reply["content"] or None}
             if reply["reasoning"] is not None:
@@ -290,13 +294,13 @@ class NativeHarness(Harness):
                         command = execution.execute(values["argv"], stdin=values["input"])
                         status, error = command.status, None
                         response = {"returncode": command.returncode, "stdout": command.stdout, "stderr": command.stderr}
-                        if status.base() is Status.CANCELLED:
+                        if status.base() == Status.CANCELLED:
                             error = "command cancelled"
-                        elif status.base() is Status.REJECTED:
+                        elif status.base() == Status.REJECTED:
                             error = "command rejected by execution policy"
-                        elif status.base() is Status.TIMEOUT:
+                        elif status.base() == Status.TIMEOUT:
                             fatal_status, error = status, "command timed out"
-                        elif status.base() is Status.FAILED and command.error is not None:
+                        elif status.base() == Status.FAILED and command.error is not None:
                             details = ["stage=tool_execution"]
                             if command.returncode is not None:
                                 details.append(f"returncode={command.returncode}")
@@ -304,7 +308,7 @@ class NativeHarness(Harness):
                             if reason:
                                 details.append(f"reason={reason}")
                             fatal_status, error = status, "command infrastructure failed (" + "; ".join(details) + ")"
-                if status is not Status.SUCCEEDED:
+                if status != Status.SUCCEEDED:
                     response.update(status=status.name.lower(), error=error)
                 message = {"role": "tool", "tool_call_id": call["id"],
                            "content": json.dumps(response, ensure_ascii=False)}
@@ -312,7 +316,7 @@ class NativeHarness(Harness):
                 emit(NativeContext([
                     {"role": "assistant", "content": None, "tool_calls": [wire_call]}, message,
                 ]))
-                if status.base() is Status.CANCELLED:
+                if status.base() == Status.CANCELLED:
                     return status
                 if fatal_status is not None:
-                    return fatal_status
+                    return fatal_status(error)

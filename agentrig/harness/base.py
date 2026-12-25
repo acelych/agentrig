@@ -178,10 +178,11 @@ class Harness(ABC):
                     if not isinstance(product, HarnessContext):
                         raise TypeError("serialize must return a HarnessContext")
                 except NotImplementedError as error:
+                    reason = " ".join(str(error).split())
                     if (len(error.args) == 1 and isinstance(error.args[0], Status)
-                            and error.args[0].base() is Status.UNSUPPORTED):
-                        return error.args[0]
-                    return Status.UNSUPPORTED
+                            and error.args[0].base() == Status.UNSUPPORTED):
+                        return error.args[0] if error.args[0].desc is not None else error.args[0]("stage=serialize; unsupported")
+                    return Status.UNSUPPORTED(f"stage=serialize; {reason}" if reason else "stage=serialize; unsupported")
                 active = True
                 try:
                     status = self.run(execution, product, emit)
@@ -203,14 +204,14 @@ class Harness(ABC):
                     pending_receipts.clear()
                     seen_calls.clear()
                 if not isinstance(status, Status) or status not in terminal:
-                    return Status.FAILED
-                if status is Status.SUCCEEDED and main_translation_failed:
-                    return Status.FAILED
+                    return Status.FAILED(f"stage=harness; invalid terminal status {status!r}")
+                if status == Status.SUCCEEDED and main_translation_failed:
+                    return Status.FAILED("stage=deserialize; main translation failed")
                 return status
             except KeyboardInterrupt:
                 return Status.CANCELLED_INTERRUPT
-            except Exception:
-                return Status.FAILED
+            except Exception as error:
+                return Status.FAILED(f"stage=harness; {type(error).__name__}: {error}")
         finally:
             if self.state is HarnessState.RUNNING:
                 self.state = HarnessState.READY

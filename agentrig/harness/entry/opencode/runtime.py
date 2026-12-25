@@ -62,22 +62,30 @@ class OpenCodeHarness(Harness):
                           and isinstance(item.get("info"), dict) and item["info"].get("role") == "assistant"]
             errors = [info["error"] for info in assistants if info.get("error") is not None]
             if errors:
+                first_error = errors[0]
+                if isinstance(first_error, dict):
+                    err_name = first_error.get("name") or "Error"
+                    err_data = first_error.get("data")
+                    err_msg = err_data.get("message") if isinstance(err_data, dict) else None
+                    err_desc = f"stage=final; {err_name}: {err_msg}" if err_msg else f"stage=final; {err_name}"
+                else:
+                    err_desc = f"stage=final; {first_error}"
                 if all(isinstance(error, dict) and error.get("name") == "MessageAbortedError" for error in errors):
-                    return Status.CANCELLED
+                    return Status.CANCELLED(err_desc)
                 if all(isContextOverflowError(error) for error in errors):
-                    return Status.FAILED_CONTEXT_OVERFLOW
+                    return Status.FAILED_CONTEXT_OVERFLOW(err_desc)
                 codes = []
                 for error in errors:
                     if not isinstance(error, dict) or error.get("name") != "APIError":
-                        return Status.FAILED
+                        return Status.FAILED(err_desc)
                     try:
                         codes.append(Json.loads(error["data"]["responseBody"])["error"]["code"])
                     except (KeyError, TypeError, ValueError):
-                        return Status.FAILED
+                        return Status.FAILED(err_desc)
                 for modality in modalities:
                     if all(code in (f"unsupported_{modality}", f"{modality}_not_supported") for code in codes):
-                        return unsupported[modality]
-                return Status.FAILED
+                        return unsupported[modality](f"{err_desc}; code={codes[0]}")
+                return Status.FAILED(f"{err_desc}; code={codes[0]}" if codes else err_desc)
             final = messages[-1].get("info") if messages and isinstance(messages[-1], dict) else None
             if not isinstance(final, dict):
                 return None
@@ -124,9 +132,9 @@ class OpenCodeHarness(Harness):
                             continue
                         attempted.add(child)
                         response = execution.execute([program, "export", child], timeout=30, env=env, **cleanup)
-                        if response.status.base() is Status.CANCELLED:
+                        if response.status.base() == Status.CANCELLED:
                             return
-                        if response.status is not Status.SUCCEEDED:
+                        if response.status != Status.SUCCEEDED:
                             continue
                         try:
                             document = Json.loads(response.stdout)
@@ -273,11 +281,12 @@ class OpenCodeHarness(Harness):
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay, ensure_ascii=False)
             probe = execution.execute([program, "--version"], timeout=10, env=env)
             match = (OpenCodeHarnessFactory.VERSION_PATTERN.fullmatch((probe.stdout or probe.stderr).strip())
-                     if probe.status is Status.SUCCEEDED else None)
+                     if probe.status == Status.SUCCEEDED else None)
             if probe.status in (Status.CANCELLED, Status.TIMEOUT):
                 return probe.status
             if match is None or tuple(map(int, match.groups())) < (1, 19, 4):
-                return Status.FAILED
+                detail = probe.error or probe.stderr.strip() or probe.stdout.strip() or "invalid version output"
+                return Status.FAILED(f"stage=probe; returncode={probe.returncode}; {detail}")
             catalog, catalog_checked = {}, False
 
             def ensureCatalog():
@@ -286,7 +295,7 @@ class OpenCodeHarness(Harness):
                     return None
                 catalog_checked = True
                 listing = execution.execute([program, "models", "--verbose"], timeout=30, env=env)
-                if listing.status is not Status.SUCCEEDED:
+                if listing.status != Status.SUCCEEDED:
                     return listing.status
                 try:
                     for provider, name, item in OpenCodeHarnessFactory.parseModelListing(listing.stdout):
@@ -319,7 +328,7 @@ class OpenCodeHarness(Harness):
             if expected_modalities:
                 if model is None:
                     config = execution.execute([program, "debug", "config"], timeout=30, env=env)
-                    if config.status is not Status.SUCCEEDED:
+                    if config.status != Status.SUCCEEDED:
                         return config.status
                     try:
                         effective = Json.loads(config.stdout)
@@ -352,9 +361,10 @@ class OpenCodeHarness(Harness):
             imported = execution.execute([program, "import", str(filename)], timeout=30, env=env)
             if imported.status in (Status.CANCELLED, Status.TIMEOUT):
                 return imported.status
-            if (imported.status is not Status.SUCCEEDED
+            if (imported.status != Status.SUCCEEDED
                     or imported.stdout.strip() != f"Imported session: {hctx.session_id}"):
-                return Status.FAILED
+                detail = imported.error or imported.stderr.strip() or imported.stdout.strip() or "unexpected import output"
+                return Status.FAILED(f"stage=import; returncode={imported.returncode}; {detail}")
             command = [program, "run", "--format", "json", "--thinking", "--auto", "--dir",
                        str(hctx.workspace), "--session", hctx.session_id]
             if "agent" in options or (options.get("promptMode") == "replace" and hctx.system is not None):
@@ -364,6 +374,7 @@ class OpenCodeHarness(Harness):
             if model is not None and model.effort:
                 command.extend(["--variant", model.effort])
             malformed_event = False
+            event_error_desc = None
             live_emitted = {}
             confirmed_messages = set()
 
@@ -378,12 +389,14 @@ class OpenCodeHarness(Harness):
                     live_emitted[key] = emitted_ids[0]
 
             def receive(line):
-                nonlocal malformed_event
+                nonlocal malformed_event, event_error_desc
                 if not line.strip(): return
                 try:
                     hctx.readEvent(line)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError) as exc:
                     malformed_event = True
+                    if event_error_desc is None:
+                        event_error_desc = f"stage=event; {type(exc).__name__}: {exc}"
                     return
                 for key, part in hctx.observed_parts.items():
                     if isinstance(part, dict) and part.get("type") == "tool":
@@ -397,24 +410,32 @@ class OpenCodeHarness(Harness):
                 command.extend(["-f", part["path"]])
             stdin = hctx.message[-1]["text"] if current_files else hctx.message or ""
             run = execution.execute(command, stdin=stdin, env=env, on_stdout=receive)
-            cancelled = run.status is Status.CANCELLED or execution.cancellationRequested()
+            cancelled = run.status == Status.CANCELLED or execution.cancellationRequested()
             verify_failed = malformed_event
+            verify_error_desc = event_error_desc
             failed = malformed_event or hctx.event_error or run.status not in (Status.SUCCEEDED, Status.CANCELLED)
+            run_error_desc = (
+                event_error_desc
+                or ("stage=event; event error reported" if hctx.event_error else None)
+                or (f"stage=run; returncode={run.returncode}; {run.error or run.stderr.strip() or 'opencode run failed'}"
+                    if run.status not in (Status.SUCCEEDED, Status.CANCELLED) else None)
+            )
             cleanup = {"cleanup": True} if cancelled else {}
             exported = execution.execute([program, "export", hctx.session_id], timeout=30, env=env, **cleanup)
-            cancelled = cancelled or exported.status is Status.CANCELLED or execution.cancellationRequested()
-            if exported.status is not Status.SUCCEEDED:
+            cancelled = cancelled or exported.status == Status.CANCELLED or execution.cancellationRequested()
+            if exported.status != Status.SUCCEEDED:
                 if cancelled and not failed:
                     return Status.CANCELLED
-                if not failed and exported.status is Status.TIMEOUT:
+                if not failed and exported.status == Status.TIMEOUT:
                     return Status.TIMEOUT
-                if failed and not malformed_event and exported.status is Status.CANCELLED:
-                    return Status.FAILED
-                return Status.FAILED_CONTEXT_VERIFY
+                if failed and not malformed_event and exported.status == Status.CANCELLED:
+                    return Status.FAILED(run_error_desc) if run_error_desc else Status.FAILED
+                detail = exported.error or exported.stderr.strip() or "opencode export failed"
+                return Status.FAILED_CONTEXT_VERIFY(f"stage=export; returncode={exported.returncode}; {detail}")
             try:
                 hctx.readExport(Json.loads(exported.stdout))
-            except (ValueError, TypeError):
-                return Status.FAILED_CONTEXT_VERIFY
+            except (ValueError, TypeError) as exc:
+                return Status.FAILED_CONTEXT_VERIFY(f"stage=read_export; {type(exc).__name__}: {exc}")
 
             # The imported messages are reference evidence, outside the supplied span.
             prefix_size = len(hctx.message_turn_ids)
@@ -462,36 +483,43 @@ class OpenCodeHarness(Harness):
                             elif not allowed:
                                 read_status = unsupported[modality]
             terminal = finalStatus(messages, expected_modalities)
-            explicit_overflow = terminal is Status.FAILED_CONTEXT_OVERFLOW
-            explicit_rejection = terminal is not None and terminal.base() is Status.UNSUPPORTED
+            explicit_overflow = terminal == Status.FAILED_CONTEXT_OVERFLOW
+            explicit_rejection = terminal is not None and terminal.base() == Status.UNSUPPORTED
             failed = (malformed_event
                       or (failed and not explicit_rejection and not explicit_overflow)
-                      or terminal is Status.FAILED
-                      or (terminal is Status.CANCELLED and not cancelled))
-            if terminal is Status.SUCCEEDED and read_status is not None:
+                      or terminal == Status.FAILED
+                      or (terminal == Status.CANCELLED and not cancelled))
+            if terminal == Status.SUCCEEDED and read_status is not None:
                 terminal = read_status
             try:
                 emit(hctx)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError) as exc:
                 verify_failed = True
-                terminal = Status.FAILED_CONTEXT_VERIFY
-            except EOFError:
-                terminal = Status.CANCELLED if cancelled else Status.FAILED
+                verify_error_desc = f"stage=deserialize; {type(exc).__name__}: {exc}"
+                terminal = Status.FAILED_CONTEXT_VERIFY(verify_error_desc)
+            except EOFError as exc:
+                terminal = Status.CANCELLED if cancelled else Status.FAILED(f"stage=deserialize; EOFError: {exc}")
             except NotImplementedError as error:
                 if cancelled:
                     terminal = Status.CANCELLED
                 elif not explicit_rejection:
-                    terminal = error.args[0] if error.args and isinstance(error.args[0], Status) else Status.UNSUPPORTED
+                    reason = " ".join(str(error).split())
+                    base = error.args[0] if error.args and isinstance(error.args[0], Status) else Status.UNSUPPORTED
+                    terminal = base if base.desc is not None else base(
+                        f"stage=deserialize; {reason}" if reason else "stage=deserialize; unsupported"
+                    )
             recoverChildren(messages, cleanup)
             if verify_failed and not explicit_overflow and not explicit_rejection:
-                return Status.FAILED_CONTEXT_VERIFY
+                return Status.FAILED_CONTEXT_VERIFY(verify_error_desc or "stage=verify; context verification failed")
             if failed:
-                return Status.FAILED
+                if terminal is not None and terminal.desc is not None and terminal == Status.FAILED:
+                    return terminal
+                return Status.FAILED(run_error_desc) if run_error_desc else Status.FAILED
             if terminal is not None and terminal.base() in (Status.FAILED, Status.UNSUPPORTED):
                 return terminal
             if cancelled or execution.cancellationRequested():
                 return Status.CANCELLED
-            return terminal if terminal is not None else Status.FAILED
+            return terminal if terminal is not None else Status.FAILED("stage=final; session did not reach a stop finish")
         finally:
             if run_dir is not None:
                 shutil.rmtree(run_dir)

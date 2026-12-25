@@ -139,23 +139,23 @@ class CodexHarness(Harness):
                 self._cleanup(run_holder[0])
             raise
         if run_holder and not all(self._cleanup(path) for path in reversed(run_holder)):
-            return Status.FAILED
+            return Status.FAILED("stage=cleanup; failed to remove Codex run directory")
         return status
 
     def _run(self, execution, hctx: CodexContext, emit, run_holder) -> Status:
         environment = dict(self.cfg.env.getEnv())
         executable = CodexHarnessFactory.executable(environment)
         if executable is None:
-            return Status.FAILED
+            return Status.FAILED("stage=prepare; codex executable not found")
         root = self._runRoot()
         if root is None:
-            return Status.FAILED
+            return Status.FAILED("stage=prepare; Codex run root is unavailable")
         run_dir = None
         try:
             run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root))
             run_holder.append(run_dir)
             if run_dir.is_symlink() or not run_dir.is_dir():
-                return Status.FAILED
+                return Status.FAILED("stage=prepare; Codex run directory is invalid")
             header_env, sandbox_mode = self._config(hctx, run_dir)
             if hctx.system is not None:
                 instruction_file = run_dir / "model-instructions.md"
@@ -192,7 +192,7 @@ class CodexHarness(Harness):
             command.append("-")
             run = execution.execute(command, stdin=hctx.prompt, env=env,
                                     on_stdout=lambda line: self._record(hctx, line, emit))
-            if run.status is Status.CANCELLED or execution.cancellationRequested():
+            if run.status == Status.CANCELLED or execution.cancellationRequested():
                 return Status.CANCELLED
 
             api_format = self.cfg.provider.model.api_format
@@ -205,24 +205,34 @@ class CodexHarness(Harness):
                 return api_format.isContextOverflow(message=payload)
 
             error_events = [event for event in hctx.events if event.get("type") in {"error", "turn.failed"}]
-            if run.status is not Status.SUCCEEDED:
-                if (run.status is Status.FAILED and error_events
+            error_summary = "; ".join(
+                str(event.get("message") or event.get("type")) for event in error_events[:3]
+            )
+            if run.status != Status.SUCCEEDED:
+                if (run.status == Status.FAILED and error_events
                         and any(isContextOverflow(event.get("message")) for event in error_events)):
-                    return Status.FAILED_CONTEXT_OVERFLOW
-                return run.status
+                    return Status.FAILED_CONTEXT_OVERFLOW(f"stage=exec; {error_summary}")
+                detail = run.error or run.stderr.strip() or error_summary or "codex exec failed"
+                return run.status(f"stage=exec; returncode={run.returncode}; {detail}")
             if error_events:
                 if any(isContextOverflow(event.get("message")) for event in error_events):
-                    return Status.FAILED_CONTEXT_OVERFLOW
-                return Status.FAILED
+                    return Status.FAILED_CONTEXT_OVERFLOW(f"stage=exec; {error_summary}")
+                return Status.FAILED(f"stage=exec; {error_summary}")
             completed = [event for event in hctx.events if event.get("type") == "turn.completed"]
             answers = [event for event in hctx.events if event.get("type") == "agent_message"]
             if len(completed) != 1 or not answers:
-                return Status.FAILED
+                return Status.FAILED(
+                    f"stage=exec; expected 1 turn.completed and >=1 agent_message, "
+                    f"got completed={len(completed)}, answers={len(answers)}"
+                )
             return Status.SUCCEEDED
         except NotImplementedError as error:
-            return error.args[0] if error.args and isinstance(error.args[0], Status) else Status.UNSUPPORTED
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            return Status.FAILED
+            if error.args and isinstance(error.args[0], Status):
+                return error.args[0] if error.args[0].desc is not None else error.args[0]("stage=exec; unsupported")
+            reason = " ".join(str(error).split())
+            return Status.UNSUPPORTED(f"stage=exec; {reason}" if reason else "stage=exec; unsupported")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+            return Status.FAILED(f"stage=exec; {type(error).__name__}: {error}")
 
     def _cleanup(self, run_dir):
         try:

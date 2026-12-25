@@ -351,3 +351,20 @@ def test_host_validation_reports_version_probe_timeout(monkeypatch):
     monkeypatch.setattr("agentrig.harness.entry.opencode.runtime.subprocess.run", raise_timeout)
     with pytest.raises(ValueError, match="probe timed out after 10 seconds"):
         OpenCodeHarnessFactory.canCfgBuilderWorks(AgentConfigBuilder().harness.name("opencode"))
+
+
+@pytest.mark.unit
+def test_opencode_rejects_auto_prune_true(monkeypatch):
+    monkeypatch.setattr(
+        OpenCodeHarnessFactory, "executable",
+        staticmethod(lambda env: Path("/opt/opencode")),
+    )
+    monkeypatch.setattr(
+        "agentrig.harness.entry.opencode.runtime.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="1.19.4", stderr=""),
+    )
+    builder = AgentConfigBuilder().harness.name("opencode")
+    assert builder.harness.auto_prune() is False
+    builder.harness.auto_prune(True)
+    with pytest.raises(ValueError, match="harness.auto_prune"):
+        OpenCodeHarnessFactory.canCfgBuilderWorks(builder)

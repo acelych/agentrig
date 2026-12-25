@@ -283,7 +283,6 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch,
         "provider_config": _global_provider_document(),
         "default_harness": "opencode",
         "default_model": _sample_model().toJson(),
-        "default_options": saved_options,
     }), encoding="utf-8")
 
     loaded = AgentConfigBuilder.default()
@@ -291,6 +290,7 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch,
     assert loaded.env.workspace() is None
     assert loaded.env.mode() == "host"
     assert loaded.harness.name() == "opencode"
+    assert loaded.harness.auto_prune() is False
     assert loaded.harness.options() == {"npmOffline": True, "permissions": {"bash": "allow", "question": "deny"}}
     assert loaded.provider.model() == _sample_model()
     assert loaded.provider.provider() == _sample_provider()
@@ -300,6 +300,7 @@ def test_default_and_get_provider_list_read_global_config(tmp_path, monkeypatch,
     assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
     persisted = Json.readFile(config_file)
     assert persisted["provider_config"] == [_sample_provider().toJson()]
+    assert "default_options" not in persisted
     assert AgentConfigBuilder.readHomeConfig().provider.provider() == _sample_provider()
 
     blueprint = tmp_path / "saved-copy.json"
@@ -344,7 +345,7 @@ def test_config_script_reads_root_with_shared_default_parser(tmp_path, monkeypat
     assert error is None and builder is not None
     assert providers == {vendor.name: vendor, other.name: other}
     assert manager.apply_patch(builder, providers, {
-        "default_options": {"agent": "build"}, "provider_config": {other.name: None},
+        "provider_config": {other.name: None},
     }) is not None
     persisted = Json.readFile(config)
     assert persisted["provider_config"] == _global_provider_document()

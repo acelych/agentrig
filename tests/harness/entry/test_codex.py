@@ -222,6 +222,11 @@ def test_factory_options_and_abstract_flags(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="allow_subagents"):
         CodexHarnessFactory.canCfgBuilderWorks(subagent_rejected)
 
+    prune_rejected = AgentConfigBuilder().harness.name("codex").provider.provider(spec).provider.model(model)
+    prune_rejected.harness.auto_prune(True)
+    with pytest.raises(ValueError, match="auto_prune"):
+        CodexHarnessFactory.canCfgBuilderWorks(prune_rejected)
+
     projected_builder = AgentConfigBuilder().harness.name("codex").provider.provider(spec).provider.model(model)
     projected_builder.harness.allow_commands(True).harness.allow_web(True).harness.auto_compact(False)
     with projected_builder.build() as cfg:

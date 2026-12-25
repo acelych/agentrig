@@ -20,7 +20,7 @@ def test_factory_accepts_selected_provider_and_abstract_flags():
     NativeHarnessFactory.canCfgBuilderWorks(builder)
     assert NativeHarnessFactory.getProvidedModelList() == ()
 
-    for field_name in ("auto_compact", "allow_web", "allow_subagents"):
+    for field_name in ("auto_compact", "auto_prune", "allow_web", "allow_subagents"):
         rejected = AgentConfigBuilder()
         rejected.provider.provider(ProviderSpec("example", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret"))
         rejected.provider.model(ModelSpec("example", ApiFormat.OPENAI_COMPATIBLE, "model"))

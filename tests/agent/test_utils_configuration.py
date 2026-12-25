@@ -374,15 +374,19 @@ def test_default_global_document_and_provider_list(factory, tmp_path, monkeypatc
     assert loaded.provider.model() == product_model
     assert loaded.provider.provider() is None
 
-    document.update(default_options={"policy": {"first": False}}, default_model=saved_model.toJson())
+    document.update(default_auto_compact=False, default_model=saved_model.toJson())
     path.write_text(json.dumps(document))
     loaded = AgentConfigBuilder.default()
-    assert loaded.harness.options() == {"product": True, "policy": {"first": False}}
+    assert loaded.harness.options() == {"product": True, "policy": {"first": True, "second": True}}
+    assert loaded.harness.auto_compact() is False
     assert loaded.provider.model() == saved_model
     assert loaded.provider.provider() == saved_provider
-    loaded.harness.options({})
-    assert loaded.harness.options() == {"product": True, "policy": {"first": False}}
     assert AgentConfigBuilder.getProviderList() == [saved_provider]
+
+    document["default_options"] = {"policy": {"first": False}}
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError):
+        AgentConfigBuilder.readHomeConfig()
 
 
 @pytest.mark.integration
@@ -1053,7 +1057,7 @@ def test_provider_model_discovery_forwards_custom_headers(monkeypatch):
 @pytest.mark.unit
 def test_harness_abstract_fields_preserve_on_switch_and_persist_compat(tmp_path):
     builder = AgentConfigBuilder()
-    for field_name in ("auto_compact", "allow_commands", "allow_web", "allow_subagents"):
+    for field_name in ("auto_compact", "auto_prune", "allow_commands", "allow_web", "allow_subagents"):
         accessor = getattr(builder.harness, field_name)
         assert accessor() is None
         with pytest.raises(ValueError, match=field_name):
@@ -1068,12 +1072,13 @@ def test_harness_abstract_fields_preserve_on_switch_and_persist_compat(tmp_path)
         assert accessor() is None
 
     builder.harness.name("codex").harness.options({"sandbox": "danger-full-access"})
-    builder.harness.auto_compact(False).harness.allow_commands(True).harness.allow_web(False).harness.allow_subagents(False)
+    builder.harness.auto_compact(False).harness.auto_prune(False).harness.allow_commands(True).harness.allow_web(False).harness.allow_subagents(False)
 
-    # Switching harness clears product options but preserves all four abstract fields.
+    # Switching harness clears product options but preserves all five abstract fields.
     builder.harness.name("native")
     assert builder.harness.options() == {}
     assert builder.harness.auto_compact() is False
+    assert builder.harness.auto_prune() is False
     assert builder.harness.allow_commands() is True
     assert builder.harness.allow_web() is False
     assert builder.harness.allow_subagents() is False
@@ -1081,6 +1086,7 @@ def test_harness_abstract_fields_preserve_on_switch_and_persist_compat(tmp_path)
     # Copy preserves abstract fields.
     cloned = AgentConfigBuilder(builder)
     assert cloned.harness.auto_compact() is False
+    assert cloned.harness.auto_prune() is False
     assert cloned.harness.allow_commands() is True
     assert cloned.harness.allow_web() is False
     assert cloned.harness.allow_subagents() is False
@@ -1093,14 +1099,27 @@ def test_harness_abstract_fields_preserve_on_switch_and_persist_compat(tmp_path)
         "name": "native",
         "options": {},
         "auto_compact": False,
+        "auto_prune": False,
         "allow_commands": True,
         "allow_subagents": False,
     }
     restored = AgentConfigBuilder.load(saved)
     assert restored.harness.auto_compact() is False
+    assert restored.harness.auto_prune() is False
     assert restored.harness.allow_commands() is True
     assert restored.harness.allow_web() is None
     assert restored.harness.allow_subagents() is False
+
+    # Home config persists default_auto_prune and restores it.
+    prev_home = EnvConfigBuilder.home()
+    try:
+        EnvConfigBuilder.home(tmp_path / "home")
+        builder.writeHomeConfig(providers=())
+        home_doc = json.loads((EnvConfigBuilder.home() / "config.json").read_text(encoding="utf-8"))
+        assert home_doc["default_auto_prune"] is False
+        assert AgentConfigBuilder.readHomeConfig().harness.auto_prune() is False
+    finally:
+        EnvConfigBuilder.home(prev_home)
 
     # Legacy file with only name and options loads with None defaults.
     legacy = tmp_path / "legacy.json"
@@ -1108,6 +1127,7 @@ def test_harness_abstract_fields_preserve_on_switch_and_persist_compat(tmp_path)
     legacy.write_text(json.dumps(doc), encoding="utf-8")
     loaded_legacy = AgentConfigBuilder.load(legacy)
     assert loaded_legacy.harness.auto_compact() is None
+    assert loaded_legacy.harness.auto_prune() is None
     assert loaded_legacy.harness.allow_commands() is None
     assert loaded_legacy.harness.allow_web() is None
     assert loaded_legacy.harness.allow_subagents() is None

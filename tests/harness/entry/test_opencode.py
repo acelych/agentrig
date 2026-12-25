@@ -349,6 +349,35 @@ def test_grep_tool_uses_the_standard_context_type(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("name,tool_input,metadata,output,expected", [
+    ("read", {"filePath": "a.txt"}, {"truncated": False, "preview": "body", "loaded": [], "display": "a.txt"}, "body", ReadToolCall),
+    ("edit", {"filePath": "a.txt", "oldString": "old", "newString": "new"},
+     {"diff": "@@ -1,1 +1,1 @@\n-old\n+new", "filediff": {"file": "a.txt"}, "truncated": False},
+     "Edit applied successfully.", EditToolCall),
+    ("glob", {"pattern": "*.py"}, {"count": 2, "truncated": False}, "a.py\nb.py", GlobToolCall),
+    ("bash", {"command": "pwd", "description": "Print working directory"}, {"output": "/tmp\n", "exit": 0, "truncated": False}, "/tmp\n", BashToolCall),
+])
+def test_opencode_1_19_4_ui_metadata_uses_standard_types(tmp_path, name, tool_input, metadata, output, expected):
+    state = {"status": "completed", "input": tool_input, "output": output, "title": name, "metadata": metadata, "time": {"start": 1, "end": 2}}
+    serializer, turn = toolFromExport(tmp_path, name, state)
+    assert isinstance(turn, expected)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name,tool_input,metadata,output", [
+    ("read", {"filePath": "a.txt"}, {"truncated": False, "loaded": ["AGENTS.md"]}, "body"),
+    ("edit", {"filePath": "a.txt", "oldString": "old", "newString": "new"},
+     {"diff": "@@ -1,1 +1,1 @@\n-old\n+new", "truncated": True}, "Edit applied successfully."),
+    ("bash", {"command": "pwd"}, {"output": "partial", "exit": 0, "truncated": True, "outputPath": "/tmp/spill.log"}, "partial"),
+])
+def test_opencode_lossy_metadata_flags_remain_custom(tmp_path, name, tool_input, metadata, output):
+    state = {"status": "completed", "input": tool_input, "output": output, "title": name, "metadata": metadata, "time": {"start": 1, "end": 2}}
+    serializer, turn = toolFromExport(tmp_path, name, state)
+    assert isinstance(turn, CustomToolCall)
+    assert replayedPart(serializer, tmp_path, turn)["state"] == state
+
+
+@pytest.mark.unit
 def test_bash_tool_uses_the_standard_context_type(tmp_path):
     state = {"status": "completed", "input": {"command": "pwd", "workdir": "/tmp"},
              "output": "/tmp\n", "title": "pwd",
@@ -388,7 +417,7 @@ def test_unrepresentable_tool_semantics_remain_custom(tmp_path, change):
     }
     part = {"id": "part", "type": "tool", "tool": "write", "callID": "call", "state": state}
     if change == "metadata":
-        state["metadata"]["semanticExtension"] = {"meaning": True}
+        state["metadata"]["truncated"] = True
     elif change == "state":
         state["semanticResult"] = "value"
     elif change == "request":
@@ -589,7 +618,7 @@ def test_only_terminal_tool_state_is_emitted(tmp_path, status):
     state = {
         "status": status,
         "input": {"filePath": "a"},
-        "metadata": {"semanticExtension": True},
+        "metadata": {"loaded": ["AGENTS.md"]},
     }
     if status == "error":
         state["error"] = "denied"
@@ -968,12 +997,30 @@ def test_import_run_export_and_local_provider_overlay(tmp_path, status, error_ev
     assert "--thinking" in run
     assert "timeout" not in args
     assert all(call[0][0] == "/opt/opencode" for call in execution.calls)
-    provider = Json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["provider"]["vendor"]
+    overlay = Json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])
+    provider = overlay["provider"]["vendor"]
     assert provider["npm"] == "@ai-sdk/openai-compatible" and provider["options"]["apiKey"] == "secret"
     assert provider["models"]["model"]["variants"] == {"high": {"reasoningEffort": "high"}}
     assert provider["models"]["model"]["limit"] == {"context": 8192, "output": 512}
-    assert Json.loads(args["env"]["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "deny", "question": "deny"}
+    assert overlay["permission"] == {"*": "deny", "question": "deny"}
+    assert overlay["compaction"] == {"prune": False}
     assert not list(tmp_path.glob("opencode-*-*"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("auto_compact,expected_compaction", [
+    (None, {"prune": False}),
+    (True, {"prune": False, "auto": True}),
+    (False, {"prune": False, "auto": False}),
+])
+def test_opencode_overlay_disables_prune_with_auto_compact(tmp_path, auto_compact, expected_compaction):
+    config = agentConfig(tmp_path)
+    config.harness.auto_compact = auto_compact
+    harness = OpenCodeHarnessFactory.getHarness(config)
+    execution = ScriptedExecution(Status.SUCCEEDED, False)
+    assert runScript(harness, AgentContext(turns=[Prompt("hi")]), execution, AgentResult()) is Status.SUCCEEDED
+    overlay = Json.loads(execution.calls[-2][1]["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert overlay["compaction"] == expected_compaction
 
 
 @pytest.mark.integration

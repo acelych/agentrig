@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from fcntl import LOCK_EX, flock
+from importlib import metadata
 import inspect
 import json
 import os
@@ -281,6 +282,12 @@ class ProviderConfigBuilder:
                 token for token in token_re.findall(match.group(1)) if token and token != probe_value
             ))
 
+        try:
+            package_version = metadata.distribution("agentrig").metadata.get("Version") or "dev"
+        except metadata.PackageNotFoundError:
+            package_version = "dev"
+        user_agent = f"agentrig/{package_version}"
+
         def probeModelEfforts(model_name):
             gateway = spec.gateway.rstrip("/")
             if spec.api_format is ApiFormat.OPENAI:
@@ -295,7 +302,7 @@ class ProviderConfigBuilder:
                 url, data=json.dumps(payload).encode("utf-8"),
                 headers={
                     "Accept": "application/json",
-                    "User-Agent": "agentrig/0.3.0",
+                    "User-Agent": user_agent,
                     **spec.headers,
                     "Authorization": "Bearer " + spec.api_key,
                     "Content-Type": "application/json",
@@ -319,7 +326,7 @@ class ProviderConfigBuilder:
         def fetchModelsDev():
             request = Request(
                 "https://models.dev/api.json",
-                headers={"Accept": "application/json", "User-Agent": "agentrig/0.3.0"},
+                headers={"Accept": "application/json", "User-Agent": user_agent},
             )
             try:
                 with urlopen(request, timeout=10) as response:
@@ -398,7 +405,7 @@ class ProviderConfigBuilder:
             spec.gateway.rstrip("/") + "/models",
             headers={
                 "Accept": "application/json",
-                "User-Agent": "agentrig/0.3.0",
+                "User-Agent": user_agent,
                 **spec.headers,
                 "Authorization": "Bearer " + spec.api_key,
             },

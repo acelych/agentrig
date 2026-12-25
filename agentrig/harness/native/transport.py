@@ -1,5 +1,6 @@
 """Isolated standard-library adapter for one Native HTTP request."""
 
+from importlib import metadata
 import json
 import math
 import sys
@@ -52,9 +53,13 @@ if __name__ == "__main__":
             body.update({"tools": tools, "tool_choice": "auto"})
         if reasoningEffort is not None:
             body["reasoning_effort"] = reasoningEffort
+        try:
+            package_version = metadata.distribution("agentrig").metadata.get("Version") or "dev"
+        except metadata.PackageNotFoundError:
+            package_version = "dev"
         headers = {
             "Accept": "application/json",
-            "User-Agent": "agentrig/0.3.0",
+            "User-Agent": f"agentrig/{package_version}",
             **extraHeaders,
             "Content-Type": "application/json",
         }

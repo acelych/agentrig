@@ -1,6 +1,6 @@
 # 05. 接入新的 Harness 产品
 
-> 完整基类签名与内置产品细节见手册：[05. Harness 扩展契约与内置产品](reference/05-harness-contracts.md)。
+> 完整基类签名与内置产品细节见手册：[05. Harness 扩展契约与内置产品](reference/05-harness-contracts.md)；适配必做清单与历史踩坑档案见：[06. Harness 适配清单与踩坑档案](reference/06-harness-adaptation.md)。
 
 假设团队已有一个命令行助手 `acme`。它从标准输入接收 JSON 消息列表，输出回答，最后单独写一行 `ACME_DONE`。某次排查时，进程退出码是 0，终端却只留下半句“这三条失败都来自……”。该把这半句话写进对话吗？
 

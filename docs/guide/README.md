@@ -8,7 +8,7 @@ AgentRig 是一个只依赖 Python 标准库的 Agent 执行库，要求 Python 
 | --- | --- | --- |
 | **给 CI 接一名审查员** | [选后端和权限](01-configuration.md) → [收取结构化发现](06-clitool.md) → [隔离工作区](03-isolation.md) | 故意报错一行。错误有没有返回给 Agent？错误记录有没有混入业务队列？ |
 | **做一个能停、能回看的进度面板** | [观察一轮执行](02-execution.md) → [保存与恢复](04-context.md) | 任务结束后再打开第二个面板，能否读到第一条记录？下一轮会污染旧面板吗？ |
-| **把团队的 CLI 接成新后端** | [判定一次执行的结果](02-execution.md) → [接入 Harness](05-extending-harness.md) | CLI 只输出半句却以 0 退出时，应用能否发现失败？ |
+| **把团队的 CLI 接成新后端** | [判定一次执行的结果](02-execution.md) → [接入 Harness](05-extending-harness.md) → [适配清单与踩坑档案](reference/06-harness-adaptation.md) | CLI 只输出半句却以 0 退出时，应用能否发现失败？ |
 
 第一次使用，先读下面的短例子。已经在做工程集成，可以直接跳到对应章节。每章末尾都有进一步验证的方法和对应手册。
 

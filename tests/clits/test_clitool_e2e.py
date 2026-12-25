@@ -135,7 +135,7 @@ def test_native_tools_recover_from_rejection_and_isolate_run_results(tmp_path, c
             api_format = ApiFormat.OPENAI_COMPATIBLE
             provider = ProviderSpec("local", api_format, f"http://127.0.0.1:{server.server_port}/v1", "test-key")
             builder = AgentConfigBuilder().env.workspace(tmp_path).harness.name("native")
-            builder.harness.options({"allowedTools": ["run_command"], "requestTimeout": 5})
+            builder.harness.options({"allowedTools": ["run_command"]})
             builder.provider.provider(provider).provider.model(ModelSpec("local", api_format, "booking-model"))
             builder.clits.add(ReserveSlot).clits.add(RecordBooking)
 

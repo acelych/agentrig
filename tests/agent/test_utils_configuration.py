@@ -449,7 +449,7 @@ def test_factory_class_and_native_default():
     assert builder.harness.name(harness.OpenCodeHarnessFactory).harness.name() == "opencode"
     assert builder.harness.default("native") is builder
     assert builder.harness.name() == "native"
-    assert builder.harness.options() == {"requestTimeout": 60, "allowedTools": []}
+    assert builder.harness.options() == {"allowedTools": []}
     assert builder.provider.model() is None and builder.provider.provider() is None
 
     class Unexported(harness.NativeHarnessFactory):

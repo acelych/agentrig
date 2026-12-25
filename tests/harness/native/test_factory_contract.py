@@ -57,10 +57,10 @@ def test_factory_reports_fields_without_provider_values():
 
 def test_factory_default_sets_exact_options_without_inventing_provider_or_model():
     builder = AgentConfigBuilder()
-    builder.harness.options({"allowedTools": ["run_command"], "requestTimeout": 1})
+    builder.harness.options({"allowedTools": ["run_command"]})
 
     NativeHarnessFactory.setCfgBuilderOptions(builder, default=True)
-    assert builder.harness.options() == {"requestTimeout": 60, "allowedTools": []}
+    assert builder.harness.options() == {"allowedTools": []}
     assert builder.provider.provider() is None
     assert builder.provider.model() is None
     with pytest.raises(ValueError, match="provider_config"):

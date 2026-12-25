@@ -117,7 +117,7 @@ snapshot = agent.cfg.env.getEnv()
 ### 用法
 
 ```python
-timeout = agent.cfg.harness.options.get("requestTimeout", 60)
+allowed_tools = agent.cfg.harness.options.get("allowedTools", ())
 ```
 
 ### 职责归属

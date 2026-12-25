@@ -109,13 +109,13 @@
 **入口**：`from agentrig.harness import NativeHarnessFactory`（定义于 `agentrig/harness/native/runtime.py`）
 
 - **`name`**：`"native"`。
-- **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择无需补项。`default=True` 时将 `harness.options` 设为 `{"requestTimeout": 60, "allowedTools": []}`，保留已有供应商和模型。
+- **`setCfgBuilderOptions(cfg_builder, default=False)`**：普通选择无需补项。`default=True` 时将 `harness.options` 设为 `{"allowedTools": []}`，保留已有供应商和模型。
 - **`canCfgBuilderWorks(builder)`**
   - 要求已选定 `model` 且所属 `provider` 存在；
   - `provider.api_format` 与 `model.api_format` 必须均为 `ApiFormat.OPENAI_COMPATIBLE`；
   - 若设置了 `model.effort`，要求非纯空白字符串（运行时将透传为请求体里的 `reasoning_effort` 字段）；
   - 校验当前 `sys.executable` 可执行且 `transport.py` 可读；
-  - `harness.options` 只允许两个键：`requestTimeout`（有限正数，默认 `60` 秒，作用于单次 HTTP 请求）和 `allowedTools`（字符串列表，默认 `[]`，只接受 `NativeHarness.KNOWN_TOOLS` 中的成员）。
+  - `harness.options` 只允许 `allowedTools`（字符串列表，默认 `[]`，只接受 `NativeHarness.KNOWN_TOOLS` 中的成员），不设强制请求超时。
 - **`getProvidedModelList()`**：返回 `()`。
 - **`getRequiredPaths(env_vals, home_cache)`**：声明 `sys.executable`（及其解软链真实路径）、当前 Python 标准库、库目录及 `transport.py` 的只读路径；不请求任何可写或 `owned` 目录。POSIX 动态链接库与系统配置由 `Execution.buildCommand()` 自动挂载。
 - **`getHarness(config)`**：返回 `NativeHarness(config, NativeSerializer())`。
@@ -130,7 +130,7 @@
   - `DEFINITIONS`：`run_command` 的 function schema 定义。
   - `definitions(allowed) -> list[dict]`（类方法）：按白名单返回暴露给模型的工具 schema 列表。
 - **`run(execution, hctx, emit)`**
-  1. 通过独立子进程 `agentrig/harness/native/transport.py` 经 `execution.execute(...)` 发起单次 HTTP 请求，既受 `requestTimeout` 控制，也能随时响应 `Execution.cancel()`；
+  1. 通过独立子进程 `agentrig/harness/native/transport.py` 经 `execution.execute(...)` 发起单次 HTTP 请求，不设强制请求超时，取消由 `Execution.cancel()` / `agent.cancel()` 控制；
   2. 用 `NativeSerializer.parseCompletion()` 校验响应终态（拒绝 `"length"`、`"content_filter"` 与空答复）；
   3. 未知工具或非法参数记为 `REJECTED`/`FAILED` 并回传；合法 `run_command` 交由 `execution.execute(argv, stdin=input)` 执行。请求与回执配对后用 `emit` 提交原生消息，再继续请求模型；
   4. 收到完整回复后用 `emit` 提交原生回复，返回 `SUCCEEDED`。Serializer 负责还原 `Reasoning`（如有）和 `Answer`。

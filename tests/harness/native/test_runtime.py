@@ -50,11 +50,11 @@ def completion(content=None, calls=None):
         "finish_reason": "tool_calls" if calls else "stop", "message": message}]}}))
 
 
-def harness(tmp_path, allowed=(), timeout=60):
+def harness(tmp_path, allowed=()):
     model = ModelSpec("p", ApiFormat.OPENAI_COMPATIBLE, "m", ("high",), "high")
     spec = ProviderSpec("p", ApiFormat.OPENAI_COMPATIBLE, "https://example.org/v1", "secret")
     builder = AgentConfigBuilder().env.workspace(tmp_path)
-    builder.harness.options({"allowedTools": list(allowed), "requestTimeout": timeout})
+    builder.harness.options({"allowedTools": list(allowed)})
     builder.provider.provider(spec).provider.model(model)
     return NativeHarnessFactory.getHarness(builder.build())
 
@@ -240,18 +240,18 @@ def test_invalid_worker_output_fails_the_model_turn(tmp_path, stdout):
     assert len(execution.calls) == 1
 
 
-@pytest.mark.parametrize("status,returncode,timeout", [
-    (Status.TIMEOUT, None, 1e-7),
-    (Status.FAILED, 17, 60),
-    (Status.CANCELLED, None, 60),
+@pytest.mark.parametrize("status,returncode", [
+    (Status.TIMEOUT, None),
+    (Status.FAILED, 17),
+    (Status.CANCELLED, None),
 ])
-def test_worker_execution_failure_returns_terminal_status(tmp_path, status, returncode, timeout):
+def test_worker_execution_failure_returns_terminal_status(tmp_path, status, returncode):
     worker = ExecutionResult(status, returncode, error="deadline" if status is Status.TIMEOUT else None)
     source = AgentContext(turns=[Prompt("private payload")])
     execution = ScriptedExecution([worker])
-    outcome, result = execution.run(harness(tmp_path, timeout=timeout), source)
+    outcome, result = execution.run(harness(tmp_path), source)
     assert outcome is status and result.events == []
-    assert execution.calls[0][1]["timeout"] == timeout
+    assert "timeout" not in execution.calls[0][1]
 
 
 @pytest.mark.parametrize("finish,calls", [

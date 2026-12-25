@@ -194,7 +194,7 @@ builder = (
     .provider.provider(spec)
     .provider.model(selected)
     .harness.name("native")
-    .harness.options({"allowedTools": ["run_command"], "requestTimeout": 60})
+    .harness.options({"allowedTools": ["run_command"]})
 )
 ```
 
@@ -246,7 +246,7 @@ from agentrig import AgentConfigBuilder
 reviewer = (
     AgentConfigBuilder.default()
     .harness.name("native")
-    .harness.options({"allowedTools": ["run_command"], "requestTimeout": 45})
+    .harness.options({"allowedTools": ["run_command"]})
     .env.mode("sandbox")
     .env.paths([(Path("./repo"), False)])
 )

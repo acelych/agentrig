@@ -1,7 +1,6 @@
 """Native product factory and non-streaming model/tool loop."""
 
 import json
-import math
 import os
 import re
 import sys
@@ -22,17 +21,16 @@ class NativeHarnessFactory(HarnessFactory):
     @classmethod
     def setCfgBuilderOptions(cls, cfg_builder, default: bool = False) -> None:
         if default:
-            cfg_builder.harness.options({"requestTimeout": 60, "allowedTools": []})
+            cfg_builder.harness.options({"allowedTools": []})
 
     @classmethod
     def canCfgBuilderWorks(cls, builder):
         """Require a selected model and its openai-compatible provider.
 
         The provider must have a gateway and API key. The current Python
-        interpreter must be executable and transport.py readable. Options are
-        requestTimeout (finite positive seconds, default 60) and allowedTools
-        (an array containing only run_command, default empty).
-        A selected model.effort must be nonblank and is sent as the
+        interpreter must be executable and transport.py readable. Options only
+        allow allowedTools (an array containing only run_command, default
+        empty). A selected model.effort must be nonblank and is sent as the
         OpenAI-compatible reasoning_effort request field.
         """
         model = builder.provider.model()
@@ -66,10 +64,7 @@ class NativeHarnessFactory(HarnessFactory):
             supplied.append("transport.py")
         else:
             missing.append("transport.py")
-        invalid.extend("harness.options." + key for key in sorted(set(options) - {"requestTimeout", "allowedTools"}))
-        timeout = options.get("requestTimeout", 60)
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
-            invalid.append("harness.options.requestTimeout")
+        invalid.extend("harness.options." + key for key in sorted(set(options) - {"allowedTools"}))
         tools = options.get("allowedTools", [])
         if not isinstance(tools, (list, tuple)) or any(not isinstance(tool, str) or tool not in NativeHarness.KNOWN_TOOLS for tool in tools):
             invalid.append("harness.options.allowedTools")
@@ -156,7 +151,6 @@ class NativeHarness(Harness):
         model = self.cfg.provider.model
         provider = self.cfg.provider.spec
         options = self.cfg.harness.options
-        timeout = options.get("requestTimeout", 60)
         if "allowedTools" in options:
             allowed = tuple(options["allowedTools"])
         else:
@@ -168,13 +162,13 @@ class NativeHarness(Harness):
                        "apiKey": provider.api_key, "model": model.name,
                        "messages": [{key: value for key, value in message.items() if not key.startswith("_")}
                                     for message in hctx.messages],
-                       "tools": tools, "requestTimeout": timeout}
+                       "tools": tools}
             if provider.headers:
                 payload["headers"] = dict(provider.headers)
             if model.effort is not None:
                 payload["reasoning_effort"] = model.effort
             process = execution.execute([sys.executable, "-I", str(Path(__file__).with_name("transport.py"))],
-                                        stdin=json.dumps(payload, ensure_ascii=False), timeout=timeout)
+                                        stdin=json.dumps(payload, ensure_ascii=False))
             if process.status is not Status.SUCCEEDED:
                 return process.status
             try:

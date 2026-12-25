@@ -2,7 +2,6 @@
 
 from importlib import metadata
 import json
-import math
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import (
@@ -27,16 +26,13 @@ if __name__ == "__main__":
         messages = payload["messages"]
         tools = payload.get("tools", [])
         apiKey = payload.get("apiKey")
-        requestTimeout = payload["requestTimeout"]
         reasoningEffort = payload.get("reasoning_effort")
         extraHeaders = payload.get("headers", {})
         if (not isinstance(url, str) or not url or not isinstance(model, str) or not model
                 or not isinstance(messages, list) or not isinstance(tools, list)
                 or apiKey is not None and (not isinstance(apiKey, str) or not apiKey)
                 or reasoningEffort is not None and (not isinstance(reasoningEffort, str) or not reasoningEffort.strip())
-                or not isinstance(extraHeaders, dict)
-                or isinstance(requestTimeout, bool) or not isinstance(requestTimeout, (int, float))
-                or not math.isfinite(requestTimeout) or requestTimeout <= 0):
+                or not isinstance(extraHeaders, dict)):
             raise ValueError
         reserved = {"authorization", "content-type", "host", "content-length"}
         seenHeaders = set()
@@ -77,7 +73,7 @@ if __name__ == "__main__":
             HTTPDefaultErrorHandler(), HTTPErrorProcessor(),
         ):
             opener.add_handler(handler)
-        with opener.open(request, timeout=requestTimeout) as response:
+        with opener.open(request) as response:
             content = response.read().decode("utf-8")
         result = {"ok": True, "body": content}
     except HTTPError as error:

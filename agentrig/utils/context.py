@@ -363,7 +363,7 @@ class ToolCall(TurnContext, ABC):
 
     @classmethod
     def _parseFields(cls, arguments: dict, raw: Mapping) -> tuple[dict, Mapping]:
-        statuses = {status.name.lower(): status for status in Status}
+        statuses = {status.name.lower(): status for status in Status.members()}
         status = arguments.get("status")
         if not isinstance(status, str) or status not in statuses:
             raise ValueError("invalid tool status document")
@@ -382,7 +382,7 @@ class ToolCall(TurnContext, ABC):
             raise ValueError("tool status must be terminal")
         if self.error is not None and (not isinstance(self.error, str) or not self.error):
             raise ValueError("invalid tool error")
-        if self.status is Status.SUCCEEDED and self.error is not None:
+        if self.status == Status.SUCCEEDED and self.error is not None:
             raise ValueError("successful tool cannot have an error")
 
     @abstractmethod

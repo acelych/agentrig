@@ -8,7 +8,7 @@ import stat
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import Enum, IntEnum
+from enum import Enum
 from pathlib import Path
 from typing import TypeAlias
 from zlib import crc32
@@ -117,7 +117,9 @@ class File:
         return f"data:{mime};base64,{encoded}"
 
 
-class Status(IntEnum):
+class Status(int):
+    """Immutable execution status code with optional diagnostic description."""
+
     SUCCEEDED = 0
     PENDING = 6
     RUNNING = 7
@@ -136,10 +138,81 @@ class Status(IntEnum):
     UNSUPPORTED_PDF = 402
     REJECTED = 500
 
+    _BY_VALUE: dict[int, "Status"] = {}
+
+    @classmethod
+    def _initialize(cls) -> None:
+        by_value: dict[int, Status] = {}
+        for name, value in list(cls.__dict__.items()):
+            if name.isupper() and type(value) is int:
+                member = int.__new__(cls, value)
+                object.__setattr__(member, "_name", name)
+                object.__setattr__(member, "_desc", None)
+                setattr(cls, name, member)
+                by_value[value] = member
+        cls._BY_VALUE = by_value
+
+    @classmethod
+    def members(cls) -> tuple["Status", ...]:
+        return tuple(cls._BY_VALUE.values())
+
+    def __new__(cls, value: int, desc: str | None = None) -> "Status":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"Status value must be an int, got {type(value).__name__}")
+        raw = int(value)
+        if raw not in cls._BY_VALUE:
+            raise ValueError(f"{raw} is not a valid Status")
+        canonical = cls._BY_VALUE[raw]
+        if desc is None:
+            return canonical
+        return canonical(desc)
+
+    def __call__(self, desc: str) -> "Status":
+        if not isinstance(desc, str):
+            raise TypeError("Status description must be a string")
+        cleaned = " ".join(desc.split())
+        if not cleaned:
+            raise ValueError("Status description must not be empty")
+        instance = int.__new__(type(self), int(self))
+        object.__setattr__(instance, "_name", self._name)
+        object.__setattr__(instance, "_desc", cleaned)
+        return instance
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("Status is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("Status is immutable")
+
+    def __reduce__(self):
+        if self._desc is None:
+            return (type(self), (int(self),))
+        return (type(self), (int(self), self._desc))
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def value(self) -> int:
+        return int(self)
+
+    @property
+    def desc(self) -> str | None:
+        return self._desc
+
     def base(self) -> "Status":
         if self < 100:
-            return self
-        return Status._value2member_map_.get(self // 100 * 100, self)
+            return self._BY_VALUE.get(int(self), self)
+        return self._BY_VALUE.get(int(self) // 100 * 100, self._BY_VALUE.get(int(self), self))
+
+    def __repr__(self) -> str:
+        if self._desc is None:
+            return f"<Status.{self._name}: {int(self)}>"
+        return f"<Status.{self._name}: {int(self)} ({self._desc!r})>"
+
+
+Status._initialize()
 
 
 JsonValue: TypeAlias = (

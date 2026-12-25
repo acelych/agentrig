@@ -46,7 +46,7 @@ classDiagram
             +writeFile(path, value)$
         }
         class Status {
-            <<enumeration>>
+            <<value object>>
             SUCCEEDED = 0
             PENDING = 6
             RUNNING = 7
@@ -64,7 +64,19 @@ classDiagram
             UNSUPPORTED_IMAGE = 401
             UNSUPPORTED_PDF = 402
             REJECTED = 500
+            -_BY_VALUE : dict~int, Status~
+            +name : String
+            +value : int
+            +desc : Optional~String~
+            -_initialize() void
+            +members() tuple~Status~
+            +__new__(value : int, desc : Optional~String~) Status
+            +__call__(desc : String) Status
+            +__setattr__(name : String, value : Object) void
+            +__delattr__(name : String) void
+            +__reduce__() tuple
             +base() Status
+            +__repr__() String
         }
     }
     namespace Utils {
@@ -603,6 +615,7 @@ classDiagram
     AgentResult --> Status : status
     AgentResult *-- "0..*" AgentEvent : events
     AgentEvent --> Status : status
+    Status --> "0..*" Status : _BY_VALUE
     AgentEvent --> "0..1" TurnContext : turn／仅 UPDATED 引用原记录
     AgentResult o-- "0..*" AgentContext : subagent_ctxs
     AgentResult o-- "0..*" CliToolResult : clits

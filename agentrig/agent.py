@@ -144,7 +144,7 @@ class Agent:
             with result._condition:
                 prompt_emitted = any(
                     event.session_id is None
-                    and event.status is Status.UPDATED
+                    and event.status == Status.UPDATED
                     and event.turn is prompt
                     for event in result.events
                 )
@@ -163,7 +163,7 @@ class Agent:
                     )
                     if self._closing:
                         status = Status.FAILED
-                    elif status is Status.SUCCEEDED and self.exe.cancellationRequested():
+                    elif status == Status.SUCCEEDED and self.exe.cancellationRequested():
                         status = Status.CANCELLED
                 except BaseException:
                     self._closing = True
@@ -273,7 +273,7 @@ class Agent:
                             except BaseException as error:
                                 # stop() may raise after finalizing the shared record.
                                 record = round_record
-                                if status is not Status.FAILED:
+                                if status != Status.FAILED:
                                     status = workerFailure(error)
                             if (record is None or record is not round_record
                                     or record.status not in (Status.SUCCEEDED, Status.CANCELLED)):

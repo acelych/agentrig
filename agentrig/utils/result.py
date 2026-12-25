@@ -28,16 +28,16 @@ class AgentEvent:
     def __post_init__(self) -> None:
         if not isinstance(self.status, Status):
             raise TypeError("event status must be a Status member")
-        if self.status is Status.FAILED_CLEANUP:
+        if self.status == Status.FAILED_CLEANUP:
             raise ValueError("FAILED_CLEANUP is only valid for CliToolResult")
-        if self.status is Status.UPDATED:
+        if self.status == Status.UPDATED:
             if not isinstance(self.turn, TurnContext):
                 raise TypeError("UPDATED requires a TurnContext")
         elif self.turn is not None:
             raise ValueError("only UPDATED can carry a turn")
         if self.session_id is not None and (not isinstance(self.session_id, str) or not self.session_id):
             raise ValueError("session_id must be a nonempty string or None")
-        if self.session_id is not None and self.status is not self.status.base():
+        if self.session_id is not None and self.status != self.status.base():
             raise ValueError("child session events cannot carry a specialized terminal status")
 
 
@@ -56,7 +56,7 @@ class AgentResult:
         with self._condition:
             event = AgentEvent(status, turn, session_id)
             if session_id is None:
-                if status is Status.RUNNING:
+                if status == Status.RUNNING:
                     self.status = status
                 elif status not in (Status.PENDING, Status.UPDATED):
                     self.status = status

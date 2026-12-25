@@ -39,14 +39,14 @@ class ExecutionResult:
             raise TypeError("stdout and stderr must be strings")
         if self.error is not None and not isinstance(self.error, str):
             raise TypeError("error must be a string or None")
-        if self.status is Status.SUCCEEDED and self.returncode != 0:
+        if self.status == Status.SUCCEEDED and self.returncode != 0:
             raise ValueError("success requires a zero returncode")
-        if self.status is Status.REJECTED and self.returncode is not None:
+        if self.status == Status.REJECTED and self.returncode is not None:
             raise ValueError("a rejected command cannot have a returncode")
         if self.status in (Status.SUCCEEDED, Status.CANCELLED) and self.error is not None:
             raise ValueError("success and cancellation cannot have an error")
         if (self.status in (Status.REJECTED, Status.TIMEOUT) or
-                self.status is Status.FAILED and self.returncode in (None, 0)) and not self.error:
+                self.status == Status.FAILED and self.returncode in (None, 0)) and not self.error:
             raise ValueError("execution status requires a diagnostic")
         if self.error == "":
             raise ValueError("error must be nonempty or None")
@@ -382,9 +382,9 @@ class Execution:
             stderr = output["stderr"].decode("utf-8", errors="replace")
             if error is not None or natural_returncode not in (None, 0):
                 status = Status.FAILED
-            elif interruption is Status.TIMEOUT:
+            elif interruption == Status.TIMEOUT:
                 status, error = Status.TIMEOUT, "Command timed out"
-            elif interruption is Status.CANCELLED:
+            elif interruption == Status.CANCELLED:
                 status = Status.CANCELLED
             else:
                 status = Status.SUCCEEDED

@@ -278,7 +278,7 @@ class CliTool(ABC):
         def serve():
             with result._condition:
                 # If Thread.start() raised after launching us, startup owns rollback.
-                if result.status is not Status.RUNNING:
+                if result.status != Status.RUNNING:
                     return
             failed = False
             try:
@@ -429,7 +429,7 @@ class CliTool(ABC):
             raise RuntimeError("CLI tool has no round to stop")
         if cancel:
             with result._condition:
-                if result.status is Status.RUNNING and thread is not None and thread.is_alive():
+                if result.status == Status.RUNNING and thread is not None and thread.is_alive():
                     self._cancel_requested.set()
             return result
 
@@ -443,7 +443,7 @@ class CliTool(ABC):
                 except OSError as exc:
                     if exc.errno not in (EBADF, ENOTCONN):
                         with result._condition:
-                            if result.status is Status.RUNNING:
+                            if result.status == Status.RUNNING:
                                 self._cancel_requested.set()
                         thread.join()
                         self._thread = None
@@ -469,7 +469,7 @@ class CliTool(ABC):
                     result.errors.append(f"CLI tool cleanup failed: {cleanup_error}")
                 else:
                     self._socket = None
-                    if result.status is Status.FAILED_CLEANUP:
+                    if result.status == Status.FAILED_CLEANUP:
                         result.status = Status.CANCELLED if self._cancel_requested.is_set() else Status.SUCCEEDED
                         result._condition.notify_all()
         return result

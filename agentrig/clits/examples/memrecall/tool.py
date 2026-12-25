@@ -304,9 +304,9 @@ class MemoryRecallTool(CliTool):
             finally:
                 if guidance is not None:
                     instructions[:] = [entry for entry in instructions if entry is not guidance]
-            if status is Status.SUCCEEDED:
+            if status == Status.SUCCEEDED:
                 self._archiveIfNeeded(context, result, tokens)
-            if status is not Status.FAILED_CONTEXT_OVERFLOW or not self._evictForOverflow(context):
+            if status != Status.FAILED_CONTEXT_OVERFLOW or not self._evictForOverflow(context):
                 return status
             if context.turns and not isinstance(context.turns[-1], Prompt):
                 context.turns.append(Prompt("System: Continue with previous context."))

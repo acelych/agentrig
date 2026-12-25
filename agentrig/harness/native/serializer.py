@@ -265,7 +265,7 @@ class NativeSerializer(HarnessSerializer):
                     if shlex.join(argv) != turn.command:
                         raise NotImplementedError("Native cannot replay this command losslessly")
                     response = {"returncode": turn.exit_code, "stdout": turn.stdout, "stderr": turn.stderr}
-                    if turn.status is not Status.SUCCEEDED:
+                    if turn.status != Status.SUCCEEDED:
                         response.update(status=turn.status.name.lower(), error=turn.error)
                 else:
                     if turn.harness_name != "native":
@@ -292,7 +292,7 @@ class NativeSerializer(HarnessSerializer):
                                 pass
                             else:
                                 # A valid command with output becomes BashToolCall or is rejected.
-                                if (turn.status is Status.SUCCEEDED
+                                if (turn.status == Status.SUCCEEDED
                                         or {"returncode", "stdout", "stderr"} & response.keys()):
                                     raise NotImplementedError("Native cannot replay this custom command losslessly")
                 call = {"id": turn.call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
@@ -326,7 +326,7 @@ class NativeSerializer(HarnessSerializer):
             except ValueError:
                 request = {"_native_raw_arguments": function["arguments"]}
             wire_status = response.get("status", "succeeded")
-            status = next((item for item in Status if item.name.lower() == wire_status), None)
+            status = next((item for item in Status.members() if item.name.lower() == wire_status), None)
             if status is None or status in (Status.PENDING, Status.RUNNING, Status.UPDATED):
                 raise ValueError("Invalid native tool result status")
             error = response.get("error")
@@ -342,7 +342,7 @@ class NativeSerializer(HarnessSerializer):
                                             response["stdout"], response["stderr"],
                                             input=request.get("input"),
                                             exit_code=response["returncode"], error=error)
-                    if status is Status.SUCCEEDED or output & response.keys():
+                    if status == Status.SUCCEEDED or output & response.keys():
                         raise ValueError("Incomplete native command result")
             return CustomToolCall(call["id"], status, "native", function["name"],
                                   request, response, error)

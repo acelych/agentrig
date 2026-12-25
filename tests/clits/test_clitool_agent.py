@@ -102,7 +102,7 @@ class Product(Harness):
         if "agentrig-cli-tools" not in hctx.skills:
             return Status.FAILED
         response = execution.execute(["AGENTRIG_TOOL", "submit", hctx.request])
-        if response.status is not Status.SUCCEEDED:
+        if response.status != Status.SUCCEEDED:
             return response.status
         self.publishAnswer(emit, "accepted")
         return Status.SUCCEEDED
@@ -206,7 +206,7 @@ def test_cli_rounds_match_usage_and_leave_blueprint_and_persist_clean(builder, t
         assert agent.cfg.builder.env.env_vals() == {"PATH": "/bin", "MARKER": "original"}
         assert not context.turns and context.persist.toJson() == persist
         result = agent.run(context, "1")
-        assert result.status is Status.SUCCEEDED
+        assert result.status == Status.SUCCEEDED
         assert Submit.fetch(result).answers == [1]
         assert not list(socket_dir.iterdir())
         assert context.persist.toJson() == persist
@@ -225,7 +225,7 @@ def test_round_hooks_are_ordered_and_after_failures_are_isolated(builder):
     )) as agent:
         result = agent.run(context, "1")
 
-    assert result.status is Status.FAILED
+    assert result.status == Status.FAILED
     assert log == ["enter:first", "enter:second", "exit:second", "exit:first"]
     assert len(context.turns) == 2
 
@@ -239,7 +239,7 @@ def test_before_hook_failure_runs_reverse_cleanup_and_rolls_back_prompt(builder)
     )) as agent:
         result = agent.run(context, "1")
 
-    assert result.status is Status.FAILED
+    assert result.status == Status.FAILED
     assert log == ["enter:first", "enter:second", "exit:second", "exit:first"]
     assert context.turns == []
 
@@ -264,7 +264,7 @@ def test_cancelled_round_still_runs_after_hooks(builder, monkeypatch):
         release.set()
         result.join()
 
-    assert result.status is Status.CANCELLED
+    assert result.status == Status.CANCELLED
     assert log == ["enter:first", "exit:first"]
 
 
@@ -302,7 +302,7 @@ def test_hook_out_run_guardrails_cancel_retry_limit_validate_and_return_type(bui
     with Agent(builder.clits.add(RetryAfterCancel)) as agent:
         result = agent.run(AgentContext(), "1")
 
-    assert result.status is Status.CANCELLED
+    assert result.status == Status.CANCELLED
     assert calls == [Status.FAILED_CONTEXT_OVERFLOW, Status.CANCELLED]
     assert product_holder[0].count == 1
 
@@ -312,7 +312,7 @@ def test_hook_out_run_guardrails_cancel_retry_limit_validate_and_return_type(bui
 
         def hookOutRun(self, context, result, next_call):
             status = next_call()
-            while status is Status.FAILED_CONTEXT_OVERFLOW:
+            while status == Status.FAILED_CONTEXT_OVERFLOW:
                 status = next_call()
             return status
 
@@ -327,7 +327,7 @@ def test_hook_out_run_guardrails_cancel_retry_limit_validate_and_return_type(bui
     with Agent(AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True}).clits.add(LoopTool)) as agent:
         result = agent.run(AgentContext(), "1")
 
-    assert result.status is Status.FAILED
+    assert result.status == Status.FAILED
     assert len(overflow_calls) == 8
 
     # Mutating context into an invalid state before next_call() fails validation.
@@ -342,7 +342,7 @@ def test_hook_out_run_guardrails_cancel_retry_limit_validate_and_return_type(bui
     with Agent(AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True}).clits.add(CorruptContextTool)) as agent:
         result = agent.run(AgentContext(), "1")
 
-    assert result.status is Status.FAILED
+    assert result.status == Status.FAILED
 
     # Non-Status return value is coerced to Status.FAILED.
     class BadReturnTool(Submit):
@@ -360,7 +360,7 @@ def test_hook_out_run_guardrails_cancel_retry_limit_validate_and_return_type(bui
     with Agent(AgentConfigBuilder().harness.name(Factory).harness.options({"commands": True}).clits.add(BadReturnTool)) as agent:
         result = agent.run(AgentContext(), "1")
 
-    assert result.status is Status.FAILED
+    assert result.status == Status.FAILED
 
 
 @pytest.mark.integration
@@ -385,7 +385,7 @@ def test_rollback_prompt_after_head_pop_without_main_output(builder, monkeypatch
     with Agent(builder.clits.add(PopOldRoundTool)) as agent:
         result = agent.run(context, "new")
 
-    assert result.status is Status.FAILED
+    assert result.status == Status.FAILED
     assert context.turns == []
 
 
@@ -406,16 +406,16 @@ def test_bind_collision_preserves_foreign_listener_and_reaps_started_tools(build
             try:
                 assert attempted.wait(3)
                 waiting_for_start = observe(list, result.getClitsIter(DeferredStart.name))
-                assert Submit.fetch(result).status is Status.RUNNING
+                assert Submit.fetch(result).status == Status.RUNNING
                 assert DeferredStart.name not in result.clits
                 with pytest.raises(KeyError):
                     next(result.getClitsIter("unknown"))
             finally:
                 release.set()
                 observe(result.join).result(timeout=5)
-            assert result.status is Status.FAILED
+            assert result.status == Status.FAILED
             assert context.toJson() == before
-            assert Submit.fetch(result).status is Status.SUCCEEDED
+            assert Submit.fetch(result).status == Status.SUCCEEDED
             assert waiting_for_start.result(timeout=5) == []
             with pytest.raises(KeyError):
                 DeferredStart.fetch(result)
@@ -428,7 +428,7 @@ def test_bind_collision_preserves_foreign_listener_and_reaps_started_tools(build
                     assert probe.recv(1) == b"x"
         foreign_path.unlink()
         retry = agent.run(context, "2")
-        assert retry.status is Status.SUCCEEDED
+        assert retry.status == Status.SUCCEEDED
         assert context.turns[1] is previous
         assert Submit.fetch(retry).answers == [2]
 
@@ -451,7 +451,7 @@ def test_start_rollback_failure_blocks_new_round_until_close(builder, monkeypatc
             context, prompt = AgentContext(), Prompt("1")
             before = context.toJson()
             result = agent.run(context, prompt)
-            assert result.status is Status.FAILED
+            assert result.status == Status.FAILED
             assert context.toJson() == before
             assert socket_path.is_socket()
             with pytest.raises(RuntimeError):
@@ -463,7 +463,7 @@ def test_start_rollback_failure_blocks_new_round_until_close(builder, monkeypatc
         agent.close()
 
     assert not socket_dir.exists()
-    assert result.status is Status.FAILED and Submit.name not in result.clits
+    assert result.status == Status.FAILED and Submit.name not in result.clits
 
 
 @pytest.mark.integration
@@ -476,12 +476,12 @@ def test_stop_error_fails_round_but_collects_other_results_and_retains_turns(bui
         with block_socket_unlink(socket_path):
             prompt = Prompt("1")
             result = agent.run(context, prompt)
-            assert result.status is Status.FAILED
+            assert result.status == Status.FAILED
             submitted, answer = context.turns
             assert submitted is prompt and isinstance(answer, Answer)
             assert Submit.fetch(result).answers == [1]
             failed = Secondary.fetch(result)
-            assert failed.status is Status.FAILED_CLEANUP and failed.errors
+            assert failed.status == Status.FAILED_CLEANUP and failed.errors
             with pytest.raises(RuntimeError):
                 agent.run(context, "2")
             with pytest.raises(RuntimeError):
@@ -489,10 +489,10 @@ def test_stop_error_fails_round_but_collects_other_results_and_retains_turns(bui
             assert socket_path.is_socket()
     assert not socket_dir.exists()
     assert Secondary.fetch(result) is failed
-    assert failed.status is Status.SUCCEEDED and failed.errors == []
-    assert result.status is Status.FAILED
+    assert failed.status == Status.SUCCEEDED and failed.errors == []
+    assert result.status == Status.FAILED
     with Agent(builder) as next_agent:
-        assert next_agent.run(context, "2").status is Status.SUCCEEDED
+        assert next_agent.run(context, "2").status == Status.SUCCEEDED
 
 
 @pytest.mark.integration
@@ -506,7 +506,7 @@ def test_worker_stop_exception_publishes_status_and_reaps_tools(builder, block_s
     class ExitingTool(Secondary):
         def stop(self, cancel=False):
             record = super().stop(cancel=cancel)
-            if not cancel and (not cleanup_fails or record.status is Status.FAILED_CLEANUP):
+            if not cancel and (not cleanup_fails or record.status == Status.FAILED_CLEANUP):
                 raise error
             return record
 
@@ -516,16 +516,16 @@ def test_worker_stop_exception_publishes_status_and_reaps_tools(builder, block_s
         with block_socket_unlink(socket_path) if cleanup_fails else nullcontext():
             result = agent.arun(AgentContext(), "1")
             events = observe(list, result.getEventIter()).result(timeout=5)
-            assert events[-1].status is result.status is expected
+            assert events[-1].status == result.status == expected
             assert events[-1].session_id is None
-            assert Submit.fetch(result).status is Status.SUCCEEDED
+            assert Submit.fetch(result).status == Status.SUCCEEDED
             assert Submit.fetch(result).answers == [1]
             record = ExitingTool.fetch(result)
-            assert record.status is (Status.FAILED_CLEANUP if cleanup_fails else Status.SUCCEEDED)
+            assert record.status == (Status.FAILED_CLEANUP if cleanup_fails else Status.SUCCEEDED)
             assert set(socket_dir.iterdir()) == ({socket_path} if cleanup_fails else set())
     assert not socket_dir.exists()
-    assert record.status is Status.SUCCEEDED
-    assert result.status is expected
+    assert record.status == Status.SUCCEEDED
+    assert result.status == expected
 
 
 @pytest.mark.integration
@@ -572,7 +572,7 @@ def test_close_preserves_service_failure_and_rejection(
             finally:
                 finish.set()
                 observe(result.join).result(timeout=5)
-            assert result.status is record.status is Status.FAILED
+            assert result.status == record.status == Status.FAILED
             assert context.turns[-1].content == "completed"
             assert record.answers == []
             service_errors = [error for error in record.errors if "test-accept-fault" in error]
@@ -581,7 +581,7 @@ def test_close_preserves_service_failure_and_rejection(
                 for _ in range(2):
                     with pytest.raises(RuntimeError):
                         agent.close()
-                    assert result.status is record.status is Status.FAILED
+                    assert result.status == record.status == Status.FAILED
                     assert socket_path.is_socket() and workspace.is_dir()
                     assert all(error in record.errors for error in [rejection, *service_errors])
                     assert any("test-unlink-fault" in error for error in record.errors)
@@ -591,7 +591,7 @@ def test_close_preserves_service_failure_and_rejection(
         for _ in range(2):
             agent.close()
             assert not socket_dir.exists() and not workspace.exists()
-            assert result.status is record.status is Status.FAILED
+            assert result.status == record.status == Status.FAILED
             assert Submit.fetch(result) is record
             assert record.errors == [rejection, *service_errors]
 
@@ -640,25 +640,25 @@ def test_cancel_stops_ipc_before_harness_returns(builder, monkeypatch, block_soc
                 assert connected.wait(3)
                 assert accepted.wait(3)
                 record = Submit.fetch(result)
-                assert record.status is Status.RUNNING
+                assert record.status == Status.RUNNING
             finally:
                 agent.cancel()
                 observe(result.join).result(timeout=5)
             expected = Status.FAILED if cleanup_fails else Status.CANCELLED
-            assert result.status is expected
+            assert result.status == expected
             assert disconnected.is_set()
-            assert record.status is (Status.FAILED_CLEANUP if cleanup_fails else Status.CANCELLED)
+            assert record.status == (Status.FAILED_CLEANUP if cleanup_fails else Status.CANCELLED)
             assert record.calls == 0 and record.answers == []
             assert context.turns[-1].content == "connected"
             assert not context.persist.skills
             assert socket_path.is_socket() is cleanup_fails
         if not cleanup_fails:
             retry = agent.run(context, "3")
-            assert retry.status is Status.SUCCEEDED
+            assert retry.status == Status.SUCCEEDED
             assert Submit.fetch(retry) is not record and Submit.fetch(retry).answers == [3]
     assert not socket_dir.exists()
-    assert result.status is expected and Submit.fetch(result) is record
-    assert record.status is Status.CANCELLED and record.errors == []
+    assert result.status == expected and Submit.fetch(result) is record
+    assert record.status == Status.CANCELLED and record.errors == []
 
 
 @pytest.mark.integration
@@ -698,23 +698,23 @@ def test_cancellation_waits_for_entered_work_and_skips_pending_callback(builder,
                 await asyncio.to_thread(agent.cancel)
                 await asyncio.wait_for(wait_for_listener_to_close(socket_path), 3)
                 assert not answers.done()
-                assert result.status is Status.RUNNING
+                assert result.status == Status.RUNNING
             finally:
                 finish.set()
                 accepted = await asyncio.wait_for(answers, 3)
                 await asyncio.wait_for(asyncio.wrap_future(observe(result.join)), 3)
-            assert result.status is Status.CANCELLED
+            assert result.status == Status.CANCELLED
             assert context.toJson() == before
             old = Submit.fetch(result)
-            assert old.status is Status.CANCELLED and old.calls == 1
+            assert old.status == Status.CANCELLED and old.calls == 1
             assert replied.is_set() is not cancel_before_callback
             expected = [] if cancel_before_callback else [1]
             assert accepted == old.answers == expected
             assert not list(socket_dir.iterdir())
             retry = await asyncio.to_thread(agent.run, context, "2")
-            assert retry.status is Status.SUCCEEDED
+            assert retry.status == Status.SUCCEEDED
             assert Submit.fetch(retry).answers == [2]
-            assert old.status is Status.CANCELLED and old.answers == expected
+            assert old.status == Status.CANCELLED and old.answers == expected
 
     asyncio.run(run())
 
@@ -781,7 +781,7 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
                 finish_validation.set()
                 assert await asyncio.wait_for(first_reader.read(), 3) == b""
                 assert not first_replied.is_set()
-                assert result.status is Status.RUNNING
+                assert result.status == Status.RUNNING
             finally:
                 finish_validation.set()
                 finish_reply.set()
@@ -791,10 +791,10 @@ def test_late_cancel_broadcasts_while_another_tool_is_draining(builder, monkeypa
                     for writer in writers:
                         writer.close()
                         await writer.wait_closed()
-            assert result.status is Status.CANCELLED
+            assert result.status == Status.CANCELLED
             first = ValidatingTool.fetch(result)
             second = ReplyingTool.fetch(result)
-            assert first.status is second.status is Status.CANCELLED
+            assert first.status == second.status == Status.CANCELLED
             assert (first.calls, first.answers, second.calls, second.answers) == (1, [], 1, [1])
             assert not list(socket_dir.iterdir())
 
@@ -834,7 +834,7 @@ def test_round_drains_an_in_flight_null_reply(builder, monkeypatch, block_socket
             writer.write(b'{"op":"reply","json":"null"}\n')
             await writer.drain()
             await asyncio.wait_for(wait_for_listener_to_close(socket_path), 3)
-            assert result.status is Status.RUNNING
+            assert result.status == Status.RUNNING
             assert all(not task.done() for task in readers)
             finish.set()
             response = Json.loads((await asyncio.wait_for(reader.readline(), 3)).decode("utf-8"))
@@ -848,9 +848,9 @@ def test_round_drains_an_in_flight_null_reply(builder, monkeypatch, block_socket
                 if writer is not None:
                     writer.close()
                     await writer.wait_closed()
-        assert result.status is (Status.FAILED if cleanup_fails else Status.SUCCEEDED)
+        assert result.status == (Status.FAILED if cleanup_fails else Status.SUCCEEDED)
         record = Submit.fetch(result)
-        assert record.status is (Status.FAILED_CLEANUP if cleanup_fails else Status.SUCCEEDED)
+        assert record.status == (Status.FAILED_CLEANUP if cleanup_fails else Status.SUCCEEDED)
         assert record.answers == [None]
         assert streamed == [[None], [None]]
         assert socket_path.is_socket() is cleanup_fails
@@ -912,7 +912,7 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
                 read_answer = asyncio.wrap_future(observe(next, parallel_answers, None))
                 assert await asyncio.wait_for(read_answer, 3) == 22
                 assert inbox.get_nowait() == 22
-                assert result.status is Status.RUNNING
+                assert result.status == Status.RUNNING
                 assert not first.done() and not BlockingSubmit.fetch(result).answers
             finally:
                 release_first.set()
@@ -924,7 +924,7 @@ def test_parallel_cli_submissions_publish_independent_results(builder, monkeypat
                     await asyncio.wait_for(asyncio.wrap_future(observe(result.join)), 5)
 
             assert first_reply.returncode == 0 and Json.loads(first_reply.stdout)["accepted"] is True
-            assert result.status is Status.SUCCEEDED
+            assert result.status == Status.SUCCEEDED
             assert context.toJson() == before
             assert BlockingSubmit.fetch(result).answers == [11]
             assert ParallelSubmit.fetch(result).answers == [22]
@@ -995,7 +995,7 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         first_round = first.arun(AgentContext(), "1")
         second_round = second.run(AgentContext(), "2")
         observe(first_round.join).result(timeout=5)
-        assert first_round.status is second_round.status is Status.SUCCEEDED
+        assert first_round.status == second_round.status == Status.SUCCEEDED
         assert {inbox.get_nowait(), inbox.get_nowait()} == {
             (first.cfg, "shared", 1, 1), (second.cfg, "shared", 1, 2),
         }
@@ -1004,7 +1004,7 @@ def test_same_blueprint_isolates_live_tools_and_shares_business_queue(builder):
         first.close()
         assert not first_dir.exists() and second_dir.is_dir()
         result = second.run(AgentContext(), "3")
-        assert result.status is Status.SUCCEEDED
+        assert result.status == Status.SUCCEEDED
         assert inbox.get_nowait() == (second.cfg, "shared", 2, 3)
         latest = StatefulSubmit.fetch(result)
         assert latest is not first_record and latest is not second_record
@@ -1039,11 +1039,11 @@ def test_tool_ipc_through_real_sandbox(builder):
     builder.env.mode("sandbox")
     with Agent(builder.clits.add(Submit)) as agent:
         result = agent.run(AgentContext(), "6")
-        assert result.status is Status.SUCCEEDED
+        assert result.status == Status.SUCCEEDED
         assert Submit.fetch(result).answers == [6]
         skill = files("agentrig.clits") / "agentrig-cli-tools" / "SKILL.md"
         checked = agent.exe.execute(["/bin/sh", "-c", 'test -r "$1"', "sh", str(skill)], timeout=5)
-        assert checked.status is Status.SUCCEEDED
+        assert checked.status == Status.SUCCEEDED
 
 
 @pytest.mark.integration
@@ -1117,7 +1117,7 @@ def test_tool_construction_rolls_back_only_the_new_agent(builder, fail_in_hook):
         assert not failed_dir.exists() and failed_cfg.env.workspace is None
         assert healthy_dir.is_dir() and healthy_workspace.is_dir()
         assert tuple(healthy.cfg.builder.clits.tools()) == (First.name,)
-        assert healthy.run(AgentContext(), "4").status is Status.SUCCEEDED
+        assert healthy.run(AgentContext(), "4").status == Status.SUCCEEDED
         assert inbox.get_nowait() == 4
 
 

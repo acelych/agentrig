@@ -149,7 +149,7 @@ def test_native_tools_recover_from_rejection_and_isolate_run_results(tmp_path, c
                 first_prompt = Prompt("Reserve and record a booking.")
                 first = agent.run(context, first_prompt)
                 assert not model_errors
-                assert first.status is Status.SUCCEEDED
+                assert first.status == Status.SUCCEEDED
                 assert context.turns[0] is first_prompt
                 assert not context.persist.skills
                 assert not list(socket_dir.iterdir())
@@ -157,7 +157,7 @@ def test_native_tools_recover_from_rejection_and_isolate_run_results(tmp_path, c
                 second_prompt = Prompt("Confirm the recorded booking.")
                 second = agent.run(context, second_prompt)
                 assert not model_errors
-                assert second.status is Status.SUCCEEDED
+                assert second.status == Status.SUCCEEDED
                 assert context.turns[first_round_length] is second_prompt
                 assert isinstance(context.turns[-1], Answer)
                 assert not context.persist.skills
@@ -180,5 +180,5 @@ def test_native_tools_recover_from_rejection_and_isolate_run_results(tmp_path, c
         (ReserveSlot.fetch(second), 0, []),
         (RecordBooking.fetch(second), 1, [{"receipt": 102, "confirmed": True}]),
     ):
-        assert record.status is Status.SUCCEEDED
+        assert record.status == Status.SUCCEEDED
         assert (record.calls, record.answers, record.errors) == (calls, answers, [])

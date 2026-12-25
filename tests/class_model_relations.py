@@ -457,6 +457,7 @@ class PythonRelations:
             if any(self.symbols.resolve(dotted(base), self.symbols.bindings[ancestor.rpartition('.')[0]])
                    in {"enum.Enum", "enum.IntEnum", "enum.StrEnum", "enum.Flag", "enum.IntFlag"}
                    for ancestor in self.ancestors(owner) for base in self.symbols.classes[ancestor].bases)
+            or self.short(owner) == "Status"
         }
 
 

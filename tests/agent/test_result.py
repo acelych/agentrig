@@ -72,3 +72,44 @@ def test_modality_terminal_status_survives_result_delivery(status):
     assert result.join() is result
     assert result.status is status
     assert [event.status for event in result.getEventIter()] == [Status.RUNNING, status]
+
+
+@pytest.mark.unit
+def test_status_value_object_semantics():
+    import pickle
+
+    canonical = Status.FAILED_CONTEXT_VERIFY
+    assert isinstance(canonical, Status) and isinstance(canonical, int)
+    assert canonical.name == "FAILED_CONTEXT_VERIFY"
+    assert canonical.value == int(canonical) == 105
+    assert canonical.desc is None
+    assert repr(canonical) == "<Status.FAILED_CONTEXT_VERIFY: 105>"
+    assert Status(105) is canonical
+
+    with_desc = canonical("  stage=deserialize;\n  export mismatch  ")
+    assert isinstance(with_desc, Status)
+    assert with_desc.name == "FAILED_CONTEXT_VERIFY"
+    assert with_desc.value == int(with_desc) == 105
+    assert with_desc.desc == "stage=deserialize; export mismatch"
+    assert with_desc == canonical and with_desc == 105
+    assert hash(with_desc) == hash(canonical)
+    assert with_desc in {canonical}
+    assert with_desc.base() is Status.FAILED
+    assert with_desc.base().desc is None
+    assert repr(with_desc) == "<Status.FAILED_CONTEXT_VERIFY: 105 ('stage=deserialize; export mismatch')>"
+    assert Status(with_desc) is canonical
+
+    assert pickle.loads(pickle.dumps(canonical)) is canonical
+    restored = pickle.loads(pickle.dumps(with_desc))
+    assert restored == with_desc and restored.desc == with_desc.desc
+
+    with pytest.raises(ValueError):
+        Status(999)
+    with pytest.raises(TypeError):
+        canonical(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        canonical("   \n\t  ")
+    with pytest.raises(AttributeError):
+        with_desc.desc = "mutate"  # type: ignore[misc]
+    assert len(Status.members()) == 17
+    assert Status.SUCCEEDED in Status.members()

@@ -83,8 +83,8 @@ def test_main_translation_failure_delivers_written_prefix(setup, reported, expec
         observed.append((product.workspace, caught.value, before_output, tuple(result.events)))
         return reported
 
-    assert ProductHarness(cfg, action)(execution, context, result) is expected
-    assert result.status is Status.PENDING
+    assert ProductHarness(cfg, action)(execution, context, result) == expected
+    assert result.status == Status.PENDING
     expected_turns = [prompt, reasoning, answer]
     expected_events = [AgentEvent(Status.UPDATED, turn) for turn in expected_turns]
     [(workspace, raised, before_output, during_failure)] = observed
@@ -129,7 +129,7 @@ def test_same_child_reports_each_parent_call_once(setup, delivery):
                 emit(ProductContext(retry), session_id="child")
         return Status.SUCCEEDED
 
-    assert ProductHarness(cfg, action)(execution, context, result) is Status.SUCCEEDED
+    assert ProductHarness(cfg, action)(execution, context, result) == Status.SUCCEEDED
     before_records, initial_children = observed
     assert before_records == ({}, ())
     child = result.subagent_ctxs["child"]
@@ -178,7 +178,7 @@ def test_child_translation_failure_keeps_prefix_and_parent_receipt_status(setup)
         emit(ProductContext(parent))
         return Status.SUCCEEDED
 
-    assert ProductHarness(cfg, action)(execution, context, result) is Status.SUCCEEDED
+    assert ProductHarness(cfg, action)(execution, context, result) == Status.SUCCEEDED
     [(raised, child, during_failure)] = observed
     assert raised is error and child is result.subagent_ctxs["child"]
     assert during_failure == (
@@ -217,10 +217,10 @@ def test_product_exception_preserves_delivered_turns_and_releases_facility(setup
             harness(execution, context, result)
         assert caught.value is error
     else:
-        assert harness(execution, context, result) is status
+        assert harness(execution, context, result) == status
     event, = result.events
     written, = context.turns
-    assert event.status is Status.UPDATED and event.turn is written is answer
+    assert event.status == Status.UPDATED and event.turn is written is answer
     assert harness.state is HarnessState.READY
 
 
@@ -245,7 +245,7 @@ def test_product_exception_flushes_interleaved_child_receipts_in_arrival_order(s
         observed.append((start, len(result.events)))
         raise ValueError("stopped before subsequent child records")
 
-    assert ProductHarness(cfg, action)(execution, context, result) is Status.FAILED
+    assert ProductHarness(cfg, action)(execution, context, result) == Status.FAILED
     [(start, before_exit)] = observed
     assert result.events[start:before_exit] == [AgentEvent(Status.UPDATED, receipt) for receipt in pending]
     assert result.events[before_exit:] == [
@@ -259,8 +259,8 @@ def test_product_exception_flushes_interleaved_child_receipts_in_arrival_order(s
 def test_invalid_main_outcome_fails_without_a_main_terminal_event(setup, invalid):
     cfg, execution, context = setup
     result = AgentResult()
-    assert ProductHarness(cfg, lambda *_: invalid)(execution, context, result) is Status.FAILED
-    assert result.status is Status.PENDING and result.events == []
+    assert ProductHarness(cfg, lambda *_: invalid)(execution, context, result) == Status.FAILED
+    assert result.status == Status.PENDING and result.events == []
 
 
 def test_emit_rejects_invalid_calls_before_write_and_does_not_invent_children(setup):
@@ -284,7 +284,7 @@ def test_emit_rejects_invalid_calls_before_write_and_does_not_invent_children(se
         emit(ProductContext(open_turn), session_id="open")
         return Status.REJECTED
 
-    assert ProductHarness(cfg, action)(execution, context, result) is Status.REJECTED
+    assert ProductHarness(cfg, action)(execution, context, result) == Status.REJECTED
     assert context.turns == [missing_id, no_history]
     assert set(result.subagent_ctxs) == {"open"}
     assert result.events == [
@@ -315,10 +315,10 @@ def test_callback_and_translation_failure_are_local_to_each_run_without_replayin
 
     harness = ProductHarness(cfg, action)
     first, second = AgentResult(), AgentResult()
-    assert harness(execution, context, first) is Status.FAILED
+    assert harness(execution, context, first) == Status.FAILED
     with pytest.raises(RuntimeError):
         callbacks[0](ProductContext(answer))
-    assert harness(execution, context, second) is Status.SUCCEEDED
+    assert harness(execution, context, second) == Status.SUCCEEDED
     assert first.events == []
     assert second.events == [
         AgentEvent(Status.UPDATED, answer), AgentEvent(Status.RUNNING, session_id="child"),
@@ -351,7 +351,7 @@ def test_unsupported_projection(setup):
 
     harness.serializer = UnsupportedSerializer()
     result = AgentResult()
-    assert harness(execution, context, result) is Status.UNSUPPORTED
+    assert harness(execution, context, result) == Status.UNSUPPORTED
     assert result.token_usage is None
 
 
@@ -365,7 +365,7 @@ def test_harness_records_product_token_usage(setup, reported, expected):
 
     harness = ProductHarness(cfg, action)
     result = AgentResult()
-    assert harness(execution, context, result) is Status.SUCCEEDED
+    assert harness(execution, context, result) == Status.SUCCEEDED
     assert result.token_usage == expected
 
 
@@ -378,7 +378,7 @@ def test_harness_records_token_usage_even_when_run_cancels(setup):
 
     harness = ProductHarness(cfg, action)
     result = AgentResult()
-    assert harness(execution, context, result) is Status.CANCELLED
+    assert harness(execution, context, result) == Status.CANCELLED
     assert result.token_usage == 123
 
 

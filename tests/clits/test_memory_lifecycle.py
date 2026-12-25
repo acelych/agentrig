@@ -65,7 +65,7 @@ class MemoryHarness(Harness):
                 "AGENTRIG_TOOL", MemoryRecallTool.name,
                 json.dumps({"query": "bwrap permission", "top_k": 1}, ensure_ascii=False),
             ])
-            if response.status is not Status.SUCCEEDED:
+            if response.status != Status.SUCCEEDED:
                 return response.status
             emit(MemoryProjection(turns=[Answer(response.stdout)]))
             return Status.SUCCEEDED
@@ -77,7 +77,7 @@ class MemoryHarness(Harness):
                 "AGENTRIG_TOOL", MemoryRecallTool.name,
                 json.dumps({"query": "bwrap 权限", "top_k": 2}, ensure_ascii=False),
             ])
-            if response.status is not Status.SUCCEEDED:
+            if response.status != Status.SUCCEEDED:
                 return response.status
             emit(MemoryProjection(turns=[Answer(response.stdout)]))
             return Status.SUCCEEDED
@@ -121,12 +121,12 @@ def test_agent_memrecall_round_trip_archives_recalls_and_projects_across_four_ro
 
     with Agent(builder) as agent:
         first = agent.run(context, "round-1")
-        assert first.status is Status.SUCCEEDED
+        assert first.status == Status.SUCCEEDED
         first_ids = [turn.id for turn in context.turns]
         assert any(isinstance(turn, BashToolCall) for turn in context.turns)
 
         second = agent.run(context, "round-2")
-        assert second.status is Status.SUCCEEDED
+        assert second.status == Status.SUCCEEDED
         assert [turn.content for turn in context.turns if isinstance(turn, Prompt)] == ["round-2"]
         assert [turn.content for turn in context.turns if isinstance(turn, Answer)] == ["Round 2 completed"]
         archived = MemoryArchive(history).get(1).toJson()
@@ -134,7 +134,7 @@ def test_agent_memrecall_round_trip_archives_recalls_and_projects_across_four_ro
         assert all(identifier not in archived["text"] for identifier in first_ids)
 
         third = agent.run(context, "round-3")
-        assert third.status is Status.SUCCEEDED
+        assert third.status == Status.SUCCEEDED
         recalled = json.loads(context.turns[-1].content)
         assert recalled["matches"][0]["seq"] == 1
         assert set(recalled["matches"][0]) == {"seq", "archived_at", "context_id", "text"}
@@ -142,7 +142,7 @@ def test_agent_memrecall_round_trip_archives_recalls_and_projects_across_four_ro
         assert all(identifier not in recalled["matches"][0]["text"] for identifier in first_ids)
 
         fourth = agent.run(context, "round-4")
-        assert fourth.status is Status.SUCCEEDED
+        assert fourth.status == Status.SUCCEEDED
         assert any(
             "[memrecall read-only recalled memories]" in instruction
             for instruction in MemorySerializer.observed_instructions[-1]
@@ -238,7 +238,7 @@ def test_memrecall_overflow_recovery_at_head_mid_round_and_exhausted(
     ctx1.persist.instructions.append("keep-me")
     with Agent(builder1) as agent:
         res1 = agent.run(ctx1, "new-q")
-    assert res1.status is Status.SUCCEEDED
+    assert res1.status == Status.SUCCEEDED
     assert head_calls == ["new-q", "new-q"]
     assert [t.content for t in ctx1.turns if isinstance(t, Prompt)] == ["new-q"]
     assert ctx1.turns[-1].content == "recovered after head overflow"
@@ -286,7 +286,7 @@ def test_memrecall_overflow_recovery_at_head_mid_round_and_exhausted(
     ctx2.persist.instructions.append("keep-me")
     with Agent(builder2) as agent:
         res2 = agent.run(ctx2, "big-task")
-    assert res2.status is Status.SUCCEEDED
+    assert res2.status == Status.SUCCEEDED
     assert mid_calls == ["big-task", "System: Continue with previous context."]
     assert any(isinstance(t, BashToolCall) and t.call_id == "call-mid" for t in res2.getTurns())
     assert any(isinstance(t, Answer) and t.content == "recovered mid-round" for t in res2.getTurns())
@@ -305,7 +305,7 @@ def test_memrecall_overflow_recovery_at_head_mid_round_and_exhausted(
         return Status.FAILED_CONTEXT_OVERFLOW
 
     final = tool3.hookOutRun(ctx3, RoundResult(95), always_overflow)
-    assert final is Status.FAILED_CONTEXT_OVERFLOW
+    assert final == Status.FAILED_CONTEXT_OVERFLOW
     assert len(attempts) == 1
     assert MemoryArchive(history3).browse()["items"] == []
     assert ctx3.persist.instructions == ["keep-me"]
@@ -315,6 +315,6 @@ def test_memrecall_overflow_recovery_at_head_mid_round_and_exhausted(
     with builder1.build() as cfg4:
         tool4 = MemoryRecallTool(cfg4, history4, working_ratio=0.5, keep_recent_rounds=1)
     ctx4 = AgentContext(turns=[Prompt("r1"), Answer("a1"), Prompt("r2"), Answer("a2")])
-    assert tool4.hookOutRun(ctx4, RoundResult(95), lambda: Status.FAILED) is Status.FAILED
+    assert tool4.hookOutRun(ctx4, RoundResult(95), lambda: Status.FAILED) == Status.FAILED
     assert MemoryArchive(history4).browse()["items"] == []
     assert len(ctx4.turns) == 4

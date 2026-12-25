@@ -54,7 +54,7 @@ def test_real_worker_uses_bearer_and_returns_answer(tmp_path):
         context = AgentContext(turns=[prompt])
         result = AgentResult()
         status = harness(execution, context, result)
-        assert status is Status.SUCCEEDED
+        assert status == Status.SUCCEEDED
         (path, authorization, user_agent, payload), = requests
         assert (path, authorization) == ("/v1/chat/completions", "Bearer secret")
         assert user_agent.startswith("agentrig/")
@@ -104,7 +104,7 @@ def test_real_worker_does_not_follow_redirects(tmp_path):
         status = harness(
             execution, AgentContext(turns=[Prompt("work")]), AgentResult(),
         )
-        assert status is Status.FAILED
+        assert status == Status.FAILED
         assert requests == [("POST", "/v1/chat/completions", "Bearer secret")]
     finally:
         harness.close()
@@ -153,7 +153,7 @@ def test_real_worker_forwards_provider_custom_headers(tmp_path):
     execution = Execution(cfg)
     try:
         status = harness(execution, AgentContext(turns=[Prompt("work")]), AgentResult())
-        assert status is Status.SUCCEEDED
+        assert status == Status.SUCCEEDED
         assert requests == [("/v1/chat/completions", "Bearer jwt-secret", "vk-secret", "team-a")]
     finally:
         harness.close()
@@ -194,7 +194,7 @@ def test_real_worker_passes_through_http_413_context_overflow(tmp_path):
     execution = Execution(cfg)
     try:
         status = harness(execution, AgentContext(turns=[Prompt("work")]), AgentResult())
-        assert status is Status.FAILED_CONTEXT_OVERFLOW
+        assert status == Status.FAILED_CONTEXT_OVERFLOW
     finally:
         harness.close()
         execution.close()

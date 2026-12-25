@@ -107,9 +107,9 @@ def test_event_readers_replay_interleaved_sessions_through_main_failure(agent, m
     def observe(events, caught_up):
         for event in result.getEventIter():
             events.append(event)
-            if event.status is Status.RUNNING and event.session_id is None:
+            if event.status == Status.RUNNING and event.session_id is None:
                 first_read.set()
-            if event.status is Status.SUCCEEDED and event.session_id == "child":
+            if event.status == Status.SUCCEEDED and event.session_id == "child":
                 caught_up.set()
 
     def wait_for_result():
@@ -127,7 +127,7 @@ def test_event_readers_replay_interleaved_sessions_through_main_failure(agent, m
             assert child_seen[0].wait(3)
             late.start()
             assert child_seen[1].wait(3) and joining.wait(3)
-            assert result.status is Status.RUNNING
+            assert result.status == Status.RUNNING
             for thread in (early, late, waiter):
                 thread.join(0.1)
                 assert thread.is_alive()
@@ -140,9 +140,9 @@ def test_event_readers_replay_interleaved_sessions_through_main_failure(agent, m
 
     assert all(not thread.is_alive() for thread in (early, late, waiter))
     assert joined == [result]
-    assert result.status is Status.FAILED
+    assert result.status == Status.FAILED
     terminal = result.events[-1]
-    assert terminal.status is Status.FAILED and terminal.session_id is None
+    assert terminal.status == Status.FAILED and terminal.session_id is None
     published = [id(event) for event in result.events]
     for events in streams:
         assert [id(event) for event in events] == published
@@ -150,7 +150,7 @@ def test_event_readers_replay_interleaved_sessions_through_main_failure(agent, m
     assert context.turns == [prompt, receipt, reasoning, prefix]
     assert [id(turn) for turn in result.getTurns()] == [id(turn) for turn in context.turns]
 
-    assert agent.run(context, "retry").status is Status.SUCCEEDED
+    assert agent.run(context, "retry").status == Status.SUCCEEDED
 
 
 @pytest.mark.parametrize("entry", ["run", "arun"])
@@ -176,7 +176,7 @@ def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkey
             assert started.wait(3)
             if entry == "arun":
                 worker.join(3)
-                assert not worker.is_alive() and results[0].status is Status.RUNNING
+                assert not worker.is_alive() and results[0].status == Status.RUNNING
                 pending = results[0].getTurns()
                 assert pending == []
             for submit in (second.run, second.arun):
@@ -188,17 +188,17 @@ def test_context_and_agent_reentry_are_rejected_until_completion(builder, monkey
                 context.fork()
             with pytest.raises(RuntimeError):
                 first.close()
-            assert second.run(AgentContext(), "independent").status is Status.SUCCEEDED
+            assert second.run(AgentContext(), "independent").status == Status.SUCCEEDED
         finally:
             release.set()
             worker.join(5)
             if results:
                 results[0].join()
-        assert not worker.is_alive() and results[0].status is Status.SUCCEEDED
+        assert not worker.is_alive() and results[0].status == Status.SUCCEEDED
         if entry == "arun":
             assert pending == []
             assert results[0].getTurns()[0] is prompt
-        assert second.run(context, "handoff").status is Status.SUCCEEDED
+        assert second.run(context, "handoff").status == Status.SUCCEEDED
 
 
 def test_input_validation_precedes_append_and_releases_context(agent):
@@ -211,7 +211,7 @@ def test_input_validation_precedes_append_and_releases_context(agent):
     with context.lock:
         with pytest.raises(RuntimeError):
             agent.arun(context, "locked")
-    assert agent.run(context, "recovered").status is Status.SUCCEEDED
+    assert agent.run(context, "recovered").status == Status.SUCCEEDED
 
 
 def test_arun_preserves_input_order_and_does_not_grant_file_access(agent, tmp_path, monkeypatch):
@@ -223,7 +223,7 @@ def test_arun_preserves_input_order_and_does_not_grant_file_access(agent, tmp_pa
     grants = agent.cfg.env.paths
     result = agent.arun(context, ["before", Path("figure.png"), {"review"}, "after"]).join()
 
-    assert result.status is Status.SUCCEEDED
+    assert result.status == Status.SUCCEEDED
     prompt = context.turns[0]
     assert result.getTurns()[0] is prompt
     before, material, skills, after = prompt.content
@@ -248,7 +248,7 @@ def test_run_rejects_caller_edited_history_without_mutation(agent, entry, field)
     assert context.turns == [old_prompt, summary]
     assert [turn.toJson() for turn in context.turns] == before
     setattr(summary, field, valid_value)
-    assert agent.run(context, "recovered").status is Status.SUCCEEDED
+    assert agent.run(context, "recovered").status == Status.SUCCEEDED
 
 
 def test_native_run_rejects_compaction_without_replaying_history(tmp_path, monkeypatch):
@@ -275,7 +275,7 @@ def test_native_run_rejects_compaction_without_replaying_history(tmp_path, monke
         monkeypatch.setattr(native.exe, "execute", unexpected_execution)
         result = native.run(context, next_prompt)
 
-    assert result.status is Status.UNSUPPORTED
+    assert result.status == Status.UNSUPPORTED
     assert not commands
     assert tuple(context.turns) == original_turns
 
@@ -298,11 +298,11 @@ def test_projection_failure_leaves_history_reusable(agent, monkeypatch, error, e
     with monkeypatch.context() as fault:
         fault.setattr(Serializer, "serialize", fail)
         result = agent.run(context, prompt)
-    assert result.status is expected
-    assert result.events[-1].status is expected and result.getTurns() == []
+    assert result.status == expected
+    assert result.events[-1].status == expected and result.getTurns() == []
     assert context.turns == [existing]
     retry = agent.run(context, prompt)
-    assert retry.status is Status.SUCCEEDED
+    assert retry.status == Status.SUCCEEDED
     assert context.turns[1] is prompt
 
 
@@ -311,8 +311,8 @@ def test_product_modal_terminal_passes_through_harness_to_agent(agent, monkeypat
     monkeypatch.setattr(Product, "run", lambda self, execution, hctx, emit: status)
     context = AgentContext()
     result = agent.arun(context, "input").join()
-    assert result.status is status and result.status.base() is Status.UNSUPPORTED
-    assert result.events[-1].status is status and context.turns == []
+    assert result.status == status and result.status.base() == Status.UNSUPPORTED
+    assert result.events[-1].status == status and context.turns == []
     assert agent.harness.state is HarnessState.READY
 
 
@@ -333,13 +333,13 @@ def test_round_without_main_output_ends_stream_and_discards_prompt(agent, monkey
     reader = Thread(target=lambda: observed.put(list(result.getEventIter())), daemon=True)
     reader.start()
     events = observed.get(timeout=5)
-    assert result.status is Status.SUCCEEDED and context.turns == [prior]
+    assert result.status == Status.SUCCEEDED and context.turns == [prior]
     assert result.getTurns() == []
     expected = [(Status.RUNNING, None)]
     if with_child:
         expected.extend([(Status.RUNNING, "child"), (Status.UPDATED, "child")])
         child_turn, = result.getTurns("child")
-        update, = (event for event in events if event.status is Status.UPDATED)
+        update, = (event for event in events if event.status == Status.UPDATED)
         assert update.turn is child_turn is result.subagent_ctxs["child"].turns[0] is child_answer
         assert result.getTurns("missing") == []
     assert [(event.status, event.session_id) for event in events] == [*expected, (Status.SUCCEEDED, None)]
@@ -369,7 +369,7 @@ def test_worker_exception_publishes_status_and_leaves_context_reusable(agent, mo
     with monkeypatch.context() as fault:
         fault.setattr(Product, "run", run)
         result = agent.arun(context, prompt).join() if background else agent.run(context, prompt)
-    assert result.status is expected
+    assert result.status == expected
     preserved = [prompt, answer] if with_output else []
     assert context.turns == [old, *preserved]
     snapshot = result.getTurns()
@@ -378,7 +378,7 @@ def test_worker_exception_publishes_status_and_leaves_context_reusable(agent, mo
         submitted, partial = snapshot
         assert submitted is context.turns[1] is prompt
         assert partial is context.turns[2] is answer
-    assert agent.run(context, Prompt("retry") if with_output else prompt).status is Status.SUCCEEDED
+    assert agent.run(context, Prompt("retry") if with_output else prompt).status == Status.SUCCEEDED
     assert snapshot == preserved
     snapshot.clear()
     assert result.getTurns() == preserved
@@ -435,12 +435,12 @@ def test_cli_reader_can_subscribe_before_tool_registration(cli_builder, monkeypa
             allow_start.set()
             assert running.wait(3)
             reply = agent.exe.execute(["AGENTRIG_TOOL", Report.name, '{"ready":true}'], timeout=5)
-            assert reply.status is Status.SUCCEEDED
+            assert reply.status == Status.SUCCEEDED
             answer = answers.get(timeout=3)
             record = Report.fetch(result)
             assert answer == {"ready": True}
             assert answer is record.answers[0]
-            assert result.status is Status.RUNNING
+            assert result.status == Status.RUNNING
         finally:
             allow_start.set()
             finish.set()
@@ -450,7 +450,7 @@ def test_cli_reader_can_subscribe_before_tool_registration(cli_builder, monkeypa
 
         assert not reader.is_alive()
         assert answers.empty()
-        assert result.status is Status.FAILED
+        assert result.status == Status.FAILED
 
 
 @pytest.mark.parametrize("entry", ["run", "arun"], ids=["projection-failure", "cancel"])
@@ -494,15 +494,15 @@ def test_cli_skill_conflict_and_cleanup_after_aborted_round(cli_builder, monkeyp
                 finally:
                     instance.cancel()
                     observed.join()
-                assert observed.status is Status.CANCELLED
+                assert observed.status == Status.CANCELLED
             elif entry == "run":
-                assert observed.status is Status.UNSUPPORTED
+                assert observed.status == Status.UNSUPPORTED
 
         assert len(projections) == 1
         assert context.toJson() == before
         socket_dir = Path(instance.cfg.env.getEnv()["AGENTRIG_TOOL_SOCKET_DIR"])
         assert not list(socket_dir.iterdir())
-        assert instance.run(context, prompt).status is Status.SUCCEEDED
+        assert instance.run(context, prompt).status == Status.SUCCEEDED
     assert not socket_dir.exists()
 
 

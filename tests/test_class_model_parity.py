@@ -456,13 +456,13 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
         assert first.cfg.clits is not second.cfg.clits
         first_socket = first.cfg.clits.socket_dir / f"{LocalTool.name}.sock"
         active_record = first_tool.start(first_socket)
-        assert active_record.status is Status.RUNNING and first_socket.exists()
+        assert active_record.status == Status.RUNNING and first_socket.exists()
 
         first_round = second.run(AgentContext(), "first round")
-        assert first_round.status is Status.SUCCEEDED
+        assert first_round.status == Status.SUCCEEDED
         first_record = LocalTool.fetch(first_round)
         assert second_tool.stop() is first_record
-        assert first_record.status is Status.SUCCEEDED and second_workspace.is_dir()
+        assert first_record.status == Status.SUCCEEDED and second_workspace.is_dir()
         child = first_round.subagent_ctxs["child"]
         assert first_round.getTurns("child")[0] is child.turns[0]
         first_execution, first_harness = first.exe, first.harness
@@ -471,16 +471,16 @@ def ownership_evidence(monkeypatch, tmp_path_factory):
             first_execution.resetCancellation()
         assert first_harness.state is HarnessState.CLOSED
         assert not workspace.exists()
-        assert not first_socket.exists() and active_record.status is Status.SUCCEEDED
+        assert not first_socket.exists() and active_record.status == Status.SUCCEEDED
         second.exe.resetCancellation()
         assert second.harness.state is HarnessState.READY
         assert second_workspace.is_dir()
         second_round = second.run(AgentContext(), "second round")
-        assert second_round.status is Status.SUCCEEDED
+        assert second_round.status == Status.SUCCEEDED
         second_record = LocalTool.fetch(second_round)
         assert second_record is not first_record and second_tool.stop() is second_record
         assert first_round.clits.pop(LocalTool.name) is first_record
-        assert first_record.status is Status.SUCCEEDED and first_record.name == LocalTool.name
+        assert first_record.status == Status.SUCCEEDED and first_record.name == LocalTool.name
         assert first_round.subagent_ctxs.pop("child") is child
         child.validate()
         assert child.turns[0].content == "child reply"

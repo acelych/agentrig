@@ -57,7 +57,7 @@ def test_first_send_and_replay_use_current_attachment_bytes(gateway, tmp_path):
     document.write_bytes(first[1])
     context = AgentContext()
     with Agent(builder) as agent:
-        assert agent.run(context, ["before", image, "between", document, "after"]).status is Status.SUCCEEDED
+        assert agent.run(context, ["before", image, "between", document, "after"]).status == Status.SUCCEEDED
     context.save(tmp_path)
     stored = context.toJson()
     assert stored["turns"][0]["content"] == [
@@ -69,7 +69,7 @@ def test_first_send_and_replay_use_current_attachment_bytes(gateway, tmp_path):
     document.write_bytes(second[1])
     context = AgentContext.load(context.id, tmp_path)
     with Agent(builder) as agent:
-        assert agent.arun(context, "follow-up").join().status is Status.SUCCEEDED
+        assert agent.arun(context, "follow-up").join().status == Status.SUCCEEDED
 
     assert [path for path, _ in requests] == ["/v1/chat/completions"] * 2
     initial, replay = (payload["messages"] for _, payload in requests)
@@ -105,8 +105,8 @@ def test_gateway_modality_error_sets_main_terminal_status(gateway, tmp_path, err
     with Agent(builder) as agent:
         result = agent.arun(context, [image, document]).join()
     assert len(requests) == 1
-    assert result.status is result.events[-1].status is expected
-    assert result.status.base() is (Status.FAILED if expected is Status.FAILED else Status.UNSUPPORTED)
+    assert result.status == result.events[-1].status == expected
+    assert result.status.base() is (Status.FAILED if expected == Status.FAILED else Status.UNSUPPORTED)
     assert context.turns == [] and result.getTurns() == []
 
 
@@ -118,5 +118,5 @@ def test_invalid_attachment_fails_before_gateway_request(gateway, tmp_path, data
     context = AgentContext()
     with Agent(builder) as agent:
         result = agent.run(context, ["describe", attachment])
-    assert result.status is Status.FAILED and context.turns == []
+    assert result.status == Status.FAILED and context.turns == []
     assert requests == []

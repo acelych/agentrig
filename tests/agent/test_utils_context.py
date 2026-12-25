@@ -290,7 +290,7 @@ def test_subagent_document_uses_session_id_and_skill_can_omit_directory():
     restored = TurnContext.fromJson(skill.toJson())
     assert isinstance(restored, SkillToolCall)
     assert restored.directory is None
-    assert restored.status is Status.FAILED
+    assert restored.status == Status.FAILED
     assert restored.error == skill.error
 
 

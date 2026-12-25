@@ -263,7 +263,7 @@ def test_bash_tool_call_interoperates_between_native_and_opencode(tmp_path):
 ])
 def test_native_terminal_status_roundtrip(tmp_path, status):
     serializer = NativeSerializer()
-    turn = BashToolCall("c", status, "pwd", "", "", exit_code=0 if status is Status.SUCCEEDED else None)
+    turn = BashToolCall("c", status, "pwd", "", "", exit_code=0 if status == Status.SUCCEEDED else None)
     source = serializer.serialize(AgentContext(turns=[Prompt("go"), turn]), tmp_path)
     _, (_, restored) = serializer.deserialize(AgentContext(), source)
     assert restored.status is status

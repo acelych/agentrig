@@ -361,7 +361,7 @@ def test_image_arguments_precede_prompt_and_stdin_is_closed(tmp_path, monkeypatc
 
     monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: "/usr/bin/codex"))
     product = CodexContext("guide", (), "prompt", (File(image),), cfg.env.workspace)
-    assert harness.run(Execution(), product, lambda _: None) is Status.SUCCEEDED
+    assert harness.run(Execution(), product, lambda _: None) == Status.SUCCEEDED
     assert seen["argv"].index("-i") < len(seen["argv"]) - 1
     assert seen["argv"][seen["argv"].index("-i") + 1] == str(image.resolve())
     assert seen["argv"][-1] == "-"
@@ -449,7 +449,7 @@ def test_jsonl_translation_and_terminal_parsing(tmp_path, monkeypatch):
     monkeypatch.setattr(CodexHarnessFactory, "executable", staticmethod(lambda env_vals: "/usr/bin/codex"))
     product = CodexContext(None, (), "hello", (), cfg.env.workspace)
     emitted = []
-    assert harness.run(Execution(), product, emitted.append) is Status.SUCCEEDED
+    assert harness.run(Execution(), product, emitted.append) == Status.SUCCEEDED
     assert [event["type"] for event in product.events] == ["reasoning", "command_execution", "agent_message", "turn.completed"]
     assert product.events[0]["text"] == "thinking"
     assert not list(owned.iterdir())
@@ -468,7 +468,7 @@ def test_runtime_fragments_do_not_merge_system_and_failed_command_status_survive
     assert fragment.events[0]["status"] == "failed"
     _, turns = serializer.deserialize(context, fragment)
     assert context.persist.system == "caller"
-    assert turns[0].status is Status.FAILED and turns[0].exit_code == 3
+    assert turns[0].status == Status.FAILED and turns[0].exit_code == 3
 
 
 @pytest.mark.unit
@@ -487,7 +487,7 @@ def test_malformed_and_cancelled_results_fail_closed(tmp_path, monkeypatch):
         def execute(self, argv, **kwargs):
             return SimpleNamespace(status=Status.CANCELLED)
 
-    assert harness.run(Execution(), CodexContext(None, (), "hello", (), cfg.env.workspace), lambda _: None) is Status.CANCELLED
+    assert harness.run(Execution(), CodexContext(None, (), "hello", (), cfg.env.workspace), lambda _: None) == Status.CANCELLED
 
 
 @pytest.mark.integration
@@ -504,7 +504,7 @@ def test_fake_model_cli_integration(tmp_path, monkeypatch):
     harness = CodexHarnessFactory.getHarness(cfg)
     product = CodexContext(None, (), "hello", (), cfg.env.workspace)
     emitted = []
-    assert harness.run(Execution(cfg), product, emitted.append) is Status.SUCCEEDED
+    assert harness.run(Execution(cfg), product, emitted.append) == Status.SUCCEEDED
     assert product.thread_id == "01234567-89ab-cdef-0123-456789abcdef"
     assert [event["type"] for event in product.events] == ["agent_message", "turn.completed"]
     assert not list((cfg.env.home_cache / "codex").iterdir())
@@ -536,7 +536,7 @@ def test_public_agent_codex_loopback_projects_provider_and_persist(tmp_path, mon
         context = AgentContext(persist=PersistContext(system="loopback system", instructions=["extra instruction"]))
         with Agent(builder) as agent:
             result = agent.run(context, "hello")
-        assert result.status is Status.SUCCEEDED
+        assert result.status == Status.SUCCEEDED
         assert any(isinstance(turn, Answer) and turn.content == "loopback answer" for turn in context.turns)
         assert context.persist.system == "loopback system"
         assert ResponsesChainHandler.requests
@@ -597,9 +597,9 @@ def test_real_public_agent_codex_full_responses_chain(tmp_path, monkeypatch):
         context = AgentContext(persist=persist)
         with Agent(builder) as agent:
             result = agent.run(context, "run the loopback command")
-            assert result.status is Status.SUCCEEDED, (result.status, result.events, ResponsesChainHandler.requests)
+            assert result.status == Status.SUCCEEDED, (result.status, result.events, ResponsesChainHandler.requests)
         assert any(isinstance(turn, Reasoning) for turn in context.turns)
-        assert any(isinstance(turn, BashToolCall) and turn.status is Status.FAILED and turn.exit_code == 1
+        assert any(isinstance(turn, BashToolCall) and turn.status == Status.FAILED and turn.exit_code == 1
                    for turn in context.turns), ([turn.toJson() for turn in context.turns if isinstance(turn, BashToolCall)], ResponsesChainHandler.requests)
         assert any(isinstance(turn, Answer) and turn.content == "chain answer" for turn in context.turns)
         assert context.persist.system == "caller system"
@@ -644,9 +644,9 @@ def test_real_public_agent_codex_two_turn_resume_replays_failed_bash(tmp_path, m
         with Agent(builder) as agent:
             first = agent.run(context, "first")
             second = agent.run(context, "second")
-        assert first.status is Status.SUCCEEDED
-        assert second.status is Status.SUCCEEDED, (second.status, second.events, [turn.toJson() for turn in context.turns], ResponsesChainHandler.requests)
-        assert any(isinstance(turn, BashToolCall) and turn.status is Status.FAILED and turn.exit_code != 0
+        assert first.status == Status.SUCCEEDED
+        assert second.status == Status.SUCCEEDED, (second.status, second.events, [turn.toJson() for turn in context.turns], ResponsesChainHandler.requests)
+        assert any(isinstance(turn, BashToolCall) and turn.status == Status.FAILED and turn.exit_code != 0
                    for turn in first.getTurns())
         assert any(isinstance(turn, Answer) and turn.content == "second answer" for turn in second.getTurns())
         assert len(ResponsesChainHandler.requests) >= 3
@@ -689,7 +689,7 @@ def test_real_public_agent_codex_fork_uses_second_agent_cache(tmp_path, monkeypa
         builder, _, _ = _real_responses_agent(tmp_path / "second", server, rig_home=second_home)
         with Agent(builder) as second_agent:
             second = second_agent.run(fork, "forked")
-        assert first.status is Status.SUCCEEDED and second.status is Status.SUCCEEDED
+        assert first.status == Status.SUCCEEDED and second.status == Status.SUCCEEDED
         assert any(isinstance(turn, Answer) and turn.content == "fork answer" for turn in original.turns)
         assert any(isinstance(turn, Answer) and turn.content == "fork answer" for turn in fork.turns)
         assert original.id != fork.id
@@ -731,8 +731,8 @@ def test_real_public_agent_codex_cli_tool_chain(tmp_path, monkeypatch):
         with Agent(builder) as agent:
             result = agent.run(AgentContext(), "use the loopback tool")
             record = LoopbackCli.fetch(result)
-        assert result.status is Status.SUCCEEDED, (result.status, result.events, record.errors, ResponsesChainHandler.requests)
-        assert record.status is Status.SUCCEEDED
+        assert result.status == Status.SUCCEEDED, (result.status, result.events, record.errors, ResponsesChainHandler.requests)
+        assert record.status == Status.SUCCEEDED
         assert record.answers == [{"value": "from-codex"}]
         assert not (tmp_path / "workspace" / ".agentrig-codex-tool").exists()
         assert any(isinstance(turn, Answer) and turn.content == "tool answer" for turn in result.getTurns())
@@ -773,8 +773,8 @@ def test_real_public_agent_codex_bwrap_sandbox_loopback(tmp_path, monkeypatch):
         builder.env.mode("sandbox").env.env_vals({"PATH": os.environ["PATH"]})
         with Agent(builder) as agent:
             result = agent.run(AgentContext(), "sandbox command")
-        assert result.status is Status.SUCCEEDED
-        assert any(isinstance(turn, BashToolCall) and turn.status is Status.FAILED and turn.exit_code == 1
+        assert result.status == Status.SUCCEEDED
+        assert any(isinstance(turn, BashToolCall) and turn.status == Status.FAILED and turn.exit_code == 1
                    for turn in result.getTurns())
         assert ResponsesChainHandler.requests[0][1].get("x-loopback") == "codex-test"
     finally:
@@ -827,13 +827,14 @@ def test_codex_maps_explicit_context_overflow_errors(tmp_path, monkeypatch, even
             def execute(self, argv, *, stdin=None, env=None, on_stdout=None):
                 if on_stdout is not None:
                     on_stdout(json.dumps(event_obj))
-                return type("R", (), {"status": run_status})()
+                return type("R", (), {"status": run_status, "returncode": 1 if run_status != Status.SUCCEEDED else 0, "error": None, "stderr": ""})()
 
             def cancellationRequested(self):
                 return False
 
         status = harness.run(FakeExecution(), product, lambda *args, **kwargs: None)
-        assert status is expected
+        assert status == expected
+        assert status.desc and "stage=exec" in status.desc
     finally:
         cfg.close()
 
@@ -853,7 +854,7 @@ def test_codex_exec_trace_survives_context_roundtrip(tmp_path):
         {"path": "/workspace/note.txt", "kind": "add"},
         {"path": "/workspace/source.txt", "kind": "update"},
     ]
-    assert isinstance(failed, BashToolCall) and failed.exit_code == 1 and failed.status is Status.FAILED
+    assert isinstance(failed, BashToolCall) and failed.exit_code == 1 and failed.status == Status.FAILED
     assert isinstance(answer, Answer) and answer.content == "DONE"
     context = AgentContext.fromJson(context.toJson())
     context.turns.append(Prompt("next"))
@@ -874,7 +875,7 @@ def test_codex_progress_and_failed_mcp_result(tmp_path):
         harness._record(product, json.dumps({"type": kind, "item": item}), emitted.append)
     assert len(emitted) == 1
     _, (turn,) = harness.serializer.deserialize(AgentContext(), product)
-    assert turn.status is Status.FAILED and turn.error == "missing"
+    assert turn.status == Status.FAILED and turn.error == "missing"
     assert turn.request == {"server": "local", "tool": "inspect", "arguments": {"path": "a"}}
     with pytest.raises(ValueError):
         harness.serializer._eventTurn({"id": "bad", "type": "file_change", "status": "completed", "changes": [{}]})

@@ -23,16 +23,16 @@ def execution_for(config):
 def test_output_exit_failure_and_timeout(tmp_path, execution_for):
     execution = execution_for(tmp_path)
     result = execution.execute([sys.executable, "-c", "import sys; print(sys.stdin.read()); sys.exit(3)"], stdin="hello")
-    assert result.status is Status.FAILED and result.returncode == 3 and result.error is None
+    assert result.status == Status.FAILED and result.returncode == 3 and result.error is None
     assert result.stdout.strip() == "hello"
     result = execution.execute(["/nonexistent-execution-test"])
-    assert result.status is Status.FAILED and result.returncode is None and result.error
+    assert result.status == Status.FAILED and result.returncode is None and result.error
     result = execution.execute([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.1)
-    assert result.status is Status.TIMEOUT and result.error
+    assert result.status == Status.TIMEOUT and result.error
     result = execution.execute([
         sys.executable, "-c", "import os; os.write(1, b'\\xff')",
     ])
-    assert result.status is Status.SUCCEEDED and result.stdout == "\ufffd"
+    assert result.status == Status.SUCCEEDED and result.stdout == "\ufffd"
     execution.close()
 
 
@@ -53,9 +53,9 @@ def test_cancel_overlap_reset_and_close(tmp_path, execution_for):
     finally:
         execution.cancel()
         thread.join(5)
-    assert not thread.is_alive() and results[0].status is Status.CANCELLED
+    assert not thread.is_alive() and results[0].status == Status.CANCELLED
     assert results[0].returncode is not None and results[0].error is None
-    assert execution.execute([sys.executable]).status is Status.CANCELLED
+    assert execution.execute([sys.executable]).status == Status.CANCELLED
     execution.resetCancellation()
     assert execution.execute([sys.executable, "-c", "pass"]).returncode == 0
     execution.close()
@@ -72,15 +72,15 @@ def test_cleanup_preserves_cancellation_and_ordinary_commands_remain_blocked(tmp
     try:
         result = execution.execute(command, timeout=5, cleanup=True,
                                    on_stdout=lambda _: observed.append(execution.cancellationRequested()))
-        assert result.status is Status.SUCCEEDED and result.stdout == "exported\n"
+        assert result.status == Status.SUCCEEDED and result.stdout == "exported\n"
         assert observed == [True]
         assert execution.waitForCancellation(0)
         blocked = execution.execute(command)
-        assert blocked.status is Status.CANCELLED and blocked.returncode is None
+        assert blocked.status == Status.CANCELLED and blocked.returncode is None
         assert blocked.stdout == ""
         execution.resetCancellation()
         assert not execution.cancellationRequested()
-        assert execution.execute(command).status is Status.SUCCEEDED
+        assert execution.execute(command).status == Status.SUCCEEDED
     finally:
         execution.close()
 
@@ -99,7 +99,7 @@ def test_cleanup_is_interrupted_by_a_new_request(tmp_path, execution_for, interr
             assert execution.cancellationRequested()
             workers.submit(getattr(execution, interrupt)).result(timeout=3)
             result = running.result(timeout=3)
-            assert result.status is Status.CANCELLED and result.returncode == -signal.SIGTERM
+            assert result.status == Status.CANCELLED and result.returncode == -signal.SIGTERM
             assert execution.cancellationRequested()
     finally:
         execution.close()
@@ -111,7 +111,7 @@ def test_cleanup_honors_timeout_after_cancellation(tmp_path, execution_for):
         execution.cancel()
         command = [sys.executable, "-c", "import time; time.sleep(30)"]
         result = execution.execute(command, timeout=0.1, cleanup=True)
-        assert result.status is Status.TIMEOUT and result.returncode is not None
+        assert result.status == Status.TIMEOUT and result.returncode is not None
         assert execution.cancellationRequested()
     finally:
         execution.close()
@@ -183,7 +183,7 @@ def test_callback_failure_terminates_and_reaps_child(tmp_path, execution_for):
         raise ValueError("callback failed")
     result = execution.execute([sys.executable, "-c",
         "import os,time; os.write(1,b'hello\\n'); time.sleep(30)"], on_stdout=fail)
-    assert result.status is Status.FAILED and result.error
+    assert result.status == Status.FAILED and result.error
     assert result.stdout == "hello\n" and result.returncode is not None
     assert execution.execute([sys.executable, "-c", "pass"]).returncode == 0
     execution.close()
@@ -196,7 +196,7 @@ def test_large_stdin_and_both_output_pipes_are_drained(tmp_path, execution_for):
             "os.write(1,b'a'*200000); os.write(2,b'b'*200000); "
             "os.write(1,str(len(sys.stdin.read())).encode())")
     result = execution.execute([sys.executable, "-c", code], stdin=data, timeout=10)
-    assert result.status is Status.SUCCEEDED and result.returncode == 0
+    assert result.status == Status.SUCCEEDED and result.returncode == 0
     assert result.stdout == "a" * 200000 + str(len(data))
     assert result.stderr == "b" * 200000
     execution.close()
@@ -208,7 +208,7 @@ def test_timeout_terminates_descendant_after_parent_exits(tmp_path, execution_fo
             "subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); "
             "print('parent exited', flush=True)")
     result = execution.execute([sys.executable, "-c", code], timeout=0.5)
-    assert result.status is Status.TIMEOUT
+    assert result.status == Status.TIMEOUT
     assert result.stdout == "parent exited\n"
     assert result.returncode is not None
     execution.close()
@@ -228,7 +228,7 @@ def test_cancellation_during_output_delivery_preserves_natural_exit(tmp_path, ex
     code = "import os,signal,sys; print(os.getpid(), flush=True); "
     code += "os.kill(os.getpid(), signal.SIGTERM)" if exit_code < 0 else f"sys.exit({exit_code})"
     result = execution.execute([sys.executable, "-c", code], on_stdout=cancel_after_exit)
-    assert result.status is (Status.SUCCEEDED if exit_code == 0 else Status.FAILED)
+    assert result.status == (Status.SUCCEEDED if exit_code == 0 else Status.FAILED)
     assert result.returncode == exit_code and result.error is None
     execution.close()
 
@@ -241,7 +241,7 @@ def test_timeout_is_preserved_when_cancellation_arrives_during_drain(tmp_path, e
     result = execution.execute([sys.executable, "-c", code], timeout=0.5,
                                on_stdout=lambda _: execution.cancel())
     assert execution.cancellationRequested()
-    assert result.status is Status.TIMEOUT and result.returncode == 0 and result.error
+    assert result.status == Status.TIMEOUT and result.returncode == 0 and result.error
     execution.close()
 
 
@@ -271,7 +271,7 @@ def test_cancel_terminates_child_while_output_callback_is_blocked(tmp_path, exec
     finally:
         worker.join(6)
         execution.close()
-    assert not worker.is_alive() and results[0].status is Status.CANCELLED
+    assert not worker.is_alive() and results[0].status == Status.CANCELLED
 
 
 def test_cancel_terminates_descendant_before_returning(tmp_path, execution_for, monkeypatch):
@@ -303,7 +303,7 @@ def test_cancel_terminates_descendant_before_returning(tmp_path, execution_for, 
         finally:
             release_monitor.set()
         result = running.result(timeout=3)
-        assert result.status is Status.CANCELLED and result.returncode == -signal.SIGTERM
+        assert result.status == Status.CANCELLED and result.returncode == -signal.SIGTERM
     execution.close()
 
 
@@ -334,7 +334,7 @@ def test_agent_close_waits_for_public_execution_before_releasing_workspace():
             release.set()
         result = running.result(timeout=3)
         closing.result(timeout=3)
-        assert result.status is Status.CANCELLED and result.returncode == -signal.SIGTERM
+        assert result.status == Status.CANCELLED and result.returncode == -signal.SIGTERM
         assert not workspace.exists()
 
 
@@ -358,8 +358,8 @@ def test_public_execution_callback_cannot_close_itself():
     worker.join(5)
     assert not worker.is_alive()
     try:
-        assert results[0].status is Status.SUCCEEDED
-        assert execution.execute([sys.executable, "-c", "pass"]).status is Status.SUCCEEDED
+        assert results[0].status == Status.SUCCEEDED
+        assert execution.execute([sys.executable, "-c", "pass"]).status == Status.SUCCEEDED
     finally:
         agent.close()
     assert not workspace.exists()
@@ -381,7 +381,7 @@ def test_close_retries_failed_process_cleanup(tmp_path, execution_for, monkeypat
         with monkeypatch.context() as patch:
             patch.setattr(Execution, "terminate", staticmethod(refuse_termination))
             result = execution.execute(command, on_stdout=fail_callback)
-            assert result.status is Status.FAILED and result.returncode is None
+            assert result.status == Status.FAILED and result.returncode is None
             with pytest.raises(PermissionError):
                 execution.close()
             os.kill(pids[0], 0)

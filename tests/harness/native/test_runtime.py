@@ -71,7 +71,7 @@ def test_lossy_custom_command_history_is_unsupported_before_execution(tmp_path):
     source = AgentContext(turns=[Prompt("work"), turn, Prompt("continue")])
 
     status, result = command.run(product, source)
-    assert status is Status.UNSUPPORTED and result.events == []
+    assert status == Status.UNSUPPORTED and result.events == []
     assert not command.calls
 
 
@@ -83,7 +83,7 @@ def test_compacted_opencode_history_cannot_be_projected_by_native(tmp_path):
     product = harness(tmp_path)
     execution = ScriptedExecution([])
     status, _ = execution.run(product, source)
-    assert status is Status.UNSUPPORTED
+    assert status == Status.UNSUPPORTED
     assert not execution.calls and source.toJson() == expected
 
 
@@ -104,14 +104,14 @@ def test_tool_loop_delivers_completed_turns(tmp_path):
 
     execution = ScriptedExecution([completion("working", [call()]), finish_command, finish_model])
     status, _ = execution.run(harness(tmp_path, ["run_command"]), source, result)
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     turns = result.getTurns()
     current, working, tool, final = turns
     assert current is prompt
     assert isinstance(working, Answer) and working.content == "working"
     assert isinstance(tool, BashToolCall) and tool.call_id == "c"
     assert isinstance(final, Answer) and final.content == "done"
-    assert tool.status is Status.FAILED and tool.exit_code == 3 and tool.error is None
+    assert tool.status == Status.FAILED and tool.exit_code == 3 and tool.error is None
     assert (tool.stdout, tool.stderr) == ("out", "err")
     before_command, before_feedback = observed
     assert before_command == (AgentEvent(Status.UPDATED, prompt), AgentEvent(Status.UPDATED, working))
@@ -134,9 +134,9 @@ def test_interrupted_command_leaves_unanswered_calls_out_of_context(tmp_path, co
     prompt = Prompt("work")
     source = AgentContext(turns=[prompt])
     status, result = execution.run(harness(tmp_path, ["run_command"]), source)
-    assert status is command.status
+    assert status == command.status
     current, turn = result.getTurns()
-    assert turn.call_id == "a" and turn.status is command.status
+    assert turn.call_id == "a" and turn.status == command.status
     assert turn.exit_code == command.returncode and turn.stdout == "partial"
     assert len(source.turns) == 2 and source.turns[0] is current is prompt
     assert source.turns[1] is turn
@@ -152,7 +152,7 @@ def test_command_exception_leaves_only_the_notified_prefix(tmp_path):
         RuntimeError("execution failed"),
     ])
     status, result = execution.run(harness(tmp_path, ["run_command"]), source)
-    assert status is Status.FAILED
+    assert status == Status.FAILED
     current, answer, tool = result.getTurns()
     assert isinstance(answer, Answer) and answer.content == "working"
     assert isinstance(tool, BashToolCall) and tool.call_id == "a" and tool.stdout == "completed"
@@ -176,7 +176,7 @@ def test_multiple_tool_calls_execute_and_replay_as_valid_pairs(tmp_path):
     product = harness(tmp_path, ["run_command"])
     status, result = execution.run(product, source)
 
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     _, first, second, answer = result.getTurns()
     assert isinstance(first, BashToolCall) and isinstance(second, BashToolCall)
     assert [first.call_id, second.call_id] == ["a", "b"]
@@ -193,10 +193,10 @@ def test_invalid_arguments_preserved_for_feedback(tmp_path):
     execution = ScriptedExecution([completion(calls=[call(arguments="not-json")]), completion("done")])
     source = AgentContext(turns=[Prompt("work")])
     status, _ = execution.run(harness(tmp_path, ["run_command"]), source)
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     assert len(execution.calls) == 2
     _, tool, _ = source.turns
-    assert isinstance(tool, CustomToolCall) and tool.status is Status.FAILED
+    assert isinstance(tool, CustomToolCall) and tool.status == Status.FAILED
     assert tool.request == {"_native_raw_arguments": "not-json"}
     messages = Json.loads(execution.calls[-1][1]["stdin"])["messages"]
     assert messages[-2]["tool_calls"][0]["function"]["arguments"] == "not-json"
@@ -210,7 +210,7 @@ def test_unavailable_tool_feedback_does_not_launch_command(tmp_path, name, statu
     execution = ScriptedExecution([completion(calls=[request]), completion("done")])
     source = AgentContext(persist=PersistContext(tools=[ToolDesc(name)]), turns=[Prompt("work")])
     outcome, _ = execution.run(harness(tmp_path), source)
-    assert outcome is Status.SUCCEEDED
+    assert outcome == Status.SUCCEEDED
     _, tool, _ = source.turns
     assert isinstance(tool, CustomToolCall) and tool.status is status
     assert len(execution.calls) == 2
@@ -227,7 +227,7 @@ def test_worker_failure_is_reported(tmp_path):
     worker = ExecutionResult(Status.SUCCEEDED, 0, json.dumps({"ok": False, "error": "HTTP request failed with status 500"}))
     source = AgentContext(turns=[Prompt("work")])
     status, result = ScriptedExecution([worker]).run(harness(tmp_path), source)
-    assert status is Status.FAILED and result.events == []
+    assert status == Status.FAILED and result.events == []
 
 
 @pytest.mark.parametrize("stdout", [b'{"ok": true}', '{"ok": true, "body": {"n": 1e999}}'])
@@ -236,7 +236,7 @@ def test_invalid_worker_output_fails_the_model_turn(tmp_path, stdout):
     source = AgentContext(turns=[Prompt("work")])
     execution = ScriptedExecution([worker])
     status, result = execution.run(harness(tmp_path), source)
-    assert status is Status.FAILED and result.events == []
+    assert status == Status.FAILED and result.events == []
     assert len(execution.calls) == 1
 
 
@@ -246,11 +246,12 @@ def test_invalid_worker_output_fails_the_model_turn(tmp_path, stdout):
     (Status.CANCELLED, None),
 ])
 def test_worker_execution_failure_returns_terminal_status(tmp_path, status, returncode):
-    worker = ExecutionResult(status, returncode, error="deadline" if status is Status.TIMEOUT else None)
+    worker = ExecutionResult(status, returncode, error="deadline" if status == Status.TIMEOUT else None)
     source = AgentContext(turns=[Prompt("private payload")])
     execution = ScriptedExecution([worker])
     outcome, result = execution.run(harness(tmp_path), source)
-    assert outcome is status and result.events == []
+    assert outcome == status and result.events == []
+    assert outcome.desc and "stage=transport" in outcome.desc
     assert "timeout" not in execution.calls[0][1]
 
 
@@ -272,7 +273,7 @@ def test_protocol_failure_preserves_text_without_executing_tools(tmp_path, finis
     execution = ScriptedExecution([worker])
     source = AgentContext(turns=[Prompt("work")])
     status, result = execution.run(harness(tmp_path, ["run_command"]), source)
-    assert status is Status.FAILED
+    assert status == Status.FAILED
     turns = result.getTurns()
     assert [(type(turn), turn.content) for turn in turns] == [
         (Prompt, "work"), (Reasoning, "thinking"), (Answer, "partial"),
@@ -295,7 +296,7 @@ def test_protocol_failure_only_retains_independently_valid_fields(tmp_path, mess
     prompt = Prompt("work")
     source = AgentContext(turns=[prompt])
     status, result = ScriptedExecution([worker]).run(harness(tmp_path), source)
-    assert status is Status.FAILED
+    assert status == Status.FAILED
     turns = result.getTurns()
     if expected:
         current, *outputs = turns
@@ -323,7 +324,7 @@ def test_reasoning_alias_and_extra_gateway_fields_succeed_end_to_end(tmp_path):
     }]}}))
     source = AgentContext(turns=[Prompt("work")])
     status, result = ScriptedExecution([worker]).run(harness(tmp_path), source)
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     assert [(type(turn), turn.content) for turn in result.getTurns()] == [
         (Prompt, "work"), (Reasoning, "gateway reasoning"), (Answer, "final answer"),
     ]
@@ -340,15 +341,15 @@ def test_agent_owns_prompt_commit_and_main_terminal_status(tmp_path, monkeypatch
         monkeypatch.setattr(agent.exe, "execute", execution.execute)
         timed_out = Prompt("timeout")
         failed = agent.run(context, timed_out)
-        assert failed.status is Status.TIMEOUT
+        assert failed.status == Status.TIMEOUT
         assert failed.getTurns() == context.turns == []
         interrupted = agent.run(context, "interrupted")
-        assert interrupted.status is Status.CANCELLED_INTERRUPT
+        assert interrupted.status == Status.CANCELLED_INTERRUPT
         assert interrupted.getTurns() == context.turns == []
         prompt = Prompt("work")
         first = agent.run(context, prompt)
         second = agent.run(context, "continue")
-    assert first.status is second.status is Status.SUCCEEDED
+    assert first.status == second.status == Status.SUCCEEDED
     first_prompt, first_answer = first.getTurns()
     second_prompt, second_answer = second.getTurns()
     assert first_prompt is prompt
@@ -382,7 +383,7 @@ def test_native_records_latest_response_token_usage(tmp_path):
         reply_with_usage("done", {"prompt_tokens": 20, "completion_tokens": 8}),
     ])
     status, result = execution.run(harness(tmp_path, allowed=("run_command",)), AgentContext(turns=[Prompt("work")]))
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     assert result.token_usage == 28
 
     # Responses-style input_tokens + output_tokens.
@@ -390,7 +391,7 @@ def test_native_records_latest_response_token_usage(tmp_path):
         reply_with_usage("ok", {"input_tokens": 30, "output_tokens": 12}),
     ])
     status, result = execution_resp.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     assert result.token_usage == 42
 
     # total_tokens takes precedence; missing usage stays None.
@@ -398,12 +399,12 @@ def test_native_records_latest_response_token_usage(tmp_path):
         reply_with_usage("ok", {"total_tokens": 99, "prompt_tokens": 1, "completion_tokens": 2}),
     ])
     status, result = execution_total.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     assert result.token_usage == 99
 
     execution_none = ScriptedExecution([reply_with_usage("ok", None)])
     status, result = execution_none.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
-    assert status is Status.SUCCEEDED
+    assert status == Status.SUCCEEDED
     assert result.token_usage is None
 
 
@@ -419,7 +420,7 @@ def test_native_maps_explicit_context_overflow_errors(tmp_path, http_status, bod
     payload = json.dumps({"ok": False, "error": "http error", "http_status": http_status, "body": json.dumps(body)})
     execution = ScriptedExecution([ExecutionResult(Status.SUCCEEDED, 0, stdout=payload)])
     status, _ = execution.run(harness(tmp_path), AgentContext(turns=[Prompt("work")]))
-    assert status is expected
+    assert status == expected
 
 
 def test_native_surfaces_sanitized_tool_infrastructure_failure(tmp_path):
@@ -441,9 +442,9 @@ def test_native_surfaces_sanitized_tool_infrastructure_failure(tmp_path):
         ),
     ])
     status, result = execution.run(product, AgentContext(turns=[Prompt("work")]))
-    assert status is Status.FAILED
+    assert status == Status.FAILED
     tool = next(turn for turn in result.getTurns() if isinstance(turn, BashToolCall))
-    assert tool.status is Status.FAILED
+    assert tool.status == Status.FAILED
     assert tool.error is not None
     assert "stage=tool_execution" in tool.error
     assert "returncode=127" in tool.error

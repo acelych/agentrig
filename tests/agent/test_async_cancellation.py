@@ -105,11 +105,11 @@ def test_cancellation_before_worker_runs_allows_retrying_same_prompt(process_bui
             result = agent.arun(context, prompt)
             result.join()
         assert context.turns == [prior]
-        assert result.status is Status.CANCELLED
+        assert result.status == Status.CANCELLED
         terminal, = result.events
-        assert terminal.status is Status.CANCELLED and terminal.turn is None and terminal.session_id is None
+        assert terminal.status == Status.CANCELLED and terminal.turn is None and terminal.session_id is None
         retry = agent.run(context, prompt)
-        assert retry.status is Status.SUCCEEDED
+        assert retry.status == Status.SUCCEEDED
         assert context.turns[1] is prompt
 
 
@@ -144,13 +144,13 @@ def test_failed_thread_start_discards_temporary_prompt_and_releases_locks(proces
                 assert not worker.is_alive()
             else:
                 result = agent.arun(context, prompt)
-                assert result.status is Status.FAILED
+                assert result.status == Status.FAILED
                 terminal, = result.events
-                assert terminal.status is Status.FAILED and terminal.turn is None and terminal.session_id is None
+                assert terminal.status == Status.FAILED and terminal.turn is None and terminal.session_id is None
         assert context.turns == [prior]
         assert commands.empty()
         retry = agent.run(context, prompt)
-        assert retry.status is Status.SUCCEEDED
+        assert retry.status == Status.SUCCEEDED
         assert context.turns[1] is prompt
 
 
@@ -201,7 +201,7 @@ def test_execution_callback_cannot_deadlock_concurrent_agent_close(process_build
     assert len(callback_errors) == 1 and isinstance(callback_errors[0], RuntimeError)
     assert not close_errors and not workspace.exists()
     outcome, = outcomes
-    assert outcome.status is Status.CANCELLED
+    assert outcome.status == Status.CANCELLED
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
@@ -221,14 +221,14 @@ def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_
         try:
             assert harness.ready.wait(5)
             os.kill(harness.pid, 0)
-            assert result.status is Status.RUNNING
+            assert result.status == Status.RUNNING
             agent.cancel()
             assert harness.draining.wait(5)
-            assert harness.outcome.status is Status.CANCELLED
+            assert harness.outcome.status == Status.CANCELLED
             assert harness.outcome.returncode == -signal.SIGKILL
             with pytest.raises(ProcessLookupError):
                 os.kill(harness.pid, 0)
-            assert result.status is Status.RUNNING
+            assert result.status == Status.RUNNING
             with pytest.raises(RuntimeError):
                 agent.close()
             with pytest.raises(RuntimeError):
@@ -239,11 +239,11 @@ def test_background_run_reaps_sigterm_resistant_process_before_terminal(process_
                 agent.cancel()
             result.join()
 
-        assert result.status is Status.CANCELLED
+        assert result.status == Status.CANCELLED
         assert [turn.content for turn in context.turns] == ["cancel", "ready", "drained"]
 
         retry = agent.run(context, "retry")
-        assert retry.status is Status.SUCCEEDED
+        assert retry.status == Status.SUCCEEDED
         assert context.turns[-1].content == "42"
 
 
@@ -296,10 +296,10 @@ def test_sync_wait_interrupt_cancels_round_and_waits_for_cleanup(process_builder
         [result] = waiting_on
         assert fault_delivered
         assert error.value is interrupt
-        assert result.status is Status.CANCELLED
+        assert result.status == Status.CANCELLED
         assert context.turns[0] is prompt
         assert context.turns[-1].content == "cleanup finished"
-        assert agent.run(context, "retry").status is Status.SUCCEEDED
+        assert agent.run(context, "retry").status == Status.SUCCEEDED
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
@@ -323,14 +323,14 @@ def test_interrupting_join_does_not_cancel_the_round(process_builder, monkeypatc
             with pytest.raises(KeyboardInterrupt):
                 sender.start()
                 result.join()
-            assert result.status is Status.RUNNING
+            assert result.status == Status.RUNNING
         finally:
             sender.cancel()
             if sender.ident is not None:
                 sender.join()
             release.set()
             result.join()
-        assert result.status is Status.SUCCEEDED
+        assert result.status == Status.SUCCEEDED
         assert [turn.content for turn in context.turns] == ["work", "done"]
 
 
@@ -353,7 +353,7 @@ def test_sync_wait_interrupt_after_completion_does_not_cancel_following_round(pr
 
         def interrupt_after_handoff(result):
             if not following:
-                assert join(result).status is Status.SUCCEEDED
+                assert join(result).status == Status.SUCCEEDED
                 following.append(agent.arun(context, "next"))
                 assert next_entered.wait(3)
                 raise KeyboardInterrupt
@@ -370,5 +370,5 @@ def test_sync_wait_interrupt_after_completion_does_not_cancel_following_round(pr
                 result.join()
 
         [result] = following
-        assert result.status is Status.SUCCEEDED
+        assert result.status == Status.SUCCEEDED
         assert [turn.content for turn in context.turns] == ["first", "done", "next", "done"]

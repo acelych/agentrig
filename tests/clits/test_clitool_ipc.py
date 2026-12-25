@@ -64,7 +64,7 @@ def test_command_queries_and_submits_via_argument_file_and_stdin(endpoint, cli_c
     second = {"items": [1, 2], "label": None, "extra": False}
     third = {"items": [0], "label": "last"}
     running = tool.start(path)
-    assert running.status is Status.RUNNING
+    assert running.status == Status.RUNNING
     try:
         duplicate = path.with_name("duplicate.sock")
         with pytest.raises(RuntimeError):
@@ -94,7 +94,7 @@ def test_command_queries_and_submits_via_argument_file_and_stdin(endpoint, cli_c
 
     assert not path.exists()
     assert initial is running
-    assert initial.status is Status.SUCCEEDED
+    assert initial.status == Status.SUCCEEDED
     assert (initial.calls, initial.answers, initial.errors) == (3, [first, second, third], [])
 
 
@@ -156,7 +156,7 @@ def test_rejections_do_not_stop_server_or_record_discarded_answers(endpoint, cli
         result = tool.stop()
     assert result is record
     assert result.calls == len(invalid) + 1
-    assert result.status is Status.SUCCEEDED
+    assert result.status == Status.SUCCEEDED
     assert result.answers == [{"items": [4], "label": "bad"}, {"items": [4], "label": "ok"}]
     assert len(result.errors) == len(invalid) + 1
     assert all(result.errors)
@@ -202,7 +202,7 @@ def test_stop_drains_or_interrupts_a_partially_read_request(endpoint, cli_cfg, m
         assert not stopper.is_alive()
     [record] = result
     assert tool.stop() is record
-    assert record.status is (Status.CANCELLED if cancel else Status.SUCCEEDED)
+    assert record.status == (Status.CANCELLED if cancel else Status.SUCCEEDED)
     assert record.calls == (0 if cancel else 1)
     assert record.answers == ([] if cancel else [{"items": [1], "label": "ok"}])
     assert not path.exists()
@@ -224,15 +224,15 @@ def test_cleanup_only_failure_preserves_record_and_socket_for_retry(endpoint, cl
                 assert tool.stop(cancel=True) is record
             for _ in range(2):
                 assert tool.stop() is record
-                assert record.status is Status.FAILED_CLEANUP
-                assert record.status.value == 101 and record.status.base() is Status.FAILED
+                assert record.status == Status.FAILED_CLEANUP
+                assert record.status.value == 101 and record.status.base() == Status.FAILED
                 assert any("test-unlink-fault" in error for error in record.errors)
                 assert path.is_socket()
             with pytest.raises(RuntimeError):
                 tool.start(path.with_name("other.sock"))
     finally:
         assert tool.stop() is record
-    assert record.status is (Status.CANCELLED if cancel else Status.SUCCEEDED)
+    assert record.status == (Status.CANCELLED if cancel else Status.SUCCEEDED)
     assert record.errors == business_errors
     assert record.answers == [accepted]
     assert not path.exists()
@@ -252,7 +252,7 @@ def test_service_failure_survives_repeated_stop_and_cleanup_retry(
             fail_service_accept(path, record)
             for _ in range(2):
                 assert tool.stop() is record
-                assert record.status is Status.FAILED
+                assert record.status == Status.FAILED
                 assert rejection in record.errors
                 assert any("test-accept-fault" in error for error in record.errors)
                 assert path.is_socket() is cleanup_fails
@@ -266,7 +266,7 @@ def test_service_failure_survives_repeated_stop_and_cleanup_retry(
 
     for cancel in (False, True):
         stopped = tool.stop(cancel=cancel)
-        assert stopped is record and stopped.status is Status.FAILED
+        assert stopped is record and stopped.status == Status.FAILED
         assert stopped.errors == [rejection, *service_errors]
     assert not path.exists()
     next_record = tool.start(path)
@@ -274,8 +274,8 @@ def test_service_failure_survives_repeated_stop_and_cleanup_retry(
         assert invoke("report").returncode == 0
     finally:
         assert tool.stop() is next_record
-    assert next_record is not record and next_record.status is Status.SUCCEEDED
-    assert record.status is Status.FAILED and record.errors == [rejection, *service_errors]
+    assert next_record is not record and next_record.status == Status.SUCCEEDED
+    assert record.status == Status.FAILED and record.errors == [rejection, *service_errors]
 
 
 @pytest.mark.parametrize("during_validator", [False, True])
@@ -322,7 +322,7 @@ def test_cancel_returns_while_callback_is_running(endpoint, cli_cfg, monkeypatch
         canceller.join(2)
         assert not canceller.is_alive()
         [record] = cancelled
-        assert record is running and record.status is Status.RUNNING
+        assert record is running and record.status == Status.RUNNING
         assert tool.stop(cancel=True) is record
         if during_validator:
             assert stopper.is_alive()
@@ -339,7 +339,7 @@ def test_cancel_returns_while_callback_is_running(endpoint, cli_cfg, monkeypatch
     if during_validator:
         assert results == [record]
     assert reply_entered.is_set() is not during_validator
-    assert record.status is Status.CANCELLED
+    assert record.status == Status.CANCELLED
     assert record.calls == 1
     assert record.answers == ([] if during_validator else [data])
 
@@ -366,7 +366,7 @@ def test_dynamic_schema_is_checked_for_queries_and_submissions(endpoint, cli_cfg
         assert invoke("report", '{"items":[1],"label":"ok"}').returncode == 0
     finally:
         record = tool.stop()
-    assert record.status is Status.SUCCEEDED
+    assert record.status == Status.SUCCEEDED
     assert record.calls == 2
     assert len(record.answers) == 1
     assert len(record.errors) == 2
@@ -391,6 +391,6 @@ def test_error_feedback_encoding_failure_does_not_stop_service(endpoint, cli_cfg
         assert Json.loads(accepted.stdout) == {"accepted": True, "label": "ok"}
     finally:
         record = tool.stop()
-    assert record.status is Status.SUCCEEDED
+    assert record.status == Status.SUCCEEDED
     assert record.calls == 2
     assert len(record.errors) == 1

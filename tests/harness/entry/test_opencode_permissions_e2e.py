@@ -155,7 +155,7 @@ def test_opencode_binary_files_are_sent_and_replayed(localOpenCode, source):
         with Agent(builder) as agent:
             prompt = "Read the files." if source == "read" else [*paths, "Compare these files."]
             result = agent.run(context, prompt)
-            assert result.status is Status.SUCCEEDED, (result.status, len(requests), result.events)
+            assert result.status == Status.SUCCEEDED, (result.status, len(requests), result.events)
             initial = requests[-1]
             assert len(requests) == (2 if source == "read" else 1)
             if source == "read":
@@ -172,7 +172,7 @@ def test_opencode_binary_files_are_sent_and_replayed(localOpenCode, source):
             for path, data in zip(paths, next_bytes, strict=True):
                 path.write_bytes(data)
             result = agent.run(context, "Compare again.")
-            assert result.status is Status.SUCCEEDED, (result.status, len(requests), result.events)
+            assert result.status == Status.SUCCEEDED, (result.status, len(requests), result.events)
     replay = requests[-1]
     for messages, expected in ((initial, first_bytes), (replay, next_bytes)):
         assert [(message["role"], mime, data) for message in messages for mime, data in requestMedia(message)] == [
@@ -218,9 +218,9 @@ def test_opencode_multimodal_terminal_status(localOpenCode, case, expected, coun
         context = AgentContext()
         with Agent(builder) as agent:
             result = agent.run(context, prompt)
-    assert result.status is expected
-    assert result.events[-1].status is expected
-    assert result.status.base() is (Status.FAILED if expected is Status.FAILED else Status.UNSUPPORTED)
+    assert result.status == expected
+    assert result.events[-1].status == expected
+    assert result.status.base() is (Status.FAILED if expected == Status.FAILED else Status.UNSUPPORTED)
     assert len(requests) == count
     assert not context.turns
 
@@ -304,7 +304,7 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
         with Agent(builder) as agent:
             result = agent.run(context, "Run the main and child permission probes.")
 
-    assert result.status is Status.SUCCEEDED, result.events
+    assert result.status == Status.SUCCEEDED, result.events
     main_turns = result.getTurns()
     assert all(turn is stored for turn, stored in zip(main_turns, context.turns, strict=True))
     if policy != "auto":
@@ -342,7 +342,7 @@ def test_opencode_session_permission_behavior(tmp_path, monkeypatch, policy, loc
     child_events = [event for event in events if event.session_id == task.session_id]
     assert child_events[0] == AgentEvent(Status.RUNNING, session_id=task.session_id)
     for event, turn in zip(child_events[1:-1], delivered, strict=True):
-        assert event.status is Status.UPDATED and event.turn is turn
+        assert event.status == Status.UPDATED and event.turn is turn
     assert child_events[-1] == AgentEvent(Status.SUCCEEDED, session_id=task.session_id)
     assert events[-1] == AgentEvent(Status.SUCCEEDED)
 
@@ -385,7 +385,7 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
         ))
         with Agent(builder) as agent:
             first = agent.run(context, first_prompt)
-            assert first.status is Status.SUCCEEDED, (first.events, requests)
+            assert first.status == Status.SUCCEEDED, (first.events, requests)
             assert [turn.content for turn in first.getTurns() if isinstance(turn, Answer)] == [first_answer], requests
             compaction, = [turn for turn in context.turns if isinstance(turn, Compaction)]
             assert compaction.content == summary_text
@@ -395,7 +395,7 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
             context.turns.insert(1, old_tool)
             first_history = [turn.toJson() for turn in context.turns]
             second = agent.run(context, second_prompt)
-            assert second.status is Status.SUCCEEDED, second.events
+            assert second.status == Status.SUCCEEDED, second.events
             assert [turn.content for turn in second.getTurns() if isinstance(turn, Answer)] == [second_answer]
             compacted = [turn for turn in context.turns if isinstance(turn, Compaction)]
             assert len(compacted) == 2 and compacted[1].content == second_summary
@@ -407,7 +407,7 @@ def test_opencode_auto_compaction_replays_retained_history(localOpenCode):
             context = AgentContext.load(context.id, storage)
             assert [turn.toJson() for turn in context.turns] == saved_turns
             third = agent.run(context, third_prompt)
-            assert third.status is Status.SUCCEEDED, third.events
+            assert third.status == Status.SUCCEEDED, third.events
             assert [turn.content for turn in third.getTurns() if isinstance(turn, Answer)] == [third_answer]
 
     assert [turn.toJson() for turn in context.turns[:3]] == [turn.toJson() for turn in (old_prompt, old_tool, old_answer)]

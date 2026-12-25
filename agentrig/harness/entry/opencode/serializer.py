@@ -199,7 +199,7 @@ class OpenCodeSerializer(HarnessSerializer):
             if turn.limit is not None:
                 request["limit"] = turn.limit
             if isinstance(turn.content, list):
-                if (turn.status is not Status.SUCCEEDED or turn.truncated or len(turn.content) != 2
+                if (turn.status != Status.SUCCEEDED or turn.truncated or len(turn.content) != 2
                         or not isinstance(turn.content[0], str) or not isinstance(turn.content[1], File)):
                     raise NotImplementedError("OpenCode cannot replay this read attachment")
                 output = turn.content[0]
@@ -247,12 +247,12 @@ class OpenCodeSerializer(HarnessSerializer):
             empty_result = not turn.stdout and turn.exit_code is None
         else:
             raise NotImplementedError("OpenCode cannot replay this tool call")
-        if turn.status is Status.SUCCEEDED:
+        if turn.status == Status.SUCCEEDED:
             return tool, {"status": "completed", "input": request,
                           "output": output, "title": title,
                           "metadata": metadata,
                           "time": {"start": now, "end": now}}
-        if turn.status is Status.FAILED:
+        if turn.status == Status.FAILED:
             if turn.error is None or not empty_result:
                 raise NotImplementedError("OpenCode cannot replay this failed tool call losslessly")
             state = {"status": "error", "input": request, "error": turn.error,
@@ -345,7 +345,7 @@ class OpenCodeSerializer(HarnessSerializer):
             call_id = value["callID"]
             try:
                 metadata = state.get("metadata", {})
-                output = state.get("output", "") if status is Status.SUCCEEDED else ""
+                output = state.get("output", "") if status == Status.SUCCEEDED else ""
                 if value["tool"] == "write" and set(request) == {"filePath", "content"}:
                     if not isinstance(metadata, dict):
                         return None
@@ -400,7 +400,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             return None
                     if isinstance(metadata, dict) and metadata.get("loaded", []) != []:
                         return None
-                    if status is Status.SUCCEEDED:
+                    if status == Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if (not isinstance(state.get("output"), str) or not isinstance(metadata, dict)
                                 or type(metadata.get("truncated")) is not bool):
@@ -415,7 +415,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or any(not isinstance(request.get(name), str)
                                    for name in ("filePath", "oldString", "newString"))
                             or not request["filePath"] or request.get("replaceAll", False) is not False
-                            or status is not Status.SUCCEEDED
+                            or status != Status.SUCCEEDED
                             or state.get("output") != "Edit applied successfully."):
                         return None
                     metadata = state.get("metadata")
@@ -432,7 +432,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or (request.get("path") is not None and not isinstance(request["path"], str))
                             or (request.get("include") is not None and not isinstance(request["include"], str))):
                         return None
-                    if status is Status.SUCCEEDED:
+                    if status == Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if not isinstance(state.get("output"), str):
                             return None
@@ -451,7 +451,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or (request.get("workdir") is not None and not isinstance(request["workdir"], str))
                             or (request.get("description") is not None and not isinstance(request["description"], str))):
                         return None
-                    if status is Status.SUCCEEDED:
+                    if status == Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if (not isinstance(state.get("output"), str) or not isinstance(metadata, dict)
                                 or ("output" in metadata and metadata["output"] != state["output"])
@@ -486,9 +486,9 @@ class OpenCodeSerializer(HarnessSerializer):
             parent = part.get("sessionID")
             if metadata.get("parentSessionId", parent) != parent:
                 return None
-        if status is not Status.SUCCEEDED and state.get("output") not in (None, ""):
+        if status != Status.SUCCEEDED and state.get("output") not in (None, ""):
             return None
-        if status is not Status.SUCCEEDED and isinstance(metadata, dict):
+        if status != Status.SUCCEEDED and isinstance(metadata, dict):
             if part["tool"] in {"write", "glob", "webfetch", "task", "read", "grep", "edit", "skill"} and metadata.get("truncated") is True:
                 return None
             if part["tool"] == "task" and metadata.get("sessionId") is not None:
@@ -684,7 +684,7 @@ class OpenCodeSerializer(HarnessSerializer):
                         raise NotImplementedError("OpenCode custom tool response is not replayable")
                     wire_status = state.get("status")
                     expected = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
-                    if (expected is not turn.status or (expected is Status.FAILED
+                    if (expected != turn.status or (expected == Status.FAILED
                             and (not state.get("error") or state["error"] != turn.error))):
                         raise NotImplementedError("OpenCode custom tool status is not replayable")
                     part.update({"type": "tool", "callID": turn.call_id, "tool": turn.name, "state": state})
@@ -753,17 +753,17 @@ class OpenCodeSerializer(HarnessSerializer):
                 status = {"completed": Status.SUCCEEDED, "error": Status.FAILED}.get(wire_status) if isinstance(wire_status, str) else None
                 if status is None:
                     raise ValueError("Invalid OpenCode tool state")
-                if status is Status.SUCCEEDED and not isinstance(state.get("output"), str):
+                if status == Status.SUCCEEDED and not isinstance(state.get("output"), str):
                     raise ValueError("Invalid OpenCode tool output")
-                error = state.get("error") if status is Status.FAILED else None
-                if status is Status.FAILED and (not isinstance(error, str) or not error):
+                error = state.get("error") if status == Status.FAILED else None
+                if status == Status.FAILED and (not isinstance(error, str) or not error):
                     raise ValueError("Invalid OpenCode tool error")
                 if state.get("attachments", []) != []:
                     attachments = state["attachments"]
                     if not isinstance(attachments, list):
                         raise ValueError("Invalid OpenCode tool attachments")
                     request, metadata = state["input"], state.get("metadata")
-                    if (part["tool"] != "read" or status is not Status.SUCCEEDED or len(attachments) != 1
+                    if (part["tool"] != "read" or status != Status.SUCCEEDED or len(attachments) != 1
                             or set(part) - {"id", "sessionID", "messageID", "type", "tool", "callID", "state"}
                             or set(state) - {"status", "input", "output", "title", "metadata", "time", "attachments"}
                             or set(request) - {"filePath", "offset", "limit"}
@@ -1043,7 +1043,7 @@ class OpenCodeSerializer(HarnessSerializer):
                     checkPart(summary, part)
                 checkBoundary((index + 1, len(summary["parts"])))
                 visible = [part for part in summary["parts"]
-                           if part.get("type") not in ("step-start", "step-finish", "snapshot", "patch")]
+                           if part.get("type") not in ("step-start", "step-finish", "snapshot", "patch", "reasoning")]
                 if (len(visible) != 1 or visible[0].get("type") != "text"
                         or visible[0].get("metadata") or visible[0].get("synthetic") or visible[0].get("ignored")):
                     raise NotImplementedError("OpenCode compaction summary must be a single text part")

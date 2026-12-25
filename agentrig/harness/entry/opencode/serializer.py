@@ -341,7 +341,12 @@ class OpenCodeSerializer(HarnessSerializer):
             if len(changes) != 1:
                 return None
             line, removed, added = changes[0]
-            return line if removed == expected_before and added == expected_after else None
+            if removed == expected_before and added == expected_after:
+                return line
+            removed_text, added_text = "\n".join(removed), "\n".join(added)
+            if before and before in removed_text and removed_text.replace(before, after, 1) == added_text:
+                return line
+            return None
 
         def candidate(value):
             state = value["state"]
@@ -351,8 +356,7 @@ class OpenCodeSerializer(HarnessSerializer):
                 metadata = state.get("metadata", {})
                 output = state.get("output", "") if status is Status.SUCCEEDED else ""
                 if value["tool"] == "write" and set(request) == {"filePath", "content"}:
-                    if (not isinstance(metadata, dict)
-                            or set(metadata) - {"diagnostics", "filepath", "exists", "truncated"}):
+                    if not isinstance(metadata, dict):
                         return None
                     truncated = metadata.get("truncated", False)
                     if type(truncated) is not bool or truncated:
@@ -362,15 +366,13 @@ class OpenCodeSerializer(HarnessSerializer):
                         return None
                     return WriteToolCall(call_id, status, request["filePath"], request["content"], existed, output, error)
                 if value["tool"] == "glob" and set(request) <= {"pattern", "path"}:
-                    if (not isinstance(output, str) or not isinstance(metadata, dict)
-                            or set(metadata) - {"truncated"}):
+                    if not isinstance(output, str) or not isinstance(metadata, dict):
                         return None
                     truncated = metadata.get("truncated", False)
                     matches = () if output == "No files found" or not output else tuple(output.splitlines())
                     return GlobToolCall(call_id, status, request["pattern"], request.get("path"), matches, truncated, error)
                 if value["tool"] == "webfetch" and set(request) <= {"url", "format", "timeout"}:
-                    if ("timeout" in request or not isinstance(metadata, dict)
-                            or set(metadata) - {"truncated"}):
+                    if "timeout" in request or not isinstance(metadata, dict):
                         return None
                     title = state.get("title")
                     prefix = request["url"] + " ("
@@ -382,8 +384,7 @@ class OpenCodeSerializer(HarnessSerializer):
                 if value["tool"] == "task":
                     if (set(request) - {"subagent_type", "description", "prompt", "task_id"}
                             or ("task_id" in request and not isinstance(request["task_id"], str))
-                            or not isinstance(metadata, dict)
-                            or set(metadata) - {"parentSessionId", "sessionId", "model", "truncated"}):
+                            or not isinstance(metadata, dict)):
                         return None
                     truncated = metadata.get("truncated", False)
                     if type(truncated) is not bool or truncated:
@@ -406,10 +407,11 @@ class OpenCodeSerializer(HarnessSerializer):
                         number = request.get(name)
                         if number is not None and (type(number) is not int or number < 0):
                             return None
+                    if isinstance(metadata, dict) and metadata.get("loaded", []) != []:
+                        return None
                     if status is Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if (not isinstance(state.get("output"), str) or not isinstance(metadata, dict)
-                                or set(metadata) - {"truncated"}
                                 or type(metadata.get("truncated")) is not bool):
                             return None
                         content, truncated = state["output"], metadata["truncated"]
@@ -426,7 +428,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or state.get("output") != "Edit applied successfully."):
                         return None
                     metadata = state.get("metadata")
-                    if not isinstance(metadata, dict) or set(metadata) - {"diff", "diagnostics"}:
+                    if not isinstance(metadata, dict) or metadata.get("truncated") is True:
                         return None
                     line = editLine(metadata.get("diff"), request["oldString"], request["newString"])
                     if line is None:
@@ -445,7 +447,6 @@ class OpenCodeSerializer(HarnessSerializer):
                             return None
                         matches = grepMatches(state.get("output"))
                         if (matches is None or not isinstance(metadata, dict)
-                                or set(metadata) - {"matches", "truncated"}
                                 or type(metadata.get("truncated")) is not bool):
                             return None
                         truncated = metadata["truncated"]
@@ -454,14 +455,14 @@ class OpenCodeSerializer(HarnessSerializer):
                     return GrepToolCall(call_id, status, request["pattern"], matches, truncated,
                                         request.get("path"), request.get("include"), error)
                 if value["tool"] == "bash":
-                    if (set(request) - {"command", "timeout", "workdir"}
+                    if (set(request) - {"command", "timeout", "workdir", "description"}
                             or not isinstance(request.get("command"), str) or "timeout" in request
-                            or (request.get("workdir") is not None and not isinstance(request["workdir"], str))):
+                            or (request.get("workdir") is not None and not isinstance(request["workdir"], str))
+                            or (request.get("description") is not None and not isinstance(request["description"], str))):
                         return None
                     if status is Status.SUCCEEDED:
                         metadata = state.get("metadata")
                         if (not isinstance(state.get("output"), str) or not isinstance(metadata, dict)
-                                or set(metadata) - {"output", "exit", "truncated"}
                                 or ("output" in metadata and metadata["output"] != state["output"])
                                 or type(metadata.get("truncated")) is not bool or metadata["truncated"]
                                 or (metadata.get("exit") is not None and type(metadata["exit"]) is not int)):
@@ -484,18 +485,11 @@ class OpenCodeSerializer(HarnessSerializer):
             "status", "input", "output", "title", "metadata", "time", "error", "raw",
         }:
             return None
-        allowed_metadata = {
-            "write": {"diagnostics", "filepath", "exists", "truncated"},
-            "glob": {"truncated"}, "webfetch": {"truncated"},
-            "task": {"parentSessionId", "sessionId", "model", "truncated"},
-            "skill": {"name", "dir", "truncated"},
-            "read": {"truncated"}, "edit": {"diff", "diagnostics"},
-            "grep": {"matches", "truncated"},
-            "bash": {"output", "exit", "truncated"},
-        }.get(part.get("tool"))
+        known_tools = {"write", "glob", "webfetch", "task", "skill", "read", "edit", "grep", "bash"}
         metadata = state.get("metadata")
-        if (allowed_metadata is None or (metadata is not None and (
-                not isinstance(metadata, dict) or set(metadata) - allowed_metadata))):
+        if part.get("tool") not in known_tools or (metadata is not None and not isinstance(metadata, dict)):
+            return None
+        if isinstance(metadata, dict) and metadata.get("outputPath") is not None and metadata.get("truncated") is True:
             return None
         if part["tool"] == "task" and isinstance(metadata, dict):
             parent = part.get("sessionID")
@@ -504,7 +498,7 @@ class OpenCodeSerializer(HarnessSerializer):
         if status is not Status.SUCCEEDED and state.get("output") not in (None, ""):
             return None
         if status is not Status.SUCCEEDED and isinstance(metadata, dict):
-            if part["tool"] in {"write", "glob", "webfetch", "task", "read", "grep"} and metadata.get("truncated") is True:
+            if part["tool"] in {"write", "glob", "webfetch", "task", "read", "grep", "edit", "skill"} and metadata.get("truncated") is True:
                 return None
             if part["tool"] == "task" and metadata.get("sessionId") is not None:
                 # A standard failed task carries the child ID, but cannot replay extra values.
@@ -784,7 +778,7 @@ class OpenCodeSerializer(HarnessSerializer):
                             or set(request) - {"filePath", "offset", "limit"}
                             or not isinstance(request.get("filePath"), str) or not request["filePath"]
                             or not isinstance(metadata, dict) or metadata.get("truncated") is not False
-                            or metadata.get("loaded", []) or set(metadata) - {"truncated", "preview", "loaded"}
+                            or metadata.get("loaded", []) != []
                             or metadata.get("preview", state["output"]) != state["output"]):
                         raise NotImplementedError("Cannot associate OpenCode tool attachments with a read source")
                     attachment = attachments[0]

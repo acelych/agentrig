@@ -699,7 +699,7 @@ def edit_json_object(
     ]
     if editor and is_interactive_tty():
         choices.append(Option("editor", f"Open in editor ({Path(editor).name})", "multi-line editing"))
-    choices.append(Option("clear", "Clear (set to null)", "remove default_options"))
+    choices.append(Option("clear", "Clear (set to null)", "remove value"))
 
     mode = select_one(f"Edit {label}", choices, allow_cancel=True, theme=theme)
     if mode is None:

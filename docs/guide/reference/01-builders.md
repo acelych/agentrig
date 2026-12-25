@@ -37,7 +37,7 @@
     保存全局默认配置。省略列表时按名称合并当前供应商，传列表则整体替换。名称重复、当前供应商与列表不符或产品原生模型会被同名外部项重新绑定时拒绝写入。独立 `save()` 文件只保存一个供应商对象或 null；`load()` 兼读旧空数组和单项数组，多项须先选定一家。
 - **类方法**
   - `readHomeConfig() -> AgentConfigBuilder`
-    读取并校验 `EnvConfigBuilder.HOME / "config.json"`，先确定 Harness 并调用 `harness.default()`，再按顶层键应用 `default_options`，处理 `default_model`，再按最终模型的供应商名匹配全局库中的供应商。`default_options` 省略、为 `{}` 或 `null` 时不覆盖；同名顶层键的值整体替换，不递归合并。省略 `default_model` 保留产品默认模型，显式 `null` 清空选中模型。
+    读取并校验 `EnvConfigBuilder.HOME / "config.json"`，先确定 Harness 并调用 `harness.default()`，再应用跨产品抽象开关（`default_auto_compact`、`default_auto_prune`、`default_allow_commands`、`default_allow_web`、`default_allow_subagents`），处理 `default_model`，再按最终模型的供应商名匹配全局库中的供应商。省略 `default_model` 保留产品默认模型，显式 `null` 清空选中模型。
   - `default() -> AgentConfigBuilder`  
     无参数。委托 `readHomeConfig()` 完成产品默认导入和全局配置装配，不创建或回写全局文件。全局文件缺失或格式非法时直接报错；产品导入可按其契约发出告警，host 模式下可执行有界的原生 CLI 探测。
   - `getProviderList() -> list[ProviderSpec]`  

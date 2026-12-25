@@ -62,7 +62,7 @@ from agentrig import (  # noqa: E402
 )
 from agentrig.harness import HarnessFactory  # noqa: E402
 import agentrig.harness as harness_pkg  # noqa: E402
-from agentrig.utils.config import HarnessConfig, ProviderConfig  # noqa: E402
+from agentrig.utils.config import ProviderConfig  # noqa: E402
 
 from _tui import (  # noqa: E402
     THEME,
@@ -170,12 +170,7 @@ class ConfigManager:
         *, native_model: bool = False,
     ) -> AgentConfigBuilder | None:
         try:
-            if builder is not None and "default_options" in patch:
-                # The JSON editor submits a complete replacement, including deleted keys.
-                candidate = AgentConfigBuilder().harness.name(builder.harness.name())
-                candidate.provider.provider(builder.provider.provider()).provider.model(builder.provider.model())
-            else:
-                candidate = AgentConfigBuilder(builder)
+            candidate = AgentConfigBuilder(builder)
             updated_providers = dict(providers)
             provider_patch = patch.get("provider_config", {})
             for name, entry in provider_patch.items():
@@ -197,8 +192,6 @@ class ConfigManager:
                 if selected is None:
                     candidate.provider.model(None)
             candidate.provider.provider(selected)
-            if "default_options" in patch:
-                candidate.harness.options(patch["default_options"] or {})
             candidate.writeHomeConfig(providers=list(updated_providers.values()))
             action = "created" if builder is None else "saved"
             status_ok(f"{action} {self.config_file}")
@@ -740,14 +733,12 @@ class ConfigManager:
             effective_harness = builder.harness.name() if builder else "native"
             model = builder.provider.model() if builder else None
             harness_text = effective_harness if builder else THEME.muted("null (native)")
-            options_text = json.dumps(builder.harness.options(), ensure_ascii=False) if builder else THEME.muted("null")
 
             render_panel(
                 "Global Defaults",
                 [
                     ("default_harness", harness_text),
                     ("default_model", model.format() if model is not None else THEME.muted("null")),
-                    ("default_options", options_text),
                 ],
             )
 
@@ -756,7 +747,6 @@ class ConfigManager:
                 [
                     Option("harness", "Set / clear default_harness", f"effective: {effective_harness}", shortcut="1"),
                     Option("model", "Set / clear default_model", model.format() if model else "none", shortcut="2"),
-                    Option("options", "Set / clear default_options", "JSON object for active harness", shortcut="3"),
                     Option("back", "Back", "return to main menu", shortcut="q"),
                 ],
                 allow_cancel=True,
@@ -767,8 +757,6 @@ class ConfigManager:
                 self._set_default_harness(builder, providers, effective_harness)
             elif choice == "model":
                 self._set_default_model(builder, providers)
-            elif choice == "options":
-                self._set_default_options(builder, providers, doc)
 
     def _set_default_harness(
         self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec], current_effective: str,
@@ -788,9 +776,6 @@ class ConfigManager:
         if picked is None:
             return
         new_value = None if picked == "__null__" else str(picked)
-        next_effective = "native" if new_value is None else new_value
-        if next_effective != current_effective:
-            status_info(f"switching effective harness ({current_effective} -> {next_effective}) will clear incompatible default_options")
         self.apply_patch(builder, providers, {"default_harness": new_value})
 
     def _set_default_model(self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec]) -> None:
@@ -895,35 +880,6 @@ class ConfigManager:
 
         self.apply_patch(builder, providers, {"default_model": chosen}, native_model=source == "factory")
 
-    def _set_default_options(
-        self, builder: AgentConfigBuilder | None, providers: dict[str, ProviderSpec], doc: dict | None,
-    ) -> None:
-        active = builder or AgentConfigBuilder()
-        try:
-            matches = [f for f in discover_harness_factories() if f.name == active.harness.name()]
-            if len(matches) != 1:
-                raise ValueError(f"Expected one exported HarnessFactory for {active.harness.name()!r}; found {len(matches)}")
-            factory = matches[0]
-            if factory.validate.__doc__:
-                print()
-                print(THEME.bold(f"Harness '{factory.name}' configuration notes:"))
-                for line in inspect.cleandoc(factory.validate.__doc__).splitlines():
-                    print(f"  {THEME.muted(line)}")
-        except Exception:
-            pass
-
-        current = doc.get("default_options") if isinstance(doc, dict) else None
-        changed, value = edit_json_object("default_options", current if isinstance(current, dict) else None)
-        if not changed:
-            return
-        if value is not None:
-            try:
-                HarnessConfig(active.harness.name(), value)
-            except ValueError as error:
-                status_err(f"invalid options: {error}")
-                return
-        self.apply_patch(builder, providers, {"default_options": value})
-
     # ── Validate & Preview ────────────────────────────────────────────────────
 
     def cmd_validate(self) -> int:
@@ -969,7 +925,7 @@ class ConfigManager:
                     options.append(Option("init", "Initialize config.json", "create an empty config.json", shortcut="0"))
                 options.extend([
                     Option("providers", "Providers", "create / edit / validate / delete providers & models", shortcut="1"),
-                    Option("defaults", "Defaults", "set or clear default_harness, default_model, default_options", shortcut="2"),
+                    Option("defaults", "Defaults", "set or clear default_harness and default_model", shortcut="2"),
                     Option("validate", "Validate", "run AgentConfigBuilder.validate() against active harness", shortcut="3"),
                     Option("json", "View JSON", "display sanitized config.json (API keys masked)", shortcut="4"),
                     Option("refresh", "Refresh", "reload from disk", shortcut="r"),

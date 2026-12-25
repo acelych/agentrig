@@ -235,7 +235,7 @@ custom_oc = (
 
 ### 方法四：保存和加载独立的预设文件
 
-全局配置文件 `~/.agents/agentrig/config.json` 之所以只存供应商列表、默认 Harness、默认模型和默认 Harness 选项（`default_options`），是因为这四项属于跨任务共用的模型与后端基线，统一维护后就能让下游任务拿到就跑；而 `workspace`、`paths`、`env_vals` 和 `mode` 随具体任务变化，放在全局文件里反而容易互相干扰，因此刻意不写入其中。
+全局配置文件 `~/.agents/agentrig/config.json` 之所以只存供应商列表、默认 Harness、默认模型和跨产品抽象开关（`default_auto_compact`、`default_auto_prune`、`default_allow_commands`、`default_allow_web`、`default_allow_subagents`），是因为这些属于跨任务共用的模型与后端基线，统一维护后就能让下游任务拿到就跑；而产品私有 `options`、`workspace`、`paths`、`env_vals` 和 `mode` 随具体任务或产品变化，放在全局文件里反而容易互相干扰，因此刻意不写入其中。
 
 如果你需要把某个具体角色（比如只读代码审查员）的环境、产品和模型配置存下来反复使用，可以用 `save(path)` 和 `load(path)`：
 
